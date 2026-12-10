@@ -1,0 +1,27 @@
+# Midnight Privacy, ZK-Compliance & Selective Disclosure component for 3scrow
+
+_install:
+    @if [ ! -d node_modules ] || [ package.json -nt node_modules ]; then npm install --no-fund --no-audit --loglevel=error; fi
+
+# Compile Compact circuits (fast --skip-zk mode) and build TypeScript library into dist/
+build: _install
+    @compact compile --skip-zk contracts/escrow_privacy.compact build/escrow_privacy
+    @npx tsc
+
+# Full Compact compilation with ZKIR proving & verifying key generation
+build-zk: _install
+    @compact compile contracts/escrow_privacy.compact build/escrow_privacy
+    @npx tsc
+
+# Run unit, crypto vector, selective-disclosure, and compiled Compact contract tests
+test: _install
+    @if [ ! -f build/escrow_privacy/contract/index.js ]; then compact compile --skip-zk contracts/escrow_privacy.compact build/escrow_privacy; fi
+    @npm run --silent test
+
+# Start the local Midnight Preprod Proof Server (Ledger 9 / proof-server 9.0.2)
+proof-server:
+    docker run --rm -p 6300:6300 midnightntwrk/proof-server:9.0.2 -- midnight-proof-server --network preprod
+
+# Remove compiled artifacts and installed dependencies
+clean:
+    @rm -rf node_modules dist build

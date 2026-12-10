@@ -1,0 +1,55 @@
+{
+  "name": "3scrow-midnight",
+  "version": "0.1.0",
+  "description": "Midnight Network privacy, ZK-compliance, selective disclosure, and Cardano attestation bridge for 3scrow",
+  "type": "module",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./crypto": {
+      "types": "./dist/crypto.d.ts",
+      "import": "./dist/crypto.js"
+    },
+    "./selective-disclosure": {
+      "types": "./dist/selective-disclosure.d.ts",
+      "import": "./dist/selective-disclosure.js"
+    },
+    "./privacy-engine": {
+      "types": "./dist/privacy-engine.d.ts",
+      "import": "./dist/privacy-engine.js"
+    }
+  },
+  "files": [
+    "dist",
+    "contracts",
+    "build"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "compact:compile": "compact compile --skip-zk contracts/escrow_privacy.compact build/escrow_privacy",
+    "compact:compile-zk": "compact compile contracts/escrow_privacy.compact build/escrow_privacy",
+    "build": "npm run compact:compile && tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "clean": "rm -rf dist build"
+  },
+  "dependencies": {
+    "@noble/curves": "^2.5.0",
+    "@noble/hashes": "^2.5.0"
+  },
+  "optionalDependencies": {
+    "@midnight-ntwrk/compact-runtime": "0.21.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}

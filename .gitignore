@@ -23,3 +23,16 @@ off-chain/.env
 # OS
 .DS_Store
 Thumbs.db
+
+# 3scrow runtime & build artifacts
+devnet/.yaci-devnet.log
+devnet/logs/
+devnet/yaci-cli.history
+midnight/node_modules/
+midnight/dist/
+midnight/build/
+frontend/node_modules/
+frontend/dist/
+frontend/.env.local
+on-chain/plutus.json
+blueprint/plutus.json
