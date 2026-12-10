@@ -7,18 +7,19 @@ use cardano/assets
 use cardano/transaction.{Transaction}
 use escrow_vault
 use threescrow/helpers.{
-  base_tx, default_config, default_datum, escrow_input, funded_value,
-  mock_out_ref, tagged_payout_output, test_broker_addr, test_buyer_addr,
-  test_buyer_vkh, test_escrow_policy, test_seller_addr, test_seller_vkh,
-  test_settings_policy, test_settings_token_name, test_spec_hash_0,
-  test_treasury_addr, vesting_holdback_output,
+  default_datum, escrow_input, funded_value, mock_out_ref, spend_tx,
+  tagged_payout_output, test_broker_addr, test_buyer_addr, test_buyer_vkh,
+  test_escrow_policy, test_evidence_root, test_milestone_0_deadline,
+  test_seller_addr, test_seller_vkh, test_settings_policy,
+  test_settings_token_name, test_spec_hash_0, test_treasury_addr,
+  vesting_holdback_output,
 }
 use threescrow/time
 use threescrow/types.{
-  ApproveFinal, BrokerConfig, EscrowConfig, EscrowDatum, Funded, Milestone,
-  MutualOverride, PayoutTag, bps_denominator, max_broker_fee_bps,
-  max_holdback_bps, max_protocol_fee_bps, role_broker, role_buyer, role_seller,
-  role_treasury, terminal_milestone_idx,
+  ApproveFinal, ArbiterTimeoutFallback, BrokerConfig, Disputed, EscrowDatum,
+  Funded, Milestone, MutualOverride, PayoutTag, bps_denominator,
+  max_broker_fee_bps, max_holdback_bps, max_protocol_fee_bps, max_tx_window_ms,
+  role_broker, role_buyer, role_seller, role_treasury, terminal_milestone_idx,
 }
 use threescrow/value
 
@@ -42,8 +43,6 @@ fn fuzzer_broker() -> Fuzzer<Option<BrokerConfig>> {
   }
 }
 
-/// Conservation of value on milestone release:
-/// `protocol_fee + broker_fee + seller_net == gross` and all parts non-negative.
 test prop_milestone_value_conservation(
   (gross, protocol_bps, broker) via fuzz.tuple3(
     fuzz.int_between(1, 10_000_000_000_000),
@@ -60,8 +59,6 @@ test prop_milestone_value_conservation(
   }
 }
 
-/// Conservation of value on final release with optional linear-vesting holdback:
-/// `protocol_fee + broker_fee + holdback_amount + immediate_seller == gross`.
 test prop_final_release_value_conservation(
   (gross, protocol_bps, broker, holdback_bps) via fuzz.tuple4(
     fuzz.int_between(1, 10_000_000_000_000),
@@ -82,8 +79,6 @@ test prop_final_release_value_conservation(
   }
 }
 
-/// Ceiling property of protocol fee: `fee == 0` iff `bps == 0`, else
-/// `gross * bps <= fee * 10000 < gross * bps + 10000`, and `fee <= gross`.
 test prop_protocol_fee_ceiling_bounds(
   (gross, bps) via fuzz.tuple(
     fuzz.int_between(1, 10_000_000_000_000),
@@ -103,7 +98,6 @@ test prop_protocol_fee_ceiling_bounds(
   }
 }
 
-/// Conservation of value on arbiter dispute resolution across all BPS splits.
 test prop_dispute_split_conservation(
   (remaining, protocol_bps, broker, buyer_bps) via fuzz.tuple4(
     fuzz.int_between(1, 10_000_000_000_000),
@@ -122,7 +116,6 @@ test prop_dispute_split_conservation(
   }
 }
 
-/// Conservation of value on mutual override + zero fee on 100% buyer refund.
 test prop_mutual_override_conservation(
   (remaining, protocol_bps, broker, buyer_bps) via fuzz.tuple4(
     fuzz.int_between(1, 10_000_000_000_000),
@@ -147,16 +140,16 @@ test prop_mutual_override_conservation(
   }
 }
 
-/// Strict time-interval checks always reject unbounded infinity and inverted ranges.
 test prop_time_interval_strictness(
   (low, width, offset) via fuzz.tuple3(
     fuzz.int_between(1, 10_000_000_000),
-    fuzz.int_between(0, 1_000_000),
+    fuzz.int_between(0, max_tx_window_ms),
     fuzz.int_between(1, 1_000_000),
   ),
 ) {
   let high = low + width
   let valid_range = interval.between(low, high)
+  let oversized_range = interval.between(low, low + max_tx_window_ms + offset)
   let inverted_range = interval.between(high + 1, low)
   let pos_inf_range = Interval {
     lower_bound: IntervalBound { bound_type: Finite(low), is_inclusive: True },
@@ -175,16 +168,19 @@ test prop_time_interval_strictness(
   and {
     time.finite_lower_bound(valid_range) == Some(low),
     time.finite_upper_bound(valid_range) == Some(high),
+    time.bounded_upper_bound(valid_range, max_tx_window_ms) == Some(high),
+    time.bounded_upper_bound(oversized_range, max_tx_window_ms) == None,
+    time.bounded_upper_bound(pos_inf_range, max_tx_window_ms) == None,
+    time.bounded_upper_bound(neg_inf_range, max_tx_window_ms) == None,
+    time.bounded_upper_bound(inverted_range, max_tx_window_ms) == None,
     time.must_be_before(valid_range, high),
     !time.must_be_before(valid_range, high - 1),
     time.must_be_after(valid_range, low),
     !time.must_be_after(valid_range, low + 1),
-    // Unbounded ranges rejected
     !time.must_be_before(pos_inf_range, high + offset),
     time.finite_upper_bound(pos_inf_range) == None,
     !time.must_be_after(neg_inf_range, low - offset),
     time.finite_lower_bound(neg_inf_range) == None,
-    // Inverted/empty ranges rejected
     time.finite_lower_bound(inverted_range) == None,
     time.finite_upper_bound(inverted_range) == None,
     !time.must_be_before(inverted_range, high + offset),
@@ -192,8 +188,6 @@ test prop_time_interval_strictness(
   }
 }
 
-/// End-to-end validator fuzzing: `escrow_vault.spend(ApproveFinal)` accepts every
-/// valid fee/broker/holdback configuration and strictly conserves total value.
 test prop_validator_approve_final_conserves_value(
   (remaining, protocol_bps, broker, holdback_bps) via fuzz.tuple4(
     fuzz.int_between(1, 10_000_000_000),
@@ -204,10 +198,6 @@ test prop_validator_approve_final_conserves_value(
 ) {
   let seed = mock_out_ref(0)
   let own_ref = mock_out_ref(1)
-  let config = EscrowConfig {
-    ..default_config(),
-    protocol_fee_bps: protocol_bps,
-  }
   let datum = EscrowDatum {
     ..default_datum(seed),
     broker,
@@ -216,6 +206,7 @@ test prop_validator_approve_final_conserves_value(
       Milestone {
         amount: remaining,
         spec_hash: test_spec_hash_0,
+        deadline: test_milestone_0_deadline,
         released: False,
       },
     ],
@@ -226,6 +217,7 @@ test prop_validator_approve_final_conserves_value(
     } else {
       0
     },
+    protocol_fee_bps: protocol_bps,
     status: Funded {
       funded_at: 1_000_000_000,
       delivered_at: None,
@@ -309,7 +301,7 @@ test prop_validator_approve_final_conserves_value(
   }
 
   let tx = Transaction {
-    ..base_tx(config),
+    ..spend_tx(),
     validity_range: interval.between(1_499_900_000, upper),
     inputs: [
       escrow_input(
@@ -336,8 +328,6 @@ test prop_validator_approve_final_conserves_value(
   }
 }
 
-/// End-to-end validator fuzzing: `escrow_vault.spend(MutualOverride)` accepts
-/// every valid `(buyer_bps, 10000 - buyer_bps)` split and conserves value.
 test prop_validator_mutual_override_conserves_value(
   (remaining, protocol_bps, broker, buyer_bps) via fuzz.tuple4(
     fuzz.int_between(1, 10_000_000_000),
@@ -349,10 +339,6 @@ test prop_validator_mutual_override_conserves_value(
   let seller_bps = bps_denominator - buyer_bps
   let seed = mock_out_ref(0)
   let own_ref = mock_out_ref(1)
-  let config = EscrowConfig {
-    ..default_config(),
-    protocol_fee_bps: protocol_bps,
-  }
   let datum = EscrowDatum {
     ..default_datum(seed),
     broker,
@@ -361,10 +347,12 @@ test prop_validator_mutual_override_conserves_value(
       Milestone {
         amount: remaining,
         spec_hash: test_spec_hash_0,
+        deadline: test_milestone_0_deadline,
         released: False,
       },
     ],
     current_milestone: 0,
+    protocol_fee_bps: protocol_bps,
     status: Funded {
       funded_at: 1_000_000_000,
       delivered_at: None,
@@ -442,7 +430,7 @@ test prop_validator_mutual_override_conserves_value(
   }
 
   let tx = Transaction {
-    ..base_tx(config),
+    ..spend_tx(),
     inputs: [
       escrow_input(
         own_ref,
@@ -462,6 +450,130 @@ test prop_validator_mutual_override_conserves_value(
       test_settings_token_name,
       Some(datum),
       MutualOverride { buyer_bps, seller_bps },
+      own_ref,
+      tx,
+    ),
+  }
+}
+
+test prop_validator_arbiter_timeout_delivered_50_50_conserves_value(
+  (remaining, protocol_bps, broker) via fuzz.tuple3(
+    fuzz.int_between(1, 10_000_000_000),
+    fuzz.int_between(0, max_protocol_fee_bps),
+    fuzzer_broker(),
+  ),
+) {
+  let seed = mock_out_ref(0)
+  let own_ref = mock_out_ref(1)
+  let disputed_at = 1_550_000_000
+  let datum = EscrowDatum {
+    ..default_datum(seed),
+    broker,
+    total_amount: remaining,
+    milestones: [
+      Milestone {
+        amount: remaining,
+        spec_hash: test_spec_hash_0,
+        deadline: test_milestone_0_deadline,
+        released: False,
+      },
+    ],
+    current_milestone: 0,
+    protocol_fee_bps: protocol_bps,
+    status: Disputed {
+      disputed_at,
+      raised_by_buyer: True,
+      was_delivered: True,
+      evidence_root: test_evidence_root,
+    },
+  }
+  let split = value.calc_mutual_split(remaining, protocol_bps, broker, 5_000)
+  let outputs = [
+    tagged_payout_output(
+      test_buyer_addr,
+      datum.min_ada_lovelace,
+      split.buyer_share,
+      PayoutTag {
+        deal_id: datum.deal_id,
+        milestone_idx: terminal_milestone_idx,
+        role_tag: role_buyer,
+      },
+    ),
+  ]
+  let outputs = if split.seller_net > 0 {
+    [
+      tagged_payout_output(
+        test_seller_addr,
+        2_000_000,
+        split.seller_net,
+        PayoutTag {
+          deal_id: datum.deal_id,
+          milestone_idx: terminal_milestone_idx,
+          role_tag: role_seller,
+        },
+      ),
+      ..outputs
+    ]
+  } else {
+    outputs
+  }
+  let outputs = if split.broker_fee > 0 {
+    [
+      tagged_payout_output(
+        test_broker_addr,
+        2_000_000,
+        split.broker_fee,
+        PayoutTag {
+          deal_id: datum.deal_id,
+          milestone_idx: terminal_milestone_idx,
+          role_tag: role_broker,
+        },
+      ),
+      ..outputs
+    ]
+  } else {
+    outputs
+  }
+  let outputs = if split.protocol_fee > 0 {
+    [
+      tagged_payout_output(
+        test_treasury_addr,
+        2_000_000,
+        split.protocol_fee,
+        PayoutTag {
+          deal_id: datum.deal_id,
+          milestone_idx: terminal_milestone_idx,
+          role_tag: role_treasury,
+        },
+      ),
+      ..outputs
+    ]
+  } else {
+    outputs
+  }
+
+  let tx = Transaction {
+    ..spend_tx(),
+    validity_range: interval.after(disputed_at + datum.dispute_timeout_ms),
+    inputs: [
+      escrow_input(
+        own_ref,
+        datum,
+        funded_value(datum.deal_id, datum.min_ada_lovelace, remaining),
+      ),
+    ],
+    outputs,
+    mint: assets.from_asset(test_escrow_policy, datum.deal_id, -1),
+    extra_signatories: [test_seller_vkh],
+  }
+
+  and {
+    split.buyer_share + split.seller_net + split.broker_fee + split.protocol_fee == remaining,
+    escrow_vault.escrow_vault.spend(
+      test_settings_policy,
+      test_settings_token_name,
+      Some(datum),
+      ArbiterTimeoutFallback,
       own_ref,
       tx,
     ),

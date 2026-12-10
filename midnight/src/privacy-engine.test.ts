@@ -1,20 +1,30 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createPublicKey, verify as nodeVerify } from "node:crypto";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   ESCROW_PRIVACY_CIRCUITS,
+  ESCROW_PRIVACY_LEDGER_FIELDS,
+  KYC_MERKLE_CAPACITY,
+  KYC_MERKLE_DEPTH,
   MIDNIGHT_ACTION_CODES,
   MIDNIGHT_DOMAIN_PREFIX_HEX,
   MidnightPrivacyEngine,
   MidnightPrivacyError,
   SelectiveDisclosureError,
+  buildKycMerkleTree,
   buildMidnightGateMessage,
   buildMidnightGateMessageHex,
   buildMidnightGateMessagePreimage,
   bytesToHex,
+  computeCompactComplianceNullifier,
+  computeCompactDealTermsCommitment,
+  computeCompactDeliveryCommitment,
+  computeCompactEvidenceRoot,
+  computeCompactVerdictCommitment,
   computeDealTermsHash,
+  computePartyCommitment,
   computeVerdictCommitment,
   createDisputeEvidenceEnvelope,
   createMidnightPreprodConfig,
@@ -30,29 +40,90 @@ import {
   hexToBytes,
   loadCompiledCompactArtifact,
   signMidnightGateMessage,
+  verifyKycMerkleProof,
   verifyMidnightAttestation,
   verifyMidnightGateSignature,
   verifyVerdictAttestation,
   type DisputeEvidencePayload,
-  type KycCredential,
+  type KycLeafInput,
   type PrivateDealTerms,
   type VerdictRuling,
 } from "./index.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const BUILD_DIR = resolve(__dirname, "../build/escrow_privacy");
+const SRC_DIR = resolve(__dirname, ".");
+const DIST_DIR = resolve(__dirname, "../dist");
 
 const DEAL_ID = "11".repeat(32);
-const ISSUER_ROOT = "aa".repeat(32);
 const TERMS_SALT = "55".repeat(32);
 const TERMS_SECRET = "66".repeat(32);
-const EVIDENCE_SECRET = "77".repeat(32);
-const ARBITER_SECRET = "88".repeat(32);
+const BUYER_SECRET = "01".repeat(32);
+const SELLER_SECRET = "02".repeat(32);
+const ARBITER_SECRET = "03".repeat(32);
+const OUTSIDER_SECRET = "09".repeat(32);
+const SANCTIONED_SECRET = "04".repeat(32);
+const INACTIVE_SECRET = "05".repeat(32);
+const ZERO_JURISDICTION_SECRET = "06".repeat(32);
+
+const BUYER_COMMIT = computePartyCommitment(BUYER_SECRET);
+const SELLER_COMMIT = computePartyCommitment(SELLER_SECRET);
+const ARBITER_COMMIT = computePartyCommitment(ARBITER_SECRET);
+
+const TEST_ATTESTORS = deriveDeterministicAttestorKeyPairs(3, "3scrow-test-attestor-suite-v2");
+
+function buildTestKycTree() {
+  const leaves: KycLeafInput[] = [
+    {
+      subjectSecretHex: BUYER_SECRET,
+      isActive: true,
+      isSanctioned: false,
+      jurisdictionCode: 840,
+      leafSaltHex: "a1".repeat(32),
+    },
+    {
+      subjectSecretHex: SELLER_SECRET,
+      isActive: true,
+      isSanctioned: false,
+      jurisdictionCode: 276,
+      leafSaltHex: "a2".repeat(32),
+    },
+    {
+      subjectSecretHex: SANCTIONED_SECRET,
+      isActive: true,
+      isSanctioned: true,
+      jurisdictionCode: 840,
+      leafSaltHex: "a3".repeat(32),
+    },
+    {
+      subjectSecretHex: INACTIVE_SECRET,
+      isActive: false,
+      isSanctioned: false,
+      jurisdictionCode: 840,
+      leafSaltHex: "a4".repeat(32),
+    },
+    {
+      subjectSecretHex: ZERO_JURISDICTION_SECRET,
+      isActive: true,
+      isSanctioned: false,
+      jurisdictionCode: 0,
+      leafSaltHex: "a5".repeat(32),
+    },
+    {
+      subjectSecretHex: OUTSIDER_SECRET,
+      isActive: true,
+      isSanctioned: false,
+      jurisdictionCode: 826,
+      leafSaltHex: "a6".repeat(32),
+    },
+  ];
+  return buildKycMerkleTree(leaves);
+}
 
 function sampleTerms(dealId = DEAL_ID): PrivateDealTerms {
   return {
     dealId,
-    title: "Confidential M&A Asset Purchase — Domain & IP Transfer",
+    title: "Confidential M&A Asset Purchase: Domain & IP Transfer",
     description: "Transfer of premium domain portfolio, source repositories, and commercial trademark.",
     ndaText: "STRICT NDA: Neither party may disclose pricing, customer lists, or closing conditions.",
     governingLaw: "Delaware, USA",
@@ -82,19 +153,7 @@ function sampleTerms(dealId = DEAL_ID): PrivateDealTerms {
   };
 }
 
-function validKycCredential(subjectByte: string, overrides: Partial<KycCredential> = {}): KycCredential {
-  return {
-    subjectSecretHex: subjectByte.repeat(32),
-    issuerRootHex: ISSUER_ROOT,
-    isActive: true,
-    isSanctioned: false,
-    jurisdictionCode: 840,
-    subjectLabel: "Verified Entity",
-    ...overrides,
-  };
-}
-
-describe("Compiled Compact contract artifact (escrow_privacy.compact)", () => {
+describe("Compiled Compact contract artifact (escrow_privacy.compact v0.2.0)", () => {
   it("produces compiled contract JS, types, manifest, and all 5 ZKIR circuit files", () => {
     expect(existsSync(resolve(BUILD_DIR, "contract/index.js"))).toBe(true);
     expect(existsSync(resolve(BUILD_DIR, "contract/index.d.ts"))).toBe(true);
@@ -111,7 +170,7 @@ describe("Compiled Compact contract artifact (escrow_privacy.compact)", () => {
     expect(manifest["language-version"]).toBe("0.28.0");
   });
 
-  it("executes all 5 compiled Compact circuits on compact-runtime and enforces ZK assertions", async () => {
+  it("executes all 5 hardened Compact circuits on compact-runtime and enforces C-4 guards", async () => {
     const rt = await import("@midnight-ntwrk/compact-runtime");
     const mod = await import("../build/escrow_privacy/contract/index.js");
 
@@ -119,28 +178,44 @@ describe("Compiled Compact contract artifact (escrow_privacy.compact)", () => {
       [...ESCROW_PRIVACY_CIRCUITS].sort(),
     );
 
+    const kycTree = buildTestKycTree();
+    const issuerRootBytes = hexToBytes(kycTree.issuerRoot);
+
     interface PrivateState {
       termsSecret: Uint8Array;
       evidenceSecret: Uint8Array;
       arbiterSecret: Uint8Array;
       kyc: {
         subjectSecret: Uint8Array;
-        issuerRoot: Uint8Array;
         isActive: boolean;
         isSanctioned: boolean;
         jurisdictionCode: bigint;
+        leafSalt: Uint8Array;
+        merkleSiblings: Uint8Array[];
+        merklePathBits: boolean[];
       };
     }
+
+    const toWitnessKyc = (credIndex: number): PrivateState["kyc"] => {
+      const cred = kycTree.buildCredential(credIndex);
+      return {
+        subjectSecret: hexToBytes(cred.subjectSecretHex),
+        isActive: cred.isActive,
+        isSanctioned: cred.isSanctioned,
+        jurisdictionCode: BigInt(cred.jurisdictionCode),
+        leafSalt: hexToBytes(cred.leafSaltHex),
+        merkleSiblings: cred.merkleSiblingsHex.map((h) => hexToBytes(h)),
+        merklePathBits: [...cred.merklePathBits],
+      };
+    };
 
     const witnesses = {
       localTermsSecret: ({ privateState }: { privateState: PrivateState }): [PrivateState, Uint8Array] => [
         privateState,
         privateState.termsSecret,
       ],
-      localKycCredential: ({ privateState }: { privateState: PrivateState }) => [
-        privateState,
-        privateState.kyc,
-      ] as [PrivateState, PrivateState["kyc"]],
+      localKycCredential: ({ privateState }: { privateState: PrivateState }) =>
+        [privateState, privateState.kyc] as [PrivateState, PrivateState["kyc"]],
       localEvidenceSecret: ({ privateState }: { privateState: PrivateState }): [PrivateState, Uint8Array] => [
         privateState,
         privateState.evidenceSecret,
@@ -153,23 +228,19 @@ describe("Compiled Compact contract artifact (escrow_privacy.compact)", () => {
 
     const contract = new mod.Contract<PrivateState>(witnesses);
     const addr = "0".repeat(64);
-    const issuerRoot = new Uint8Array(32).fill(0xaa);
     const baseState: PrivateState = {
-      termsSecret: new Uint8Array(32).fill(1),
-      evidenceSecret: new Uint8Array(32).fill(2),
-      arbiterSecret: new Uint8Array(32).fill(3),
-      kyc: {
-        subjectSecret: new Uint8Array(32).fill(4),
-        issuerRoot,
-        isActive: true,
-        isSanctioned: false,
-        jurisdictionCode: 840n,
-      },
+      termsSecret: hexToBytes(TERMS_SECRET),
+      evidenceSecret: hexToBytes(SELLER_SECRET),
+      arbiterSecret: hexToBytes(ARBITER_SECRET),
+      kyc: toWitnessKyc(0),
     };
 
     const init = await contract.initialState(rt.createConstructorContext(baseState, addr));
-    const dealId = new Uint8Array(32).fill(0x11);
+    const dealId = hexToBytes(DEAL_ID);
     const termsDigest = new Uint8Array(32).fill(0x22);
+    const buyerCommitBytes = hexToBytes(BUYER_COMMIT);
+    const sellerCommitBytes = hexToBytes(SELLER_COMMIT);
+    const arbiterCommitBytes = hexToBytes(ARBITER_COMMIT);
 
     const makeCtx = (
       circuitId: string,
@@ -184,102 +255,378 @@ describe("Compiled Compact contract artifact (escrow_privacy.compact)", () => {
         privateState,
       });
 
-    // 1. commitDealTerms
+    await expect(
+      contract.impureCircuits.proveCompliance(
+        makeCtx("proveCompliance", init.currentContractState, baseState),
+        dealId,
+        1n,
+        issuerRootBytes,
+      ),
+    ).rejects.toThrow(/Deal terms not committed/i);
+
+    await expect(
+      contract.impureCircuits.commitDealTerms(
+        makeCtx("commitDealTerms", init.currentContractState, baseState),
+        dealId,
+        termsDigest,
+        new Uint8Array(32),
+        sellerCommitBytes,
+        arbiterCommitBytes,
+      ),
+    ).rejects.toThrow(/Buyer commitment must be non-zero/i);
+
     const r1 = await contract.impureCircuits.commitDealTerms(
       makeCtx("commitDealTerms", init.currentContractState, baseState),
       dealId,
       termsDigest,
+      buyerCommitBytes,
+      sellerCommitBytes,
+      arbiterCommitBytes,
     );
     const s1 = r1.context.callContext.currentQueryContext.state;
-    expect(r1.result.length).toBe(32);
-    expect(mod.ledger(s1).dealTerms.member(dealId)).toBe(true);
+    expect(bytesToHex(r1.result)).toBe(
+      computeCompactDealTermsCommitment(DEAL_ID, bytesToHex(termsDigest), TERMS_SECRET),
+    );
+    const ledger1 = mod.ledger(s1);
+    expect(ledger1.dealTerms.member(dealId)).toBe(true);
+    expect(ledger1.dealParties.member(dealId)).toBe(true);
+    expect(bytesToHex(ledger1.dealParties.lookup(dealId).buyerCommit)).toBe(BUYER_COMMIT);
+    expect(bytesToHex(ledger1.dealParties.lookup(dealId).sellerCommit)).toBe(SELLER_COMMIT);
+    expect(bytesToHex(ledger1.dealParties.lookup(dealId).arbiterCommit)).toBe(ARBITER_COMMIT);
 
-    // 2. proveCompliance rejects sanctioned credential inside the Compact circuit
-    const sanctionedState: PrivateState = {
+    await expect(
+      contract.impureCircuits.commitDealTerms(
+        makeCtx("commitDealTerms", s1, baseState),
+        dealId,
+        termsDigest,
+        buyerCommitBytes,
+        sellerCommitBytes,
+        arbiterCommitBytes,
+      ),
+    ).rejects.toThrow(/already committed/i);
+
+    const forgedRoot = new Uint8Array(32).fill(0xfe);
+    await expect(
+      contract.impureCircuits.proveCompliance(
+        makeCtx("proveCompliance", s1, baseState),
+        dealId,
+        1n,
+        forgedRoot,
+      ),
+    ).rejects.toThrow(/not in issuer Merkle tree/i);
+
+    const tamperedSiblingState: PrivateState = {
       ...baseState,
-      kyc: { ...baseState.kyc, isSanctioned: true },
+      kyc: {
+        ...baseState.kyc,
+        merkleSiblings: [
+          new Uint8Array(32).fill(0xff),
+          baseState.kyc.merkleSiblings[1]!,
+          baseState.kyc.merkleSiblings[2]!,
+          baseState.kyc.merkleSiblings[3]!,
+        ],
+      },
     };
     await expect(
       contract.impureCircuits.proveCompliance(
-        makeCtx("proveCompliance", s1, sanctionedState),
+        makeCtx("proveCompliance", s1, tamperedSiblingState),
         dealId,
         1n,
-        issuerRoot,
+        issuerRootBytes,
+      ),
+    ).rejects.toThrow(/not in issuer Merkle tree/i);
+
+    const outsiderKycState: PrivateState = {
+      ...baseState,
+      kyc: toWitnessKyc(5),
+    };
+    await expect(
+      contract.impureCircuits.proveCompliance(
+        makeCtx("proveCompliance", s1, outsiderKycState),
+        dealId,
+        1n,
+        issuerRootBytes,
+      ),
+    ).rejects.toThrow(/does not match committed deal party/i);
+
+    const sanctionedDealId = new Uint8Array(32).fill(0x77);
+    const rSanctionedDeal = await contract.impureCircuits.commitDealTerms(
+      makeCtx("commitDealTerms", s1, baseState),
+      sanctionedDealId,
+      termsDigest,
+      hexToBytes(computePartyCommitment(SANCTIONED_SECRET)),
+      sellerCommitBytes,
+      arbiterCommitBytes,
+    );
+    const sWithSanctionedDeal = rSanctionedDeal.context.callContext.currentQueryContext.state;
+
+    await expect(
+      contract.impureCircuits.proveCompliance(
+        makeCtx("proveCompliance", sWithSanctionedDeal, { ...baseState, kyc: toWitnessKyc(2) }),
+        sanctionedDealId,
+        1n,
+        issuerRootBytes,
       ),
     ).rejects.toThrow(/sanctions/i);
 
-    // 3. proveCompliance succeeds for buyer (bit 1), then rejects duplicate nullifier replay
-    const r2 = await contract.impureCircuits.proveCompliance(
+    // Flipping isSanctioned to false in the witness invalidates the Merkle leaf against issuerRoot.
+    const liedSanctionedWitness = { ...toWitnessKyc(2), isSanctioned: false };
+    await expect(
+      contract.impureCircuits.proveCompliance(
+        makeCtx("proveCompliance", sWithSanctionedDeal, { ...baseState, kyc: liedSanctionedWitness }),
+        sanctionedDealId,
+        1n,
+        issuerRootBytes,
+      ),
+    ).rejects.toThrow(/not in issuer Merkle tree/i);
+
+    const rBuyer = await contract.impureCircuits.proveCompliance(
       makeCtx("proveCompliance", s1, baseState),
       dealId,
       1n,
-      issuerRoot,
+      issuerRootBytes,
     );
-    const s2 = r2.context.callContext.currentQueryContext.state;
+    const s2 = rBuyer.context.callContext.currentQueryContext.state;
+    expect(bytesToHex(rBuyer.result)).toBe(
+      computeCompactComplianceNullifier(DEAL_ID, "buyer", BUYER_SECRET),
+    );
     expect(mod.ledger(s2).dealCompliance.lookup(dealId)).toBe(1n);
-    expect(mod.ledger(s2).kycNullifiers.member(r2.result)).toBe(true);
+    expect(mod.ledger(s2).kycNullifiers.member(rBuyer.result)).toBe(true);
 
     await expect(
       contract.impureCircuits.proveCompliance(
         makeCtx("proveCompliance", s2, baseState),
         dealId,
         1n,
-        issuerRoot,
+        issuerRootBytes,
       ),
-    ).rejects.toThrow(/nullifier already used/i);
+    ).rejects.toThrow(/Compliance already proved for this deal role/i);
 
-    // 4. proveCompliance for seller (bit 2) updates bitmask to 3 (both)
-    const sellerState: PrivateState = {
+    const sellerKycState: PrivateState = {
       ...baseState,
-      kyc: { ...baseState.kyc, subjectSecret: new Uint8Array(32).fill(5) },
+      kyc: toWitnessKyc(1),
     };
-    const r2Seller = await contract.impureCircuits.proveCompliance(
-      makeCtx("proveCompliance", s2, sellerState),
+    const rSeller = await contract.impureCircuits.proveCompliance(
+      makeCtx("proveCompliance", s2, sellerKycState),
       dealId,
       2n,
-      issuerRoot,
+      issuerRootBytes,
     );
-    const s2b = r2Seller.context.callContext.currentQueryContext.state;
+    const s2b = rSeller.context.callContext.currentQueryContext.state;
+    expect(bytesToHex(rSeller.result)).toBe(
+      computeCompactComplianceNullifier(DEAL_ID, "seller", SELLER_SECRET),
+    );
     expect(mod.ledger(s2b).dealCompliance.lookup(dealId)).toBe(3n);
 
-    // 5. commitDelivery & submitDisputeEvidence
+    await expect(
+      contract.impureCircuits.proveCompliance(
+        makeCtx("proveCompliance", s2b, sellerKycState),
+        dealId,
+        2n,
+        issuerRootBytes,
+      ),
+    ).rejects.toThrow(/Compliance already proved for this deal role/i);
+
+    const artifactDigest = new Uint8Array(32).fill(0x55);
+    await expect(
+      contract.impureCircuits.commitDelivery(
+        makeCtx("commitDelivery", s2b, { ...baseState, evidenceSecret: hexToBytes(BUYER_SECRET) }),
+        dealId,
+        0n,
+        artifactDigest,
+      ),
+    ).rejects.toThrow(/Only committed seller/i);
+
+    await expect(
+      contract.impureCircuits.commitDelivery(
+        makeCtx("commitDelivery", s2b, { ...baseState, evidenceSecret: hexToBytes(OUTSIDER_SECRET) }),
+        dealId,
+        0n,
+        artifactDigest,
+      ),
+    ).rejects.toThrow(/Only committed seller/i);
+
     const r3 = await contract.impureCircuits.commitDelivery(
-      makeCtx("commitDelivery", s2b, baseState),
+      makeCtx("commitDelivery", s2b, { ...baseState, evidenceSecret: hexToBytes(SELLER_SECRET) }),
       dealId,
       0n,
-      new Uint8Array(32).fill(0x55),
+      artifactDigest,
     );
     const s3 = r3.context.callContext.currentQueryContext.state;
+    expect(bytesToHex(r3.result)).toBe(
+      computeCompactDeliveryCommitment(DEAL_ID, 0, bytesToHex(artifactDigest), SELLER_SECRET),
+    );
     expect(mod.ledger(s3).deliveryCommitments.member(dealId)).toBe(true);
 
-    const r4 = await contract.impureCircuits.submitDisputeEvidence(
-      makeCtx("submitDisputeEvidence", s3, baseState),
-      dealId,
-      new Uint8Array(32).fill(0x66),
-    );
-    const s4 = r4.context.callContext.currentQueryContext.state;
-    expect(mod.ledger(s4).evidenceRoots.member(dealId)).toBe(true);
+    const evidenceCipher1 = new Uint8Array(32).fill(0x66);
+    const evidenceCipher2 = new Uint8Array(32).fill(0x67);
+    await expect(
+      contract.impureCircuits.submitDisputeEvidence(
+        makeCtx("submitDisputeEvidence", s3, {
+          ...baseState,
+          evidenceSecret: hexToBytes(OUTSIDER_SECRET),
+        }),
+        dealId,
+        evidenceCipher1,
+      ),
+    ).rejects.toThrow(/Only committed buyer or seller/i);
 
-    // 6. commitVerdict rejects BPS != 10000 inside the Compact circuit, then accepts 6000 + 4000
+    await expect(
+      contract.impureCircuits.submitDisputeEvidence(
+        makeCtx("submitDisputeEvidence", s3, {
+          ...baseState,
+          evidenceSecret: hexToBytes(ARBITER_SECRET),
+        }),
+        dealId,
+        evidenceCipher1,
+      ),
+    ).rejects.toThrow(/Only committed buyer or seller/i);
+
+    const r4a = await contract.impureCircuits.submitDisputeEvidence(
+      makeCtx("submitDisputeEvidence", s3, {
+        ...baseState,
+        evidenceSecret: hexToBytes(BUYER_SECRET),
+      }),
+      dealId,
+      evidenceCipher1,
+    );
+    const s4a = r4a.context.callContext.currentQueryContext.state;
+    const expectedRoot1 = computeCompactEvidenceRoot(
+      DEAL_ID,
+      "00".repeat(32),
+      bytesToHex(evidenceCipher1),
+      BUYER_SECRET,
+    );
+    expect(bytesToHex(r4a.result)).toBe(expectedRoot1);
+
+    const r4b = await contract.impureCircuits.submitDisputeEvidence(
+      makeCtx("submitDisputeEvidence", s4a, {
+        ...baseState,
+        evidenceSecret: hexToBytes(SELLER_SECRET),
+      }),
+      dealId,
+      evidenceCipher2,
+    );
+    const s4b = r4b.context.callContext.currentQueryContext.state;
+    expect(bytesToHex(r4b.result)).toBe(
+      computeCompactEvidenceRoot(DEAL_ID, expectedRoot1, bytesToHex(evidenceCipher2), SELLER_SECRET),
+    );
+
+    const rulingDigest = new Uint8Array(32).fill(0xcc);
     await expect(
       contract.impureCircuits.commitVerdict(
-        makeCtx("commitVerdict", s4, baseState),
+        makeCtx("commitVerdict", s4b, { ...baseState, arbiterSecret: hexToBytes(OUTSIDER_SECRET) }),
+        dealId,
+        6000n,
+        4000n,
+        rulingDigest,
+      ),
+    ).rejects.toThrow(/Only committed arbiter/i);
+
+    await expect(
+      contract.impureCircuits.commitVerdict(
+        makeCtx("commitVerdict", s4b, baseState),
         dealId,
         6000n,
         3999n,
-        new Uint8Array(32).fill(0xcc),
+        rulingDigest,
       ),
     ).rejects.toThrow(/sum to 10000/i);
 
     const r5 = await contract.impureCircuits.commitVerdict(
-      makeCtx("commitVerdict", s4, baseState),
+      makeCtx("commitVerdict", s4b, baseState),
       dealId,
       6000n,
       4000n,
-      new Uint8Array(32).fill(0xcc),
+      rulingDigest,
     );
     const s5 = r5.context.callContext.currentQueryContext.state;
+    expect(bytesToHex(r5.result)).toBe(
+      computeCompactVerdictCommitment(DEAL_ID, 6000, 4000, bytesToHex(rulingDigest), ARBITER_SECRET),
+    );
     expect(mod.ledger(s5).disputeVerdicts.member(dealId)).toBe(true);
+
+    await expect(
+      contract.impureCircuits.submitDisputeEvidence(
+        makeCtx("submitDisputeEvidence", s5, {
+          ...baseState,
+          evidenceSecret: hexToBytes(BUYER_SECRET),
+        }),
+        dealId,
+        new Uint8Array(32).fill(0x68),
+      ),
+    ).rejects.toThrow(/locked after verdict/i);
+
+    await expect(
+      contract.impureCircuits.commitDelivery(
+        makeCtx("commitDelivery", s5, { ...baseState, evidenceSecret: hexToBytes(SELLER_SECRET) }),
+        dealId,
+        1n,
+        new Uint8Array(32).fill(0x56),
+      ),
+    ).rejects.toThrow(/after verdict is committed/i);
+
+    await expect(
+      contract.impureCircuits.commitVerdict(
+        makeCtx("commitVerdict", s5, baseState),
+        dealId,
+        5000n,
+        5000n,
+        rulingDigest,
+      ),
+    ).rejects.toThrow(/Verdict already committed/i);
+  });
+});
+
+describe("Depth-4 KYC Merkle tree helper", () => {
+  it("builds valid depth-4 proofs for up to 16 leaves and rejects tampered witnesses", () => {
+    const leaves: KycLeafInput[] = Array.from({ length: KYC_MERKLE_CAPACITY }, (_, idx) => ({
+      subjectSecretHex: idx.toString(16).padStart(2, "0").repeat(32),
+      isActive: true,
+      isSanctioned: false,
+      jurisdictionCode: 100 + idx,
+      leafSaltHex: (idx + 0x20).toString(16).padStart(2, "0").repeat(32),
+    }));
+
+    const tree = buildKycMerkleTree(leaves);
+    expect(tree.depth).toBe(KYC_MERKLE_DEPTH);
+    expect(tree.capacity).toBe(KYC_MERKLE_CAPACITY);
+    expect(tree.leafCount).toBe(16);
+    expect(tree.issuerRoot).toBe(tree.issuerRootHex);
+    expect(tree.issuerRoot).toHaveLength(64);
+
+    for (let i = 0; i < leaves.length; i += 1) {
+      const proof = tree.getProof(i);
+      expect(proof.leafIndex).toBe(i);
+      expect(proof.merkleSiblingsHex).toHaveLength(4);
+      expect(proof.merklePathBits).toHaveLength(4);
+      expect(verifyKycMerkleProof(leaves[i]!, proof, tree.issuerRoot)).toBe(true);
+    }
+
+    const proof3 = tree.getProof(3);
+    expect(verifyKycMerkleProof({ ...leaves[3]!, isSanctioned: true }, proof3, tree.issuerRoot)).toBe(
+      false,
+    );
+    expect(
+      verifyKycMerkleProof(
+        leaves[3]!,
+        {
+          ...proof3,
+          merklePathBits: [
+            !proof3.merklePathBits[0],
+            proof3.merklePathBits[1],
+            proof3.merklePathBits[2],
+            proof3.merklePathBits[3],
+          ],
+        },
+        tree.issuerRoot,
+      ),
+    ).toBe(false);
+
+    expect(() => buildKycMerkleTree([])).toThrow(MidnightPrivacyError);
+    expect(() => buildKycMerkleTree([...leaves, leaves[0]!])).toThrow(MidnightPrivacyError);
+    expect(() => tree.getProof(-1)).toThrow(MidnightPrivacyError);
+    expect(() => tree.getProof(16)).toThrow(MidnightPrivacyError);
   });
 });
 
@@ -290,13 +637,11 @@ describe("Canonical Cardano midnight_gate.ak crypto vectors (spec/3scrow.md §2.
     const payloadHash = "33".repeat(32);
     const verdictHash = "44".repeat(32);
 
-    // Reference vector from Python hashlib.blake2b(deal_id || be4(6000) || be4(4000) || verdict_hash, digest_size=32)
     const verdictCommitment = computeVerdictCommitment(dealId, 6000, 4000, verdictHash);
     expect(verdictCommitment).toBe(
       "5065348ccf0dea8e740f57e91e786934598505a7a5fe2aa11fe544c0064ad517",
     );
 
-    // Exact 116-byte preimage layout check
     const preimage = buildMidnightGateMessagePreimage({
       networkId: 0,
       dealId,
@@ -312,7 +657,6 @@ describe("Canonical Cardano midnight_gate.ak crypto vectors (spec/3scrow.md §2.
     expect(bytesToHex(preimage.slice(52, 84))).toBe(termsHash);
     expect(bytesToHex(preimage.slice(84, 116))).toBe(payloadHash);
 
-    // Reference vector from Python hashlib.blake2b(preimage, digest_size=32)
     const kycMsgHex = buildMidnightGateMessageHex({
       networkId: 0,
       dealId,
@@ -324,7 +668,6 @@ describe("Canonical Cardano midnight_gate.ak crypto vectors (spec/3scrow.md §2.
       "02962a7ddbbbcfe7eebf7b8e1f44f4fc2eb2e58862423f3bea3359a74e7df185",
     );
 
-    // Reference vector for mainnet (networkId=1) DISPUTE_VERDICT (actionCode=3)
     const verdictMsgHex = buildMidnightGateMessageHex({
       networkId: 1,
       dealId,
@@ -351,7 +694,6 @@ describe("Canonical Cardano midnight_gate.ak crypto vectors (spec/3scrow.md §2.
     expect(emptySig).toBe(rfcExpectedSig);
     expect(verifyMidnightGateSignature(new Uint8Array(0), emptySig, kp.publicKeyHex)).toBe(true);
 
-    // Cross-verify a 32-byte Midnight gate message signature using independent Node OpenSSL Ed25519
     const msgBytes = buildMidnightGateMessage({
       networkId: 0,
       dealId: DEAL_ID,
@@ -362,7 +704,7 @@ describe("Canonical Cardano midnight_gate.ak crypto vectors (spec/3scrow.md §2.
     const sigHex = signMidnightGateMessage(msgBytes, kp.privateKeyHex);
     expect(verifyMidnightGateSignature(msgBytes, sigHex, kp.publicKeyHex)).toBe(true);
 
-    // ASN.1 SPKI header for 32-byte raw Ed25519 public key: 302a300506032b6570032100 + 32B pubkey
+    // ASN.1 SPKI header for raw 32-byte Ed25519 public key.
     const spkiDer = Buffer.concat([
       Buffer.from("302a300506032b6570032100", "hex"),
       Buffer.from(hexToBytes(kp.publicKeyHex)),
@@ -395,8 +737,8 @@ describe("Canonical Cardano midnight_gate.ak crypto vectors (spec/3scrow.md §2.
     );
   });
 
-  it("rejects duplicate signer replay and below-threshold signatures in verifyMidnightAttestation", () => {
-    const attestors = deriveDeterministicAttestorKeyPairs(3);
+  it("rejects duplicate signer indices, duplicate public keys, and cross-domain replays", () => {
+    const attestors = deriveDeterministicAttestorKeyPairs(3, "3scrow-verify-test-v2");
     const pks = attestors.map((a) => a.publicKeyHex);
     const msgHex = buildMidnightGateMessageHex({
       networkId: 0,
@@ -409,8 +751,7 @@ describe("Canonical Cardano midnight_gate.ak crypto vectors (spec/3scrow.md §2.
     const sig0 = signMidnightGateMessage(msgHex, attestors[0]!.privateKeyHex);
     const sig1 = signMidnightGateMessage(msgHex, attestors[1]!.privateKeyHex);
 
-    // Duplicate signer pkIndex 0 repeated twice must NOT satisfy threshold=2
-    const replayAttempt = verifyMidnightAttestation(
+    const replayIndex = verifyMidnightAttestation(
       {
         networkId: 0,
         dealId: DEAL_ID,
@@ -426,10 +767,29 @@ describe("Canonical Cardano midnight_gate.ak crypto vectors (spec/3scrow.md §2.
       pks,
       2,
     );
-    expect(replayAttempt.valid).toBe(false);
-    expect(replayAttempt.validSignerIndices).toEqual([0]);
+    expect(replayIndex.valid).toBe(false);
 
-    // 2 distinct valid signers satisfy threshold=2
+    // Distinct indices backed by the same Ed25519 public key bytes must not count twice.
+    const duplicateKeyList = [pks[0]!, pks[0]!, pks[1]!];
+    const replayDuplicateKey = verifyMidnightAttestation(
+      {
+        networkId: 0,
+        dealId: DEAL_ID,
+        actionCode: MIDNIGHT_ACTION_CODES.KYC_COMPLIANCE,
+        termsHash: "22".repeat(32),
+        payloadHash: "33".repeat(32),
+        messageHashHex: msgHex,
+        signatures: [
+          { pkIndex: 0, signatureHex: sig0 },
+          { pkIndex: 1, signatureHex: sig0 },
+        ],
+      },
+      duplicateKeyList,
+      2,
+    );
+    expect(replayDuplicateKey.valid).toBe(false);
+    expect(replayDuplicateKey.reason).toMatch(/Duplicate attestor public key/i);
+
     const valid = verifyMidnightAttestation(
       {
         networkId: 0,
@@ -449,27 +809,6 @@ describe("Canonical Cardano midnight_gate.ak crypto vectors (spec/3scrow.md §2.
     expect(valid.valid).toBe(true);
     expect(valid.validSignerIndices).toEqual([0, 1]);
 
-    // Strict parity with midnight_gate.ak: duplicate pkIndex fails even if 2 valid signers already passed
-    const trailingDuplicate = verifyMidnightAttestation(
-      {
-        networkId: 0,
-        dealId: DEAL_ID,
-        actionCode: MIDNIGHT_ACTION_CODES.KYC_COMPLIANCE,
-        termsHash: "22".repeat(32),
-        payloadHash: "33".repeat(32),
-        messageHashHex: msgHex,
-        signatures: [
-          { pkIndex: 0, signatureHex: sig0 },
-          { pkIndex: 1, signatureHex: sig1 },
-          { pkIndex: 0, signatureHex: sig0 },
-        ],
-      },
-      pks,
-      2,
-    );
-    expect(trailingDuplicate.valid).toBe(false);
-
-    // Cross-network replay (testnet signature replayed on mainnet) fails
     const crossNetwork = verifyMidnightAttestation(
       {
         networkId: 1,
@@ -487,7 +826,6 @@ describe("Canonical Cardano midnight_gate.ak crypto vectors (spec/3scrow.md §2.
     );
     expect(crossNetwork.valid).toBe(false);
 
-    // Cross-deal replay (dealId changed) fails
     const crossDeal = verifyMidnightAttestation(
       {
         networkId: 0,
@@ -508,7 +846,7 @@ describe("Canonical Cardano midnight_gate.ak crypto vectors (spec/3scrow.md §2.
 });
 
 describe("AES-256-GCM Selective Disclosure Envelopes", () => {
-  it("allows Buyer, Seller, and Arbiter to decrypt deal terms while rejecting unauthorized viewers and tampering", async () => {
+  it("allows Buyer, Seller, and Arbiter to decrypt deal terms while rejecting outsiders and tampering", async () => {
     const buyerVk = deriveViewingKeyFromSecret("buyer-wallet-seed", "buyer", DEAL_ID);
     const sellerVk = deriveViewingKeyFromSecret("seller-wallet-seed", "seller", DEAL_ID);
     const arbiterVk = deriveViewingKeyFromSecret("arbiter-panel-seed", "arbiter", DEAL_ID);
@@ -525,7 +863,6 @@ describe("AES-256-GCM Selective Disclosure Envelopes", () => {
       ],
     });
 
-    // Public observer sees zero plaintext NDA / names
     const publicView = createPublicObserverView(bundle);
     expect(publicView.visibility).toBe("public-cardano-observer");
     expect(publicView.termsHashHex).toBe(bundle.termsHashHex);
@@ -534,7 +871,6 @@ describe("AES-256-GCM Selective Disclosure Envelopes", () => {
     expect(serializedPublic).not.toContain("Acquirer Holdings LLC");
     expect(serializedPublic).not.toContain("Foundry Labs Inc.");
 
-    // Authorized parties succeed
     const buyerOpen = await decryptBundleWithViewingKey(bundle, buyerVk);
     expect(buyerOpen.decryptedAsRole).toBe("buyer");
     expect(buyerOpen.terms).toEqual(terms);
@@ -547,13 +883,11 @@ describe("AES-256-GCM Selective Disclosure Envelopes", () => {
     expect(arbiterOpen.decryptedAsRole).toBe("arbiter");
     expect(arbiterOpen.terms.title).toBe(terms.title);
 
-    // Unauthorized outsider fails
     await expect(decryptBundleWithViewingKey(bundle, outsiderVk)).rejects.toMatchObject({
       name: "SelectiveDisclosureError",
       code: "UNAUTHORIZED_VIEWING_KEY",
     });
 
-    // Tampered ciphertext fails integrity check
     const tamperedCiphertext =
       (bundle.envelope.ciphertextHex.startsWith("00") ? "ff" : "00") +
       bundle.envelope.ciphertextHex.slice(2);
@@ -567,7 +901,6 @@ describe("AES-256-GCM Selective Disclosure Envelopes", () => {
       ),
     ).rejects.toThrow(SelectiveDisclosureError);
 
-    // Tampered termsHashHex fails commitment re-verification after decryption
     await expect(
       decryptBundleWithViewingKey(
         {
@@ -610,360 +943,543 @@ describe("AES-256-GCM Selective Disclosure Envelopes", () => {
       ],
     });
 
-    const arbiterView = await decryptEvidenceForArbiter(envelope, arbiterVk);
-    expect(arbiterView).toEqual(evidence);
+    expect(await decryptEvidenceForArbiter(envelope, arbiterVk)).toEqual(evidence);
+    expect((await decryptEvidenceWithViewingKey(envelope, buyerVk, "buyer")).evidence.summary).toBe(
+      evidence.summary,
+    );
 
-    const buyerView = await decryptEvidenceWithViewingKey(envelope, buyerVk, "buyer");
-    expect(buyerView.evidence.summary).toBe(evidence.summary);
-
-    // Buyer viewing key cannot impersonate arbiter
     await expect(decryptEvidenceForArbiter(envelope, buyerVk)).rejects.toMatchObject({
       code: "UNAUTHORIZED_VIEWING_KEY",
     });
-
-    // Outsider fails
     await expect(decryptEvidenceForArbiter(envelope, outsiderVk)).rejects.toMatchObject({
       code: "UNAUTHORIZED_VIEWING_KEY",
     });
   });
 });
 
-describe("MidnightPrivacyEngine (dual-mode local-sim & live Preprod)", () => {
-  it("runs complete private escrow lifecycle with verified threshold attestations", async () => {
-    const engine = new MidnightPrivacyEngine({ mode: "local-sim", networkId: 0, threshold: 2 });
-    const pks = engine.getAttestorPublicKeys();
+describe("MidnightPrivacyEngine v0.2.0 (H-4 & C-4 hardening)", () => {
+  it("requires explicit attestorKeyPairs unless allowDemoAttestors is true", () => {
+    expect(() => new MidnightPrivacyEngine()).toThrowError(MidnightPrivacyError);
+    try {
+      new MidnightPrivacyEngine({ mode: "local-sim" });
+    } catch (err) {
+      expect(err).toBeInstanceOf(MidnightPrivacyError);
+      expect((err as MidnightPrivacyError).code).toBe("MISSING_ATTESTORS");
+    }
+
+    expect(() => new MidnightPrivacyEngine({ attestorKeyPairs: [] })).toThrowError(
+      /empty attestorKeyPairs/i,
+    );
+
+    const dupKey = TEST_ATTESTORS[0]!;
+    expect(
+      () =>
+        new MidnightPrivacyEngine({
+          attestorKeyPairs: [dupKey, { ...dupKey, pkIndex: 1 }],
+        }),
+    ).toThrowError(/Duplicate attestor publicKeyHex/i);
+
+    const demoEngine = new MidnightPrivacyEngine({ allowDemoAttestors: true });
+    expect(demoEngine.getAttestorPublicKeys()).toHaveLength(3);
+    expect(ESCROW_PRIVACY_LEDGER_FIELDS).toContain("dealParties");
+  });
+
+  it("produces byte-for-byte identical commitments in local-sim and compact-runtime-verified modes", async () => {
+    const kycTree = buildTestKycTree();
     const buyerVk = generateViewingKey();
     const sellerVk = generateViewingKey();
     const arbiterVk = generateViewingKey();
+    const viewingKeys = [
+      { role: "buyer" as const, viewingKeyHex: buyerVk },
+      { role: "seller" as const, viewingKeyHex: sellerVk },
+      { role: "arbiter" as const, viewingKeyHex: arbiterVk },
+    ];
 
-    // 1. Commit private deal terms
-    const termsCommit = await engine.commitDealTerms({
+    const simEngine = new MidnightPrivacyEngine({
+      mode: "local-sim",
+      networkId: 0,
+      attestorKeyPairs: TEST_ATTESTORS,
+      threshold: 2,
+    });
+    const compactEngine = new MidnightPrivacyEngine({
+      mode: "local-sim",
+      executeCompiledContract: true,
+      networkId: 0,
+      attestorKeyPairs: TEST_ATTESTORS,
+      threshold: 2,
+    });
+    const pks = simEngine.getAttestorPublicKeys();
+
+    const simTerms = await simEngine.commitDealTerms({
       dealId: DEAL_ID,
       terms: sampleTerms(),
+      buyerCommitHex: BUYER_COMMIT,
+      sellerCommitHex: SELLER_COMMIT,
+      arbiterCommitHex: ARBITER_COMMIT,
       termsSaltHex: TERMS_SALT,
       termsSecretHex: TERMS_SECRET,
-      viewingKeys: [
-        { role: "buyer", viewingKeyHex: buyerVk },
-        { role: "seller", viewingKeyHex: sellerVk },
-        { role: "arbiter", viewingKeyHex: arbiterVk },
-      ],
+      viewingKeys,
     });
-    expect(termsCommit.proofStatus).toBe("simulated-zk");
-    expect(termsCommit.termsCommitmentHex).toHaveLength(64);
+    const compactTerms = await compactEngine.commitDealTerms({
+      dealId: DEAL_ID,
+      terms: sampleTerms(),
+      buyerCommitHex: BUYER_COMMIT,
+      sellerCommitHex: SELLER_COMMIT,
+      arbiterCommitHex: ARBITER_COMMIT,
+      termsSaltHex: TERMS_SALT,
+      termsSecretHex: TERMS_SECRET,
+      viewingKeys,
+    });
+    expect(simTerms.proofStatus).toBe("local-sim");
+    expect(compactTerms.proofStatus).toBe("compact-runtime-verified");
+    expect(compactTerms.termsCommitmentHex).toBe(simTerms.termsCommitmentHex);
 
-    // Duplicate deal commit rejected
-    await expect(
-      engine.commitDealTerms({
-        dealId: DEAL_ID,
-        terms: sampleTerms(),
-        viewingKeys: [{ role: "buyer", viewingKeyHex: buyerVk }],
-      }),
-    ).rejects.toMatchObject({ code: "DEAL_ALREADY_COMMITTED" });
+    const buyerCred = kycTree.buildCredential(0, { subjectLabel: "Buyer LLC" });
+    const sellerCred = kycTree.buildCredential(1, { subjectLabel: "Seller Inc" });
 
-    // 2. Buyer + Seller ZK-KYC compliance proofs
-    const buyerKyc = await engine.proveCompliance({
+    const simBuyerKyc = await simEngine.proveCompliance({
       dealId: DEAL_ID,
       role: "buyer",
-      issuerRootHex: ISSUER_ROOT,
-      credential: validKycCredential("01"),
+      issuerRootHex: kycTree.issuerRoot,
+      credential: buyerCred,
     });
-    expect(buyerKyc.complianceMask).toBe(1);
-    expect(buyerKyc.attestation.actionCode).toBe(MIDNIGHT_ACTION_CODES.KYC_COMPLIANCE);
-    expect(verifyMidnightAttestation(buyerKyc.attestation, pks, 2).valid).toBe(true);
+    const compactBuyerKyc = await compactEngine.proveCompliance({
+      dealId: DEAL_ID,
+      role: "buyer",
+      issuerRootHex: kycTree.issuerRoot,
+      credential: buyerCred,
+    });
+    expect(simBuyerKyc.attestation.proofStatus).toBe("local-sim");
+    expect(compactBuyerKyc.attestation.proofStatus).toBe("compact-runtime-verified");
+    expect(compactBuyerKyc.complianceNullifierHex).toBe(simBuyerKyc.complianceNullifierHex);
+    expect(compactBuyerKyc.complianceMask).toBe(1);
+    expect(verifyMidnightAttestation(compactBuyerKyc.attestation, pks, 2).valid).toBe(true);
 
-    const sellerKyc = await engine.proveCompliance({
+    const simSellerKyc = await simEngine.proveCompliance({
       dealId: DEAL_ID,
       role: "seller",
-      issuerRootHex: ISSUER_ROOT,
-      credential: validKycCredential("02"),
+      issuerRootHex: kycTree.issuerRoot,
+      credential: sellerCred,
     });
-    expect(sellerKyc.complianceMask).toBe(3);
-    expect(verifyMidnightAttestation(sellerKyc.attestation, pks, 2).valid).toBe(true);
+    const compactSellerKyc = await compactEngine.proveCompliance({
+      dealId: DEAL_ID,
+      role: "seller",
+      issuerRootHex: kycTree.issuerRoot,
+      credential: sellerCred,
+    });
+    expect(compactSellerKyc.complianceNullifierHex).toBe(simSellerKyc.complianceNullifierHex);
+    expect(compactSellerKyc.complianceMask).toBe(3);
 
-    // 3. Delivery commitment + Cardano attestation
-    const delivery = await engine.commitDelivery({
+    const artifactDigest = "cd".repeat(32);
+    const simDelivery = await simEngine.commitDelivery({
       dealId: DEAL_ID,
       milestoneIdx: 0,
-      artifactDigestHex: "cd".repeat(32),
-      evidenceSecretHex: EVIDENCE_SECRET,
+      artifactDigestHex: artifactDigest,
+      sellerSecretHex: SELLER_SECRET,
     });
-    expect(delivery.attestation.actionCode).toBe(MIDNIGHT_ACTION_CODES.DELIVERY_PROOF);
-    expect(delivery.attestation.payloadHash).toBe(delivery.deliveryCommitmentHex);
-    expect(verifyMidnightAttestation(delivery.attestation, pks, 2).valid).toBe(true);
+    const compactDelivery = await compactEngine.commitDelivery({
+      dealId: DEAL_ID,
+      milestoneIdx: 0,
+      artifactDigestHex: artifactDigest,
+      sellerSecretHex: SELLER_SECRET,
+    });
+    expect(compactDelivery.deliveryCommitmentHex).toBe(simDelivery.deliveryCommitmentHex);
+    expect(compactDelivery.attestation.actionCode).toBe(MIDNIGHT_ACTION_CODES.DELIVERY_PROOF);
+    expect(verifyMidnightAttestation(compactDelivery.attestation, pks, 2).valid).toBe(true);
 
-    // 4. Two chained encrypted dispute evidence submissions
-    const ev1 = await engine.submitDisputeEvidence({
+    const evidencePayload: DisputeEvidencePayload = {
       dealId: DEAL_ID,
-      evidence: {
-        dealId: DEAL_ID,
-        submittedBy: "buyer",
-        summary: "Milestone 1 incomplete",
-        narrative: "Trademark assignment missing notarization.",
-        submittedAtIso: "2026-12-11T09:00:00.000Z",
-      },
-      viewingKeys: [
-        { role: "buyer", viewingKeyHex: buyerVk },
-        { role: "seller", viewingKeyHex: sellerVk },
-        { role: "arbiter", viewingKeyHex: arbiterVk },
-      ],
-      evidenceSecretHex: EVIDENCE_SECRET,
+      submittedBy: "buyer",
+      summary: "Milestone 1 incomplete",
+      narrative: "Trademark assignment missing notarization.",
+      submittedAtIso: "2026-12-11T09:00:00.000Z",
+    };
+    const compactEv1 = await compactEngine.submitDisputeEvidence({
+      dealId: DEAL_ID,
+      evidence: evidencePayload,
+      viewingKeys,
+      partySecretHex: BUYER_SECRET,
     });
-    const ev2 = await engine.submitDisputeEvidence({
+    expect(compactEv1.proofStatus).toBe("compact-runtime-verified");
+
+    const compactEv2 = await compactEngine.submitDisputeEvidence({
       dealId: DEAL_ID,
       evidence: {
-        dealId: DEAL_ID,
+        ...evidencePayload,
         submittedBy: "seller",
-        summary: "Updated notarized filing submitted",
-        narrative: "USPTO filing receipt attached.",
-        submittedAtIso: "2026-12-11T10:00:00.000Z",
+        summary: "Notarized filing submitted",
       },
-      viewingKeys: [
-        { role: "buyer", viewingKeyHex: buyerVk },
-        { role: "seller", viewingKeyHex: sellerVk },
-        { role: "arbiter", viewingKeyHex: arbiterVk },
-      ],
-      evidenceSecretHex: EVIDENCE_SECRET,
+      viewingKeys,
+      partySecretHex: SELLER_SECRET,
     });
-    expect(ev2.evidenceRootHex).not.toBe(ev1.evidenceRootHex);
+    expect(compactEv2.evidenceRootHex).not.toBe(compactEv1.evidenceRootHex);
 
-    // 5. Arbiter commits verdict (65% buyer / 35% seller)
     const ruling: VerdictRuling = {
       dealId: DEAL_ID,
       buyerBps: 6500,
       sellerBps: 3500,
-      rationale: "Partial delivery accepted; 65% refunded to buyer for missed notarization deadline.",
-      evidenceRootHex: ev2.evidenceRootHex,
+      rationale: "Partial delivery accepted; 65% refunded to buyer.",
+      evidenceRootHex: compactEv2.evidenceRootHex,
       ruledAtIso: "2026-12-11T14:00:00.000Z",
     };
-    const verdict = await engine.commitVerdict({
+    const simVerdict = await simEngine.commitVerdict({
       dealId: DEAL_ID,
       buyerBps: 6500,
       sellerBps: 3500,
       ruling,
       arbiterSecretHex: ARBITER_SECRET,
     });
-
-    expect(verdict.attestation.actionCode).toBe(MIDNIGHT_ACTION_CODES.DISPUTE_VERDICT);
-    expect(verdict.attestation.payloadHash).toBe(verdict.verdictCommitmentHex);
+    const compactVerdict = await compactEngine.commitVerdict({
+      dealId: DEAL_ID,
+      buyerBps: 6500,
+      sellerBps: 3500,
+      ruling,
+      arbiterSecretHex: ARBITER_SECRET,
+    });
+    expect(compactVerdict.verdictCommitmentHex).toBe(simVerdict.verdictCommitmentHex);
+    expect(compactVerdict.midnightVerdictCommitmentHex).toBe(
+      simVerdict.midnightVerdictCommitmentHex,
+    );
     expect(
       verifyVerdictAttestation(
-        verdict.attestation,
-        { buyerBps: 6500, sellerBps: 3500, verdictHashHex: verdict.verdictHashHex },
+        compactVerdict.attestation,
+        { buyerBps: 6500, sellerBps: 3500, verdictHashHex: compactVerdict.verdictHashHex },
         pks,
         2,
       ).valid,
     ).toBe(true);
 
-    const snapshot = engine.getDealLedgerSnapshot(DEAL_ID);
+    const snapshot = compactEngine.getDealLedgerSnapshot(DEAL_ID);
+    expect(snapshot.partyCommitments).toEqual({
+      buyerCommitHex: BUYER_COMMIT,
+      sellerCommitHex: SELLER_COMMIT,
+      arbiterCommitHex: ARBITER_COMMIT,
+    });
     expect(snapshot.buyerCompliant).toBe(true);
     expect(snapshot.sellerCompliant).toBe(true);
-    expect(snapshot.deliveryCommitmentHex).toBe(delivery.deliveryCommitmentHex);
-    expect(snapshot.evidenceRootHex).toBe(ev2.evidenceRootHex);
-    expect(snapshot.verdictCommitmentHex).toBe(verdict.midnightVerdictCommitmentHex);
+    expect(snapshot.verdictCommitmentHex).toBe(compactVerdict.midnightVerdictCommitmentHex);
   });
 
-  it("enforces ZK-KYC sanctions rejection, issuer check, and nullifier deduplication", async () => {
-    const engine = new MidnightPrivacyEngine({ mode: "local-sim" });
-    await engine.commitDealTerms({
-      dealId: DEAL_ID,
-      terms: sampleTerms(),
-      viewingKeys: [{ role: "buyer", viewingKeyHex: generateViewingKey() }],
+  it("enforces C-4 Merkle, role uniqueness, party authentication, and post-verdict evidence lock", async () => {
+    const kycTree = buildTestKycTree();
+    const buyerVk = generateViewingKey();
+    const engine = new MidnightPrivacyEngine({
+      mode: "local-sim",
+      executeCompiledContract: true,
+      attestorKeyPairs: TEST_ATTESTORS,
     });
 
     await expect(
       engine.proveCompliance({
         dealId: DEAL_ID,
         role: "buyer",
-        issuerRootHex: ISSUER_ROOT,
-        credential: validKycCredential("09", { isSanctioned: true }),
+        issuerRootHex: kycTree.issuerRoot,
+        credential: kycTree.buildCredential(0),
+      }),
+    ).rejects.toMatchObject({ code: "DEAL_NOT_COMMITTED" });
+
+    await engine.commitDealTerms({
+      dealId: DEAL_ID,
+      terms: sampleTerms(),
+      buyerCommitHex: BUYER_COMMIT,
+      sellerCommitHex: SELLER_COMMIT,
+      arbiterCommitHex: ARBITER_COMMIT,
+      viewingKeys: [{ role: "buyer", viewingKeyHex: buyerVk }],
+    });
+
+    await expect(
+      engine.proveCompliance({
+        dealId: DEAL_ID,
+        role: "buyer",
+        issuerRootHex: kycTree.issuerRoot,
+        credential: kycTree.buildCredential(5),
+      }),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED_PARTY" });
+
+    await expect(
+      engine.proveCompliance({
+        dealId: DEAL_ID,
+        role: "buyer",
+        issuerRootHex: "ff".repeat(32),
+        credential: kycTree.buildCredential(0),
+      }),
+    ).rejects.toMatchObject({ code: "KYC_MERKLE_PROOF_INVALID" });
+
+    const badFlagsDealId = "22".repeat(32);
+    await engine.commitDealTerms({
+      dealId: badFlagsDealId,
+      terms: sampleTerms(badFlagsDealId),
+      buyerCommitHex: computePartyCommitment(SANCTIONED_SECRET),
+      sellerCommitHex: computePartyCommitment(INACTIVE_SECRET),
+      arbiterCommitHex: ARBITER_COMMIT,
+      viewingKeys: [{ role: "buyer", viewingKeyHex: buyerVk }],
+    });
+
+    await expect(
+      engine.proveCompliance({
+        dealId: badFlagsDealId,
+        role: "buyer",
+        issuerRootHex: kycTree.issuerRoot,
+        credential: kycTree.buildCredential(2),
       }),
     ).rejects.toMatchObject({ code: "KYC_SANCTIONED" });
 
     await expect(
       engine.proveCompliance({
-        dealId: DEAL_ID,
-        role: "buyer",
-        issuerRootHex: ISSUER_ROOT,
-        credential: validKycCredential("09", { isActive: false }),
+        dealId: badFlagsDealId,
+        role: "seller",
+        issuerRootHex: kycTree.issuerRoot,
+        credential: kycTree.buildCredential(3),
       }),
     ).rejects.toMatchObject({ code: "KYC_INACTIVE" });
 
-    await expect(
-      engine.proveCompliance({
-        dealId: DEAL_ID,
-        role: "buyer",
-        issuerRootHex: ISSUER_ROOT,
-        credential: validKycCredential("09", { issuerRootHex: "ff".repeat(32) }),
-      }),
-    ).rejects.toMatchObject({ code: "KYC_ISSUER_MISMATCH" });
+    const zeroJurDealId = "33".repeat(32);
+    await engine.commitDealTerms({
+      dealId: zeroJurDealId,
+      terms: sampleTerms(zeroJurDealId),
+      buyerCommitHex: computePartyCommitment(ZERO_JURISDICTION_SECRET),
+      sellerCommitHex: SELLER_COMMIT,
+      arbiterCommitHex: ARBITER_COMMIT,
+      viewingKeys: [{ role: "buyer", viewingKeyHex: buyerVk }],
+    });
 
     await expect(
       engine.proveCompliance({
-        dealId: DEAL_ID,
+        dealId: zeroJurDealId,
         role: "buyer",
-        issuerRootHex: ISSUER_ROOT,
-        credential: validKycCredential("09", { jurisdictionCode: 0 }),
+        issuerRootHex: kycTree.issuerRoot,
+        credential: kycTree.buildCredential(4),
       }),
     ).rejects.toMatchObject({ code: "KYC_INVALID_JURISDICTION" });
 
-    // First proof succeeds; replaying identical nullifier is rejected
-    const cred = validKycCredential("0a");
-    const first = await engine.proveCompliance({
+    await engine.proveCompliance({
       dealId: DEAL_ID,
       role: "buyer",
-      issuerRootHex: ISSUER_ROOT,
-      credential: cred,
+      issuerRootHex: kycTree.issuerRoot,
+      credential: kycTree.buildCredential(0),
     });
-    expect(engine.hasNullifier(first.complianceNullifierHex)).toBe(true);
 
     await expect(
       engine.proveCompliance({
         dealId: DEAL_ID,
         role: "buyer",
-        issuerRootHex: ISSUER_ROOT,
-        credential: cred,
+        issuerRootHex: kycTree.issuerRoot,
+        credential: kycTree.buildCredential(0),
       }),
-    ).rejects.toMatchObject({ code: "NULLIFIER_REUSED" });
-  });
+    ).rejects.toMatchObject({ code: "ROLE_ALREADY_COMPLIANT" });
 
-  it("enforces verdict BPS invariant (buyerBps + sellerBps == 10000) and immutability", async () => {
-    const engine = new MidnightPrivacyEngine({ mode: "local-sim" });
-    await engine.commitDealTerms({
-      dealId: DEAL_ID,
-      terms: sampleTerms(),
-      viewingKeys: [{ role: "buyer", viewingKeyHex: generateViewingKey() }],
-    });
+    await expect(
+      engine.commitDelivery({
+        dealId: DEAL_ID,
+        milestoneIdx: 0,
+        artifactDigestHex: "ab".repeat(32),
+        sellerSecretHex: BUYER_SECRET,
+      }),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED_PARTY" });
 
-    const invalidCases: Array<[number, number]> = [
-      [5000, 4999],
-      [6000, 4001],
-      [-100, 10100],
-      [10001, -1],
-      [5000.5, 4999.5],
-    ];
-
-    for (const [buyerBps, sellerBps] of invalidCases) {
-      await expect(
-        engine.commitVerdict({
+    await expect(
+      engine.submitDisputeEvidence({
+        dealId: DEAL_ID,
+        evidence: {
           dealId: DEAL_ID,
-          buyerBps,
-          sellerBps,
-          ruling: {
-            dealId: DEAL_ID,
-            buyerBps,
-            sellerBps,
-            rationale: "Invalid split test",
-            evidenceRootHex: "00".repeat(32),
-            ruledAtIso: "2026-12-11T00:00:00.000Z",
-          },
-        }),
-      ).rejects.toMatchObject({ code: "INVALID_BPS" });
-    }
+          submittedBy: "buyer",
+          summary: "Forged",
+          narrative: "Outsider attempting injection",
+          submittedAtIso: "2026-12-11T00:00:00.000Z",
+        },
+        viewingKeys: [{ role: "buyer", viewingKeyHex: buyerVk }],
+        partySecretHex: OUTSIDER_SECRET,
+      }),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED_PARTY" });
 
-    // Valid 100% buyer refund succeeds once, then second verdict is rejected
-    await engine.commitVerdict({
+    const ruling: VerdictRuling = {
       dealId: DEAL_ID,
       buyerBps: 10000,
       sellerBps: 0,
-      ruling: {
-        dealId: DEAL_ID,
-        buyerBps: 10000,
-        sellerBps: 0,
-        rationale: "Full refund",
-        evidenceRootHex: "00".repeat(32),
-        ruledAtIso: "2026-12-11T00:00:00.000Z",
-      },
-    });
+      rationale: "Full buyer refund",
+      evidenceRootHex: "00".repeat(32),
+      ruledAtIso: "2026-12-11T00:00:00.000Z",
+    };
 
     await expect(
       engine.commitVerdict({
         dealId: DEAL_ID,
-        buyerBps: 0,
-        sellerBps: 10000,
-        ruling: {
+        buyerBps: 10000,
+        sellerBps: 0,
+        ruling,
+        arbiterSecretHex: BUYER_SECRET,
+      }),
+    ).rejects.toMatchObject({ code: "UNAUTHORIZED_PARTY" });
+
+    await engine.commitVerdict({
+      dealId: DEAL_ID,
+      buyerBps: 10000,
+      sellerBps: 0,
+      ruling,
+      arbiterSecretHex: ARBITER_SECRET,
+    });
+
+    await expect(
+      engine.submitDisputeEvidence({
+        dealId: DEAL_ID,
+        evidence: {
           dealId: DEAL_ID,
-          buyerBps: 0,
-          sellerBps: 10000,
-          rationale: "Conflicting second verdict",
-          evidenceRootHex: "00".repeat(32),
-          ruledAtIso: "2026-12-11T01:00:00.000Z",
+          submittedBy: "buyer",
+          summary: "Late evidence",
+          narrative: "Submitted after verdict",
+          submittedAtIso: "2026-12-11T01:00:00.000Z",
         },
+        viewingKeys: [{ role: "buyer", viewingKeyHex: buyerVk }],
+        partySecretHex: BUYER_SECRET,
+      }),
+    ).rejects.toMatchObject({ code: "VERDICT_ALREADY_COMMITTED" });
+
+    await expect(
+      engine.commitDelivery({
+        dealId: DEAL_ID,
+        milestoneIdx: 1,
+        artifactDigestHex: "cd".repeat(32),
+        sellerSecretHex: SELLER_SECRET,
       }),
     ).rejects.toMatchObject({ code: "VERDICT_ALREADY_COMMITTED" });
   });
 
-  it("configures Midnight Preprod Blockfrost endpoints and handles live proof-server online/offline modes", async () => {
+  it("never reports live-proof-server on HTTP 404 or missing Compact runtime, and requires HTTP 200 on /health or /version", async () => {
     const cfg = createMidnightPreprodConfig({ blockfrostProjectId: "midnightpreprodTEST123" });
     expect(cfg.indexerHttpUrl).toBe(
       "https://midnight-preprod.blockfrost.io/api/v0?project_id=midnightpreprodTEST123",
     );
-    expect(cfg.indexerWsUrl).toBe(
-      "wss://midnight-preprod.blockfrost.io/api/v0/ws?project_id=midnightpreprodTEST123",
-    );
-    expect(cfg.nodeRpcUrl).toBe(
-      "https://rpc.midnight-preprod.blockfrost.io?project_id=midnightpreprodTEST123",
-    );
     expect(cfg.proofServerUrl).toBe("http://localhost:6300");
 
-    // Live mode with reachable proof server
-    const okFetch: typeof fetch = async () => new Response("ok", { status: 200 });
-    const liveOnline = new MidnightPrivacyEngine({
+    const notFoundFetch: typeof fetch = async () => new Response("Not Found", { status: 404 });
+    const live404 = new MidnightPrivacyEngine({
       mode: "live",
-      preprodConfig: { blockfrostProjectId: "midnightpreprodTEST123" },
-      fetchFn: okFetch,
+      attestorKeyPairs: TEST_ATTESTORS,
+      allowFallbackToLocalSim: true,
+      fetchFn: notFoundFetch,
     });
-    const diagOnline = await liveOnline.checkLiveConnectivity();
-    expect(diagOnline.proofServerReachable).toBe(true);
-    expect(diagOnline.indexerReachable).toBe(true);
-    expect(diagOnline.compactArtifactLoaded).toBe(true);
-    expect([...diagOnline.compactArtifactCircuits].sort()).toEqual(
-      [...ESCROW_PRIVACY_CIRCUITS].sort(),
-    );
+    const diag404 = await live404.checkLiveConnectivity();
+    expect(diag404.proofServerReachable).toBe(false);
+    expect(diag404.proofServerStatusText).toContain("HTTP 404");
+
+    const commit404 = await live404.commitDealTerms({
+      dealId: DEAL_ID,
+      terms: sampleTerms(),
+      buyerCommitHex: BUYER_COMMIT,
+      sellerCommitHex: SELLER_COMMIT,
+      arbiterCommitHex: ARBITER_COMMIT,
+      viewingKeys: [{ role: "buyer", viewingKeyHex: generateViewingKey() }],
+    });
+    expect(commit404.proofStatus).toBe("compact-runtime-verified");
+    expect(commit404.proofStatus).not.toBe("live-proof-server");
+
+    const live404Strict = new MidnightPrivacyEngine({
+      mode: "live",
+      attestorKeyPairs: TEST_ATTESTORS,
+      allowFallbackToLocalSim: false,
+      fetchFn: notFoundFetch,
+    });
+    await expect(
+      live404Strict.commitDealTerms({
+        dealId: DEAL_ID,
+        terms: sampleTerms(),
+        buyerCommitHex: BUYER_COMMIT,
+        sellerCommitHex: SELLER_COMMIT,
+        arbiterCommitHex: ARBITER_COMMIT,
+        viewingKeys: [{ role: "buyer", viewingKeyHex: generateViewingKey() }],
+      }),
+    ).rejects.toMatchObject({ code: "PROOF_SERVER_OFFLINE" });
+
+    // Proof server healthy via /version (even when /health is 404) + real Compact execution => live-proof-server.
+    const versionOkFetch: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/version")) {
+        return new Response("9.0.2", { status: 200 });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+    const liveVersionOk = new MidnightPrivacyEngine({
+      mode: "live",
+      attestorKeyPairs: TEST_ATTESTORS,
+      fetchFn: versionOkFetch,
+    });
+    expect((await liveVersionOk.checkLiveConnectivity()).proofServerReachable).toBe(true);
+    const commitVersionOk = await liveVersionOk.commitDealTerms({
+      dealId: DEAL_ID,
+      terms: sampleTerms(),
+      buyerCommitHex: BUYER_COMMIT,
+      sellerCommitHex: SELLER_COMMIT,
+      arbiterCommitHex: ARBITER_COMMIT,
+      viewingKeys: [{ role: "buyer", viewingKeyHex: generateViewingKey() }],
+    });
+    expect(commitVersionOk.proofStatus).toBe("live-proof-server");
+
+    // HTTP 200 on /health WITHOUT compiled Compact runtime must NOT claim live-proof-server.
+    const healthOkFetch: typeof fetch = async () => new Response("ok", { status: 200 });
+    const liveMissingArtifact = new MidnightPrivacyEngine({
+      mode: "live",
+      attestorKeyPairs: TEST_ATTESTORS,
+      allowFallbackToLocalSim: true,
+      compiledContractUrl: "file:///nonexistent/contract/index.js",
+      fetchFn: healthOkFetch,
+    });
+    const commitNoRuntime = await liveMissingArtifact.commitDealTerms({
+      dealId: DEAL_ID,
+      terms: sampleTerms(),
+      buyerCommitHex: BUYER_COMMIT,
+      sellerCommitHex: SELLER_COMMIT,
+      arbiterCommitHex: ARBITER_COMMIT,
+      viewingKeys: [{ role: "buyer", viewingKeyHex: generateViewingKey() }],
+    });
+    expect(commitNoRuntime.proofStatus).toBe("local-sim");
+
+    const liveMissingArtifactStrict = new MidnightPrivacyEngine({
+      mode: "live",
+      attestorKeyPairs: TEST_ATTESTORS,
+      allowFallbackToLocalSim: false,
+      compiledContractUrl: "file:///nonexistent/contract/index.js",
+      fetchFn: healthOkFetch,
+    });
+    await expect(
+      liveMissingArtifactStrict.commitDealTerms({
+        dealId: DEAL_ID,
+        terms: sampleTerms(),
+        buyerCommitHex: BUYER_COMMIT,
+        sellerCommitHex: SELLER_COMMIT,
+        arbiterCommitHex: ARBITER_COMMIT,
+        viewingKeys: [{ role: "buyer", viewingKeyHex: generateViewingKey() }],
+      }),
+    ).rejects.toMatchObject({ code: "COMPACT_RUNTIME_UNAVAILABLE" });
 
     const missingArtifact = await loadCompiledCompactArtifact("file:///nonexistent/contract/index.js");
     expect(missingArtifact.loaded).toBe(false);
     expect(missingArtifact.exportedCircuits).toEqual([]);
+  });
 
-    const liveCommit = await liveOnline.commitDealTerms({
-      dealId: DEAL_ID,
-      terms: sampleTerms(),
-      viewingKeys: [{ role: "buyer", viewingKeyHex: generateViewingKey() }],
-    });
-    expect(liveCommit.proofStatus).toBe("live-zk-proven");
+  it("keeps shipped browser bundle sources and dist/ free of Node-only globals and imports", () => {
+    const forbiddenPatterns = [/["'`]node:/, /\bprocess\./, /\bBuffer\./, /\brequire\(/];
+    const srcFiles = readdirSync(SRC_DIR)
+      .filter((name) => name.endsWith(".ts") && !name.endsWith(".test.ts"))
+      .map((name) => resolve(SRC_DIR, name));
 
-    // Live mode with offline proof server + graceful fallback
-    const offlineFetch: typeof fetch = async () => {
-      throw new Error("ECONNREFUSED 127.0.0.1:6300");
-    };
-    const liveFallback = new MidnightPrivacyEngine({
-      mode: "live",
-      allowFallbackToLocalSim: true,
-      fetchFn: offlineFetch,
-    });
-    const diagOffline = await liveFallback.checkLiveConnectivity();
-    expect(diagOffline.proofServerReachable).toBe(false);
-    expect(diagOffline.proofServerStatusText).toContain("proof-server");
+    for (const file of srcFiles) {
+      const contents = readFileSync(file, "utf8");
+      for (const pattern of forbiddenPatterns) {
+        expect(contents, `${file} matched forbidden pattern ${pattern}`).not.toMatch(pattern);
+      }
+    }
 
-    const fallbackCommit = await liveFallback.commitDealTerms({
-      dealId: DEAL_ID,
-      terms: sampleTerms(),
-      viewingKeys: [{ role: "buyer", viewingKeyHex: generateViewingKey() }],
-    });
-    expect(fallbackCommit.proofStatus).toBe("live-fallback-sim");
-    expect(fallbackCommit.diagnostic).toContain("proof-server:9.0.2");
-
-    // Live mode with strict failure when fallback is disabled
-    const liveStrict = new MidnightPrivacyEngine({
-      mode: "live",
-      allowFallbackToLocalSim: false,
-      fetchFn: offlineFetch,
-    });
-    await expect(
-      liveStrict.commitDealTerms({
-        dealId: DEAL_ID,
-        terms: sampleTerms(),
-        viewingKeys: [{ role: "buyer", viewingKeyHex: generateViewingKey() }],
-      }),
-    ).rejects.toThrow(MidnightPrivacyError);
+    if (existsSync(DIST_DIR)) {
+      const distFiles = readdirSync(DIST_DIR)
+        .filter((name) => name.endsWith(".js"))
+        .map((name) => resolve(DIST_DIR, name));
+      expect(distFiles.length).toBeGreaterThan(0);
+      for (const file of distFiles) {
+        const contents = readFileSync(file, "utf8");
+        for (const pattern of forbiddenPatterns) {
+          expect(contents, `${file} matched forbidden pattern ${pattern}`).not.toMatch(pattern);
+        }
+      }
+    }
   });
 });

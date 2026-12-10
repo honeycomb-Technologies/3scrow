@@ -2,12 +2,29 @@ pragma language_version >= 0.20;
 
 import CompactStandardLibrary;
 
+export struct DealPartyCommitments {
+  buyerCommit: Bytes<32>;
+  sellerCommit: Bytes<32>;
+  arbiterCommit: Bytes<32>;
+}
+
 export struct KycCredentialWitness {
   subjectSecret: Bytes<32>;
-  issuerRoot: Bytes<32>;
   isActive: Boolean;
   isSanctioned: Boolean;
   jurisdictionCode: Uint<16>;
+  leafSalt: Bytes<32>;
+  merkleSiblings: Vector<4, Bytes<32>>;
+  merklePathBits: Vector<4, Boolean>;
+}
+
+struct KycLeaf {
+  domain: Bytes<32>;
+  subjectSecret: Bytes<32>;
+  isActive: Boolean;
+  isSanctioned: Boolean;
+  jurisdictionCode: Uint<16>;
+  leafSalt: Bytes<32>;
 }
 
 struct DeliveryPreimage {
@@ -27,26 +44,60 @@ struct VerdictPreimage {
   arbiterSecret: Bytes<32>;
 }
 
-// Public ledger commitments only — zero PII, zero raw deal text, zero evidence plaintext.
+// Public ledger commitments only; raw deal terms, PII, and evidence stay off-chain.
 export ledger dealTerms: Map<Bytes<32>, Bytes<32>>;
+export ledger dealParties: Map<Bytes<32>, DealPartyCommitments>;
 export ledger kycNullifiers: Map<Bytes<32>, Boolean>;
 export ledger dealCompliance: Map<Bytes<32>, Uint<8>>;
 export ledger deliveryCommitments: Map<Bytes<32>, Bytes<32>>;
 export ledger evidenceRoots: Map<Bytes<32>, Bytes<32>>;
 export ledger disputeVerdicts: Map<Bytes<32>, Bytes<32>>;
 
-// Private witnesses live strictly on the prover's local device and are never disclosed raw.
+// Private witnesses stay on the prover device and are never disclosed in plaintext.
 witness localTermsSecret(): Bytes<32>;
 witness localKycCredential(): KycCredentialWitness;
 witness localEvidenceSecret(): Bytes<32>;
 witness localArbiterSecret(): Bytes<32>;
 
+circuit partyCommitment(secret: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([
+    pad(32, "3scrow:party:v1"),
+    secret
+  ]);
+}
+
+circuit hashMerkleStep(
+  node: Bytes<32>,
+  sibling: Bytes<32>,
+  isRight: Boolean
+): Bytes<32> {
+  const left = isRight ? sibling : node;
+  const right = isRight ? node : sibling;
+  return persistentHash<Vector<3, Bytes<32>>>([
+    pad(32, "3scrow:kyc-node:v1"),
+    left,
+    right
+  ]);
+}
+
 export circuit commitDealTerms(
   dealId: Bytes<32>,
-  termsDigest: Bytes<32>
+  termsDigest: Bytes<32>,
+  buyerCommit: Bytes<32>,
+  sellerCommit: Bytes<32>,
+  arbiterCommit: Bytes<32>
 ): Bytes<32> {
   const publicDealId = disclose(dealId);
   assert(!dealTerms.member(publicDealId), "Deal terms already committed");
+  assert(!dealParties.member(publicDealId), "Deal parties already committed");
+
+  const zero32 = pad(32, "");
+  const publicBuyerCommit = disclose(buyerCommit);
+  const publicSellerCommit = disclose(sellerCommit);
+  const publicArbiterCommit = disclose(arbiterCommit);
+  assert(publicBuyerCommit != zero32, "Buyer commitment must be non-zero");
+  assert(publicSellerCommit != zero32, "Seller commitment must be non-zero");
+  assert(publicArbiterCommit != zero32, "Arbiter commitment must be non-zero");
 
   const secret = localTermsSecret();
   const commitment = persistentHash<Vector<4, Bytes<32>>>([
@@ -58,6 +109,11 @@ export circuit commitDealTerms(
   const publicCommitment = disclose(commitment);
 
   dealTerms.insert(publicDealId, publicCommitment);
+  dealParties.insert(publicDealId, DealPartyCommitments {
+    buyerCommit: publicBuyerCommit,
+    sellerCommit: publicSellerCommit,
+    arbiterCommit: publicArbiterCommit
+  });
   return publicCommitment;
 }
 
@@ -66,37 +122,64 @@ export circuit proveCompliance(
   roleBit: Uint<8>,
   issuerRoot: Bytes<32>
 ): Bytes<32> {
-  assert(roleBit == 1 || roleBit == 2, "Role bit must be 1 (buyer) or 2 (seller)");
+  const publicDealId = disclose(dealId);
+  const publicRoleBit = disclose(roleBit);
+  assert(dealTerms.member(publicDealId), "Deal terms not committed");
+  assert(dealParties.member(publicDealId), "Deal parties not committed");
+  assert(
+    publicRoleBit == 1 || publicRoleBit == 2,
+    "Role bit must be 1 (buyer) or 2 (seller)"
+  );
+
+  const currentMask: Uint<8> = dealCompliance.member(publicDealId)
+    ? dealCompliance.lookup(publicDealId)
+    : (0 as Uint<8>);
+  assert(
+    currentMask != publicRoleBit && currentMask != 3,
+    "Compliance already proved for this deal role"
+  );
+
+  const parties = dealParties.lookup(publicDealId);
+  const expectedPartyCommit = publicRoleBit == 1
+    ? parties.buyerCommit
+    : parties.sellerCommit;
 
   const cred = localKycCredential();
+  assert(
+    partyCommitment(cred.subjectSecret) == expectedPartyCommit,
+    "KYC credential subject does not match committed deal party"
+  );
   assert(cred.isActive, "KYC credential is inactive or expired");
   assert(!cred.isSanctioned, "Subject is on sanctions list");
-  assert(cred.issuerRoot == issuerRoot, "KYC issuer root mismatch");
   assert(cred.jurisdictionCode != 0, "Invalid jurisdiction code");
 
-  const roleTag = roleBit == 1 ? pad(32, "role:buyer") : pad(32, "role:seller");
+  const leaf = persistentHash<KycLeaf>(KycLeaf {
+    domain: pad(32, "3scrow:kyc-leaf:v1"),
+    subjectSecret: cred.subjectSecret,
+    isActive: cred.isActive,
+    isSanctioned: cred.isSanctioned,
+    jurisdictionCode: cred.jurisdictionCode,
+    leafSalt: cred.leafSalt
+  });
+  const h0 = hashMerkleStep(leaf, cred.merkleSiblings[0], cred.merklePathBits[0]);
+  const h1 = hashMerkleStep(h0, cred.merkleSiblings[1], cred.merklePathBits[1]);
+  const h2 = hashMerkleStep(h1, cred.merkleSiblings[2], cred.merklePathBits[2]);
+  const computedRoot = hashMerkleStep(h2, cred.merkleSiblings[3], cred.merklePathBits[3]);
+  assert(computedRoot == issuerRoot, "KYC credential not in issuer Merkle tree");
+
+  const roleTag = publicRoleBit == 1 ? pad(32, "role:buyer") : pad(32, "role:seller");
   const nullifier = persistentHash<Vector<4, Bytes<32>>>([
     pad(32, "3scrow:kyc:v1"),
     dealId,
     roleTag,
     cred.subjectSecret
   ]);
-
-  const publicDealId = disclose(dealId);
-  const publicRoleBit = disclose(roleBit);
   const publicNullifier = disclose(nullifier);
 
   assert(!kycNullifiers.member(publicNullifier), "Compliance nullifier already used");
   kycNullifiers.insert(publicNullifier, true);
 
-  const currentMask: Uint<8> = dealCompliance.member(publicDealId)
-    ? dealCompliance.lookup(publicDealId)
-    : (0 as Uint<8>);
-
-  const nextMask: Uint<8> = currentMask == 0
-    ? publicRoleBit
-    : (currentMask == publicRoleBit || currentMask == 3 ? currentMask : (3 as Uint<8>));
-
+  const nextMask: Uint<8> = currentMask == 0 ? publicRoleBit : (3 as Uint<8>);
   dealCompliance.insert(publicDealId, nextMask);
   return publicNullifier;
 }
@@ -108,8 +191,16 @@ export circuit commitDelivery(
 ): Bytes<32> {
   const publicDealId = disclose(dealId);
   assert(dealTerms.member(publicDealId), "Deal terms not committed");
+  assert(dealParties.member(publicDealId), "Deal parties not committed");
+  assert(!disputeVerdicts.member(publicDealId), "Cannot record delivery after verdict is committed");
 
+  const parties = dealParties.lookup(publicDealId);
   const secret = localEvidenceSecret();
+  assert(
+    partyCommitment(secret) == parties.sellerCommit,
+    "Only committed seller may record delivery"
+  );
+
   const commitment = persistentHash<DeliveryPreimage>(DeliveryPreimage {
     domain: pad(32, "3scrow:delivery:v1"),
     dealId: dealId,
@@ -129,12 +220,21 @@ export circuit submitDisputeEvidence(
 ): Bytes<32> {
   const publicDealId = disclose(dealId);
   assert(dealTerms.member(publicDealId), "Deal terms not committed");
+  assert(dealParties.member(publicDealId), "Deal parties not committed");
+  assert(!disputeVerdicts.member(publicDealId), "Dispute evidence locked after verdict");
+
+  const parties = dealParties.lookup(publicDealId);
+  const secret = localEvidenceSecret();
+  const callerCommit = partyCommitment(secret);
+  assert(
+    callerCommit == parties.buyerCommit || callerCommit == parties.sellerCommit,
+    "Only committed buyer or seller may submit dispute evidence"
+  );
 
   const prevRoot = evidenceRoots.member(publicDealId)
     ? evidenceRoots.lookup(publicDealId)
     : pad(32, "");
 
-  const secret = localEvidenceSecret();
   const nextRoot = persistentHash<Vector<5, Bytes<32>>>([
     pad(32, "3scrow:evidence:v1"),
     dealId,
@@ -156,6 +256,7 @@ export circuit commitVerdict(
 ): Bytes<32> {
   const publicDealId = disclose(dealId);
   assert(dealTerms.member(publicDealId), "Deal terms not committed");
+  assert(dealParties.member(publicDealId), "Deal parties not committed");
   assert(!disputeVerdicts.member(publicDealId), "Verdict already committed");
   assert(buyerBps <= 10000 && sellerBps <= 10000, "BPS out of range");
   assert(
@@ -163,7 +264,13 @@ export circuit commitVerdict(
     "Verdict BPS split must sum to 10000"
   );
 
+  const parties = dealParties.lookup(publicDealId);
   const arbiterSecret = localArbiterSecret();
+  assert(
+    partyCommitment(arbiterSecret) == parties.arbiterCommit,
+    "Only committed arbiter may commit verdict"
+  );
+
   const commitment = persistentHash<VerdictPreimage>(VerdictPreimage {
     domain: pad(32, "3scrow:verdict:v1"),
     dealId: dealId,

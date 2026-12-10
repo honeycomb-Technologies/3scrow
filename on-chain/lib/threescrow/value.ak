@@ -30,7 +30,6 @@ pub type ResolutionSplit {
   seller_net: Int,
 }
 
-/// Ceiling protocol fee per spec/3scrow.md §3.1.
 pub fn calc_protocol_fee(gross: Int, bps: Int) -> Int {
   if gross <= 0 || bps <= 0 {
     0
@@ -39,7 +38,6 @@ pub fn calc_protocol_fee(gross: Int, bps: Int) -> Int {
   }
 }
 
-/// Ceiling broker fee per spec/3scrow.md §3.1.
 pub fn calc_broker_fee(gross: Int, broker: Option<BrokerConfig>) -> Int {
   when broker is {
     None -> 0
@@ -52,9 +50,7 @@ pub fn calc_broker_fee(gross: Int, broker: Option<BrokerConfig>) -> Int {
   }
 }
 
-/// Broker fee bounded by remaining `gross - protocol_fee` so `gross == 1` with
-/// both ceiling fees cannot underflow `seller_net`. Identical to `calc_broker_fee`
-/// for all `gross >= 2` under valid fee caps.
+/// Cap broker fee at `gross - protocol_fee` so `gross == 1` with dual ceiling fees cannot underflow.
 pub fn calc_capped_broker_fee(
   gross: Int,
   protocol_fee: Int,
@@ -64,7 +60,6 @@ pub fn calc_capped_broker_fee(
   math.min(raw, math.max(0, gross - protocol_fee))
 }
 
-/// Floor linear-vesting holdback per spec/3scrow.md §3.1.
 pub fn calc_holdback(net_seller_pre_holdback: Int, holdback_bps: Int) -> Int {
   if net_seller_pre_holdback <= 0 || holdback_bps <= 0 {
     0
@@ -73,7 +68,6 @@ pub fn calc_holdback(net_seller_pre_holdback: Int, holdback_bps: Int) -> Int {
   }
 }
 
-/// Pure non-final milestone payout breakdown.
 pub fn calc_milestone_split(
   gross: Int,
   protocol_fee_bps: Int,
@@ -85,7 +79,6 @@ pub fn calc_milestone_split(
   MilestoneSplit { protocol_fee, broker_fee, seller_net }
 }
 
-/// Pure final release payout breakdown including optional vesting holdback.
 pub fn calc_final_split(
   gross: Int,
   protocol_fee_bps: Int,
@@ -100,8 +93,6 @@ pub fn calc_final_split(
   FinalSplit { protocol_fee, broker_fee, holdback_amount, immediate_seller }
 }
 
-/// Pure dispute verdict payout breakdown: protocol fee on `remaining`, split
-/// `distributable` by `(buyer_bps, seller_bps)`, broker fee on `seller_gross`.
 pub fn calc_dispute_split(
   remaining: Int,
   protocol_fee_bps: Int,
@@ -117,8 +108,6 @@ pub fn calc_dispute_split(
   ResolutionSplit { protocol_fee, broker_fee, buyer_share, seller_net }
 }
 
-/// Pure mutual override breakdown: 100% buyer refund incurs zero fees; fees
-/// apply strictly to `seller_gross`.
 pub fn calc_mutual_split(
   remaining: Int,
   protocol_fee_bps: Int,
@@ -133,7 +122,6 @@ pub fn calc_mutual_split(
   ResolutionSplit { protocol_fee, broker_fee, buyer_share, seller_net }
 }
 
-/// Strictly `{ADA >= min_ada, (beacon_policy, deal_id) == 1}` with zero dust.
 pub fn has_strict_unfunded_assets(
   val: Assets,
   beacon_policy: PolicyId,
@@ -146,8 +134,6 @@ pub fn has_strict_unfunded_assets(
   }
 }
 
-/// Strictly `{ADA >= min_ada, (beacon_policy, deal_id) == 1, stablecoin >= min_stablecoin}`
-/// with zero extraneous token dust.
 pub fn has_strict_funded_assets(
   val: Assets,
   beacon_policy: PolicyId,
@@ -174,8 +160,6 @@ pub fn has_strict_funded_assets(
   }
 }
 
-/// Strictly `{ADA >= min_ada, (beacon_policy, deal_id) == 1, stablecoin == exact_stablecoin}`
-/// with zero extraneous token dust.
 pub fn has_strict_funded_assets_exact(
   val: Assets,
   beacon_policy: PolicyId,
@@ -197,8 +181,6 @@ pub fn has_strict_funded_assets_exact(
   }
 }
 
-/// Verify an output pays at least `min_stablecoin` and `min_lovelace` to
-/// `recipient` carrying `InlineDatum(tag)` to prevent double satisfaction.
 pub fn has_tagged_payout(
   outputs: List<Output>,
   recipient: Address,
@@ -225,42 +207,46 @@ pub fn has_tagged_payout(
   )
 }
 
-/// Verify an atomic holdback output locked at ContractsLibrary `linear_vesting`
-/// (`Address(Script(vesting_script_hash), None)`) with exact `VestingDatum`
-/// and clean asset set (`{ADA, stablecoin}`).
-pub fn has_vesting_holdback_output(
-  outputs: List<Output>,
-  vesting_script_hash: ScriptHash,
+pub fn expected_vesting_datum(
   seller: Credential,
   buyer: Credential,
   stablecoin: AssetClass,
   holdback_amount: Int,
   start_time: Int,
   holdback_duration_ms: Int,
-) -> Bool {
-  let target_address = Address(Script(vesting_script_hash), None)
+) -> VestingDatum {
   let end_time = start_time + holdback_duration_ms
-  let expected_datum: Datum = InlineDatum(
-    VestingDatum {
-      beneficiary: seller,
-      locker: buyer,
-      vesting: [
-        VestedAsset {
-          policy: stablecoin.policy_id,
-          name: stablecoin.asset_name,
-          total: holdback_amount,
-        },
-      ],
-      start_time,
-      end_time,
-      recovery_time: end_time + holdback_recovery_buffer_ms,
-    },
-  )
+  VestingDatum {
+    beneficiary: seller,
+    locker: buyer,
+    vesting: [
+      VestedAsset {
+        policy: stablecoin.policy_id,
+        name: stablecoin.asset_name,
+        total: holdback_amount,
+      },
+    ],
+    start_time,
+    end_time,
+    recovery_time: end_time + holdback_recovery_buffer_ms,
+  }
+}
 
-  and {
-    holdback_amount > 0,
-    holdback_duration_ms > 0,
-    list.any(
+/// Count clean outputs locked at ContractsLibrary `linear_vesting` matching `expected_datum`
+/// so batched final releases cannot double-satisfy a single holdback output.
+pub fn count_matching_vesting_outputs(
+  outputs: List<Output>,
+  vesting_script_hash: ScriptHash,
+  expected_datum: VestingDatum,
+  stablecoin: AssetClass,
+  holdback_amount: Int,
+) -> Int {
+  if holdback_amount <= 0 {
+    0
+  } else {
+    let target_address = Address(Script(vesting_script_hash), None)
+    let expected_inline: Datum = InlineDatum(expected_datum)
+    list.count(
       outputs,
       fn(output) {
         let is_clean_vesting_value = assets.reduce(
@@ -274,7 +260,7 @@ pub fn has_vesting_holdback_output(
         )
         and {
           output.address == target_address,
-          output.datum == expected_datum,
+          output.datum == expected_inline,
           output.reference_script == None,
           assets.quantity_of(
             output.value,
@@ -284,6 +270,6 @@ pub fn has_vesting_holdback_output(
           is_clean_vesting_value,
         }
       },
-    ),
+    )
   }
 }

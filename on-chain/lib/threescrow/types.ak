@@ -33,6 +33,8 @@ pub const min_escrow_ada: Int = 2_000_000
 
 pub const max_milestones: Int = 10
 
+pub const max_tx_window_ms: Int = 1_800_000
+
 pub const holdback_recovery_buffer_ms: Int = 2_592_000_000
 
 pub const midnight_domain_prefix: ByteArray =
@@ -56,12 +58,12 @@ pub type EscrowConfig {
   vesting_script_hash: ScriptHash,
 }
 
-/// Constr 0 [EscrowConfig] — single-field shape required by ContractsLibrary `settings_typed`.
+/// Constr 0 [EscrowConfig] (single-field shape required by ContractsLibrary `settings_typed`).
 pub type ProtocolSettings {
   config: EscrowConfig,
 }
 
-/// Constr 0 [] | Constr 1 [Int, Option<Int>, Option<ByteArray>] | Constr 2 [Int, Bool, ByteArray]
+/// Constr 0 [] | Constr 1 [Int, Option<Int>, Option<ByteArray>] | Constr 2 [Int, Bool, Bool, ByteArray]
 pub type EscrowStatus {
   AwaitingFunding
   Funded {
@@ -69,13 +71,19 @@ pub type EscrowStatus {
     delivered_at: Option<Int>,
     delivery_hash: Option<ByteArray>,
   }
-  Disputed { disputed_at: Int, raised_by_buyer: Bool, evidence_root: ByteArray }
+  Disputed {
+    disputed_at: Int,
+    raised_by_buyer: Bool,
+    was_delivered: Bool,
+    evidence_root: ByteArray,
+  }
 }
 
-/// Constr 0 [Int, ByteArray, Bool]
+/// Constr 0 [Int, ByteArray, Int, Bool]
 pub type Milestone {
   amount: Int,
   spec_hash: ByteArray,
+  deadline: Int,
   released: Bool,
 }
 
@@ -85,7 +93,7 @@ pub type BrokerConfig {
   fee_bps: Int,
 }
 
-/// Constr 0 [19 fields, exact spec/3scrow.md order]
+/// Constr 0 [23 fields, exact spec/3scrow.md order]
 pub type EscrowDatum {
   deal_id: ByteArray,
   buyer: Credential,
@@ -98,17 +106,20 @@ pub type EscrowDatum {
   total_amount: Int,
   milestones: List<Milestone>,
   current_milestone: Int,
-  delivery_deadline: Int,
   inspection_period_ms: Int,
   holdback_bps: Int,
   holdback_duration_ms: Int,
   require_midnight_kyc: Bool,
   terms_hash: ByteArray,
   min_ada_lovelace: Int,
+  protocol_fee_bps: Int,
+  fee_treasury: Address,
+  midnight_gate: Credential,
+  dispute_timeout_ms: Int,
+  vesting_script_hash: ScriptHash,
   status: EscrowStatus,
 }
 
-/// Inline datum attached to payout outputs to prevent double satisfaction.
 /// Constr 0 [ByteArray, Int, Int]
 pub type PayoutTag {
   deal_id: ByteArray,
@@ -116,13 +127,11 @@ pub type PayoutTag {
   role_tag: Int,
 }
 
-/// Minting policy redeemer for `escrow_vault`.
 pub type EscrowMintRedeemer {
   CreateDeal { seed_utxo: OutputReference }
   BurnDeal { deal_id: ByteArray }
 }
 
-/// Spending validator redeemer for `escrow_vault`.
 pub type EscrowSpendRedeemer {
   FundEscrow
   CancelUnfunded

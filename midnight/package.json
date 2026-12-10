@@ -1,6 +1,6 @@
 {
   "name": "3scrow-midnight",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Midnight Network privacy, ZK-compliance, selective disclosure, and Cardano attestation bridge for 3scrow",
   "type": "module",
   "main": "./dist/index.js",

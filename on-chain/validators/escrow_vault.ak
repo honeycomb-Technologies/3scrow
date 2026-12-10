@@ -41,25 +41,13 @@ validator escrow_vault(
       output: transaction.resolve_input(tx.inputs, own_ref),
     }
     expect Script(own_policy) = own_input.output.address.payment_credential
-    // Reject spoofed UTxOs that were sent to the script address without the one-shot beacon NFT.
+    // Reject spoofed UTxOs placed at the script address without the one-shot beacon NFT.
     expect
       assets.quantity_of(own_input.output.value, own_policy, datum.deal_id) == 1
 
     when redeemer is {
-      FundEscrow -> {
-        let config = settings.read_config(
-          tx,
-          settings_policy,
-          settings_token_name,
-        )
-        transitions.validate_fund_escrow(
-          tx,
-          own_policy,
-          own_input,
-          datum,
-          config,
-        )
-      }
+      FundEscrow ->
+        transitions.validate_fund_escrow(tx, own_policy, own_input, datum)
       CancelUnfunded ->
         transitions.validate_cancel_unfunded(tx, own_policy, datum)
       MarkDelivered { delivery_hash } ->
@@ -70,48 +58,12 @@ validator escrow_vault(
           datum,
           delivery_hash,
         )
-      ApproveMilestone -> {
-        let config = settings.read_config(
-          tx,
-          settings_policy,
-          settings_token_name,
-        )
-        transitions.validate_approve_milestone(
-          tx,
-          own_policy,
-          own_input,
-          datum,
-          config,
-        )
-      }
-      ApproveFinal -> {
-        let config = settings.read_config(
-          tx,
-          settings_policy,
-          settings_token_name,
-        )
-        transitions.validate_approve_final(
-          tx,
-          own_policy,
-          own_input,
-          datum,
-          config,
-        )
-      }
-      AutoRelease -> {
-        let config = settings.read_config(
-          tx,
-          settings_policy,
-          settings_token_name,
-        )
-        transitions.validate_auto_release(
-          tx,
-          own_policy,
-          own_input,
-          datum,
-          config,
-        )
-      }
+      ApproveMilestone ->
+        transitions.validate_approve_milestone(tx, own_policy, own_input, datum)
+      ApproveFinal ->
+        transitions.validate_approve_final(tx, own_policy, own_input, datum)
+      AutoRelease ->
+        transitions.validate_auto_release(tx, own_policy, own_input, datum)
       RaiseDispute { evidence_root } ->
         transitions.validate_raise_dispute(
           tx,
@@ -120,55 +72,34 @@ validator escrow_vault(
           datum,
           evidence_root,
         )
-      ResolveDispute { buyer_bps, seller_bps, verdict_hash } -> {
-        let config = settings.read_config(
-          tx,
-          settings_policy,
-          settings_token_name,
-        )
+      ResolveDispute { buyer_bps, seller_bps, verdict_hash } ->
         transitions.validate_resolve_dispute(
           tx,
           own_policy,
           own_input,
           datum,
-          config,
           buyer_bps,
           seller_bps,
           verdict_hash,
         )
-      }
-      MutualOverride { buyer_bps, seller_bps } -> {
-        let config = settings.read_config(
-          tx,
-          settings_policy,
-          settings_token_name,
-        )
+      MutualOverride { buyer_bps, seller_bps } ->
         transitions.validate_mutual_override(
           tx,
           own_policy,
           own_input,
           datum,
-          config,
           buyer_bps,
           seller_bps,
         )
-      }
       TimeoutRefund ->
         transitions.validate_timeout_refund(tx, own_policy, own_input, datum)
-      ArbiterTimeoutFallback -> {
-        let config = settings.read_config(
-          tx,
-          settings_policy,
-          settings_token_name,
-        )
+      ArbiterTimeoutFallback ->
         transitions.validate_arbiter_timeout_fallback(
           tx,
           own_policy,
           own_input,
           datum,
-          config,
         )
-      }
     }
   }
 

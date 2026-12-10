@@ -1,26 +1,26 @@
 # 3scrow Protocol Specification
 
-**Version:** 0.1.0 (Cardano DevX Hackathon — Dec 10–13, 2026)  
+**Version:** 0.2.0 (Hardened after Wave 3 Adversarial Security Audit)  
 **Target Network:** Cardano Preprod (Conway Era, Plutus V3) + Midnight Preprod (Ledger 9, Compact 0.28)  
 **Built With:** `cardano-init v0.6.1`, `ContractsLibrary v0.2.0` (`authorization`, `withdraw_zero`, `settings`, `smart_wallet`, `vesting`), Aiken `v1.1.24`, MeshJS `v2.0.1`, Midnight Compact `0.36.1`.
 
 ---
 
-## 1. Overview & Motivation
+## 1. Overview
 
-3scrow is a non-custodial, stablecoin-powered alternative to Escrow.com combining:
-1. **Cardano L1 Settlement Vault (`on-chain/`):** Locks Cardano Native Asset stablecoins (`USDCx`, `USDM`, `tUSDCx`) behind composable Aiken validators with multi-milestone releases, inspection windows, atomic 3-way broker splits, M-of-N `SmartWallet` arbitration panels, timelocked `Settings` governance, and optional atomic `Linear Vesting` indemnity holdbacks.
-2. **Midnight Privacy & Compliance Layer (`midnight/`):** Solves why public blockchains fail real commercial escrow (M&A, domains, B2B contracts). Confidential deal terms/NDAs, ZK-KYC/OFAC compliance credentials, and private dispute evidence stay off public Cardano via Compact circuits & selective disclosure viewing keys; only 32-byte cryptographic commitments and domain-separated attestations cross into Cardano via a pluggable `withdraw-0` credential (`midnight_gate`).
+3scrow is a non-custodial, stablecoin-powered alternative to Escrow.com combining two layers:
+1. **Cardano L1 Settlement Vault (`on-chain/`):** Locks Cardano Native Asset stablecoins (`USDCx`, `USDM`, `tUSDCx`) behind composable Aiken validators with per-milestone deadlines, inspection windows, atomic 3-way broker splits, M-of-N withdraw-0 arbitration panels (`contracts_library/smart_wallet/checks`), timelocked `Settings` governance, and optional atomic `Linear Vesting` indemnity holdbacks.
+2. **Midnight Privacy and Compliance Layer (`midnight/`):** Keeps deal terms, NDAs, ZK-KYC Merkle credentials, and encrypted dispute evidence off public Cardano via Compact circuits and AES-256-GCM selective disclosure viewing keys. Only 32-byte commitments and domain-separated threshold attestations cross into Cardano through the pluggable `midnight_gate` withdraw-0 credential.
 
 ---
 
-## 2. Canonical On-Chain Data Model (Single Source of Truth)
+## 2. Canonical On-Chain Data Model
 
-All Plutus Data constructor indices and field orders below are normative across `on-chain/` (Aiken), `midnight/` (Compact/TS), `off-chain/` (MeshJS), and `frontend/`.
+All Plutus Data constructor indices and field orders below are normative across `on-chain/`, `midnight/`, `off-chain/`, and `frontend/`.
 
 ### 2.1 Protocol Settings (`ContractsLibrary` `settings_typed`, CIP-31 Reference Input)
 
-`settings_typed` enforces `SettingsDatum.current` has shape `Constr(0, [_])` (exactly one field). Therefore `ProtocolSettings` wraps `EscrowConfig` in a single field:
+`settings_typed` enforces `SettingsDatum.current` has shape `Constr(0, [_])`. `ProtocolSettings` wraps `EscrowConfig` in a single field:
 
 ```aiken
 /// Constr 0 [ByteArray, ByteArray]
@@ -31,9 +31,9 @@ pub type AssetClass {
 
 /// Constr 0 [Bool, Int, Address, List<AssetClass>, Credential, Int, Int, ScriptHash]
 pub type EscrowConfig {
-  paused: Bool,                           // 0: Emergency pause for new deal creation
+  paused: Bool,                           // 0: Pauses new deal creation only (in-flight deals remain unaffected)
   protocol_fee_bps: Int,                  // 1: 0..=200 (0%..=2%, default 40 = 0.40%)
-  fee_treasury: Address,                  // 2: Protocol fee destination (e.g., ContractsLibrary SmartWallet)
+  fee_treasury: Address,                  // 2: Spendable fee collector address (swept into SmartWallet Treasury)
   allowed_stablecoins: List<AssetClass>,  // 3: Allowlisted stablecoins (USDCx, USDM, tUSDCx)
   midnight_gate: Credential,              // 4: Pluggable Script/Key Credential for Midnight attestations
   min_inspection_ms: Int,                 // 5: Minimum buyer inspection window (ms)
@@ -41,19 +41,21 @@ pub type EscrowConfig {
   vesting_script_hash: ScriptHash,        // 7: ContractsLibrary linear_vesting script hash
 }
 
-/// Constr 0 [EscrowConfig]  <-- required single-field shape for `settings_typed`
+/// Constr 0 [EscrowConfig]
 pub type ProtocolSettings {
   config: EscrowConfig,
 }
 ```
 
-### 2.2 Escrow Vault Datum & Types (`validators/escrow_vault.ak`)
+### 2.2 Escrow Vault Datum and Types (`validators/escrow_vault.ak`)
 
 Validator parameters: `(settings_policy: PolicyId, settings_token_name: AssetName)`.  
 Multivalidator exposing `mint` (one-shot State-Thread Beacon NFT) and `spend` (state machine).
 
+To prevent retroactive governance tampering on active deals, `CreateDeal` snapshots `protocol_fee_bps`, `fee_treasury`, `midnight_gate`, `dispute_timeout_ms`, and `vesting_script_hash` from the live `ProtocolSettings` reference UTxO into `EscrowDatum`. All subsequent spend transitions enforce the snapshotted terms without reading mutable governance state.
+
 ```aiken
-/// Constr 0 [] | Constr 1 [Int, Option<Int>, Option<ByteArray>] | Constr 2 [Int, Bool, ByteArray]
+/// Constr 0 [] | Constr 1 [Int, Option<Int>, Option<ByteArray>] | Constr 2 [Int, Bool, Bool, ByteArray]
 pub type EscrowStatus {
   AwaitingFunding
   Funded {
@@ -64,15 +66,17 @@ pub type EscrowStatus {
   Disputed {
     disputed_at: Int,
     raised_by_buyer: Bool,
+    was_delivered: Bool,
     evidence_root: ByteArray,
   }
 }
 
-/// Constr 0 [Int, ByteArray, Bool]
+/// Constr 0 [Int, ByteArray, Int, Bool]
 pub type Milestone {
-  amount: Int,           // Stablecoin base units (6 decimals, > 0)
-  spec_hash: ByteArray,  // 32-byte Midnight commitment to private milestone spec
-  released: Bool,
+  amount: Int,           // 0: Stablecoin base units (6 decimals, > 0)
+  spec_hash: ByteArray,  // 1: 32-byte Midnight commitment to private milestone spec
+  deadline: Int,         // 2: Per-milestone POSIX ms delivery deadline (monotonic across milestones)
+  released: Bool,        // 3: Released state
 }
 
 /// Constr 0 [Address, Int]
@@ -81,34 +85,38 @@ pub type BrokerConfig {
   fee_bps: Int,          // 1..=2000 (0.01%..=20.00%)
 }
 
-/// Constr 0 [19 fields, exact order below]
+/// Constr 0 [23 fields, exact order]
 pub type EscrowDatum {
   deal_id: ByteArray,               // 0: 32-byte State-Thread NFT AssetName = blake2b_256(cbor(seed_utxo))
-  buyer: Credential,                // 1: Pluggable Credential (Key or SmartWallet)
-  buyer_address: Address,           // 2: Destination for refunds/splits/min-ADA return
-  seller: Credential,               // 3: Pluggable Credential (Key or SmartWallet)
-  seller_address: Address,          // 4: Destination for milestone/final payouts
-  arbiter: Credential,              // 5: Pluggable Credential (Key, SmartWallet M-of-N, or DAO)
+  buyer: Credential,                // 1: Pluggable Credential (Key or withdraw-0 Script)
+  buyer_address: Address,           // 2: Spendable payout/refund destination for Buyer
+  seller: Credential,               // 3: Pluggable Credential (Key or withdraw-0 Script)
+  seller_address: Address,          // 4: Spendable payout destination for Seller
+  arbiter: Credential,              // 5: Pluggable Credential (Key, multisig_arbiter withdraw-0 Script, or DAO)
   broker: Option<BrokerConfig>,     // 6: Optional atomic 3-way broker commission
   stablecoin: AssetClass,           // 7: Allowlisted stablecoin from Settings
   total_amount: Int,                // 8: Exact sum of milestone amounts (> 0)
-  milestones: List<Milestone>,      // 9: 1..=10 milestones
+  milestones: List<Milestone>,      // 9: 1..=10 milestones with monotonic deadlines
   current_milestone: Int,           // 10: 0-based index of active milestone
-  delivery_deadline: Int,           // 11: POSIX ms deadline for seller delivery
-  inspection_period_ms: Int,        // 12: >= config.min_inspection_ms
-  holdback_bps: Int,                // 13: 0..=5000 (% of final payout locked in ContractsLibrary Linear Vesting)
-  holdback_duration_ms: Int,        // 14: > 0 when holdback_bps > 0
-  require_midnight_kyc: Bool,       // 15: Requires Midnight ZK-KYC attestation on Fund & Release
-  terms_hash: ByteArray,            // 16: 32-byte Midnight persistentHash of NDA & deal terms
-  min_ada_lovelace: Int,            // 17: Min-ADA locked on create/fund; returned to buyer_address on close
-  status: EscrowStatus,             // 18: Current deal phase
+  inspection_period_ms: Int,        // 11: >= config.min_inspection_ms
+  holdback_bps: Int,                // 12: 0..=5000 (% of final payout locked in ContractsLibrary Linear Vesting)
+  holdback_duration_ms: Int,        // 13: > 0 when holdback_bps > 0
+  require_midnight_kyc: Bool,       // 14: Enforces Midnight ZK-KYC gate on Fund, Approve, and AutoRelease
+  terms_hash: ByteArray,            // 15: 32-byte Midnight commitment of NDA and deal terms
+  min_ada_lovelace: Int,            // 16: Min-ADA deposit returned to buyer_address on terminal close
+  protocol_fee_bps: Int,            // 17: Snapshotted from Settings at CreateDeal (0..=200)
+  fee_treasury: Address,            // 18: Snapshotted spendable fee collector address
+  midnight_gate: Credential,        // 19: Snapshotted Midnight gate credential
+  dispute_timeout_ms: Int,          // 20: Snapshotted arbiter timeout window (> 0)
+  vesting_script_hash: ScriptHash,  // 21: Snapshotted ContractsLibrary linear_vesting script hash
+  status: EscrowStatus,             // 22: Current deal phase
 }
 
 /// Inline datum attached to payout outputs to defeat double satisfaction.
 /// Constr 0 [ByteArray, Int, Int]
 pub type PayoutTag {
   deal_id: ByteArray,    // 32-byte deal ID
-  milestone_idx: Int,    // 0..N-1 for milestone payout; -1 for terminal/refund/dispute
+  milestone_idx: Int,    // 0..N-2 for non-final milestone payout; -1 for terminal close
   role_tag: Int,         // 0=Seller, 1=Buyer, 2=Broker, 3=Treasury
 }
 ```
@@ -116,13 +124,11 @@ pub type PayoutTag {
 ### 2.3 Redeemers
 
 ```aiken
-/// Minting policy redeemer for escrow_vault
 pub type EscrowMintRedeemer {
   CreateDeal { seed_utxo: OutputReference }  // Constr 0 [OutputReference]
   BurnDeal { deal_id: ByteArray }            // Constr 1 [ByteArray]
 }
 
-/// Spending validator redeemer for escrow_vault
 pub type EscrowSpendRedeemer {
   FundEscrow                                                                  // Constr 0 []
   CancelUnfunded                                                              // Constr 1 []
@@ -141,25 +147,28 @@ pub type EscrowSpendRedeemer {
 ### 2.4 Midnight Gate Withdraw-0 Validator (`validators/midnight_gate.ak`)
 
 Validator parameters: `(attestor_pks: List<ByteArray>, threshold: Int, network_id: Int, escrow_script_hash: ScriptHash)`.
-- `publish`: delegates directly to `contracts_library/withdraw_zero.accept_registration(certificate)`.
-- `withdraw`: validates `MidnightGateRedeemer` and verifies that:
-  1. At least `threshold` distinct Ed25519 public keys in `attestor_pks` validly signed `message` (`crypto.verify_ed25519_signature`).
-  2. An input from `escrow_script_hash` in `tx.inputs` carries an inline `EscrowDatum` whose `deal_id` and `terms_hash` match the redeemer (preventing cross-deal credential reuse per `contracts_library/authorization.ak` security caution).
-  3. Action codes: `1 = KYC_COMPLIANCE`, `2 = DELIVERY_PROOF`, `3 = DISPUTE_VERDICT`.
+- `publish`: delegates to `contracts_library/withdraw_zero.accept_registration(certificate)`.
+- `withdraw`:
+  1. Verifies `threshold` distinct Ed25519 **public keys** (deduplicated by key bytes, not just index) in `attestor_pks` validly signed `message`.
+  2. Finds the spent `escrow_script_hash` input carrying beacon NFT `deal_id` and matching `terms_hash`, and rejects any second KYC-gated or Disputed escrow input in the same transaction.
+  3. Inspects `Spend(matched_input.output_reference)` in `tx.redeemers` to bind the exact action code:
+     - `FundEscrow`, `ApproveMilestone`, `ApproveFinal`, `AutoRelease` -> requires `action_code == 1` (`KYC_COMPLIANCE`).
+     - `MarkDelivered { delivery_hash }` -> requires `action_code == 2` (`DELIVERY_PROOF`) and `redeemer.payload_hash == delivery_hash`.
+     - `ResolveDispute { buyer_bps, seller_bps, verdict_hash }` -> requires `action_code == 3` (`DISPUTE_VERDICT`) and `redeemer.payload_hash == blake2b_256(deal_id ++ be4(buyer_bps) ++ be4(seller_bps) ++ verdict_hash)`.
 
 ```aiken
 /// Constr 0 [Int, ByteArray]
 pub type AttestorSig {
-  pk_index: Int,        // Index into attestor_pks parameter
-  signature: ByteArray, // 64-byte Ed25519 signature
+  pk_index: Int,
+  signature: ByteArray,
 }
 
 /// Constr 0 [ByteArray, Int, ByteArray, ByteArray, List<AttestorSig>]
 pub type MidnightGateRedeemer {
-  deal_id: ByteArray,          // 32-byte Escrow deal_id
+  deal_id: ByteArray,
   action_code: Int,            // 1=KYC, 2=Delivery, 3=Verdict
-  terms_hash: ByteArray,       // 32-byte deal terms commitment
-  payload_hash: ByteArray,     // 32-byte compliance_nullifier | delivery_hash | verdict_commitment
+  terms_hash: ByteArray,
+  payload_hash: ByteArray,
   signatures: List<AttestorSig>,
 }
 ```
@@ -177,48 +186,43 @@ message = blake2b_256(
 )
 ```
 
-For `action_code == 3` (`DISPUTE_VERDICT`), `payload_hash` MUST equal:
-```
-verdict_commitment = blake2b_256(
-  deal_id
-  ++ big_endian_4bytes(buyer_bps)
-  ++ big_endian_4bytes(seller_bps)
-  ++ verdict_hash                   // 32 bytes
-)
-```
+### 2.5 Multisig Arbiter Withdraw-0 Validator (`validators/multisig_arbiter.ak`)
+
+Validator parameters: `(members: List<VerificationKeyHash>, threshold: Int)`.
+- `publish`: delegates to `contracts_library/withdraw_zero.accept_registration(certificate)`.
+- `withdraw`: delegates directly to `contracts_library/smart_wallet/checks.members_signed(members, threshold, tx.extra_signatories)`.
+- Serves as an M-of-N `Script` credential for `datum.arbiter` (or corporate `buyer` / `seller`) while keeping payout destinations at spendable addresses so no UTxO is ever trapped in a single-UTxO `SmartWallet` script address.
 
 ---
 
-## 3. State Machine & Value Conservation Rules
+## 3. State Machine, Validity Windows, and Value Conservation
 
-### 3.1 Fee & Split Math (Exact Integer Arithmetic)
-- Protocol fee (ceiling when `protocol_fee_bps > 0`):  
-  `protocol_fee = if bps == 0 { 0 } else { (gross * bps + 9999) / 10000 }`
-- Broker fee (when `broker == Some(b)`):  
-  `broker_fee = (gross * b.fee_bps + 9999) / 10000`
-- Holdback (only on final release `ApproveFinal` or `AutoRelease` when `holdback_bps > 0`):  
-  `holdback_amount = (net_seller_pre_holdback * holdback_bps) / 10000`  
-  `immediate_seller = net_seller_pre_holdback - holdback_amount`
-- On holdback lock, output at `Address(Script(config.vesting_script_hash), None)` MUST carry inline `VestingDatum` from `contracts_library/vesting/types` with:
-  - `beneficiary == datum.seller`
-  - `locker == datum.buyer`
-  - `vesting == [VestedAsset { policy_id: datum.stablecoin.policy_id, asset_name: datum.stablecoin.asset_name, total: holdback_amount }]`
-  - `start_time == tx_upper_bound`, `end_time == start_time + datum.holdback_duration_ms`, `recovery_time == end_time + 2_592_000_000` (30 days recovery buffer).
+### 3.1 Bounded Validity Windows (`max_tx_window_ms = 1_800_000`)
+Every transition that anchors a timestamp (`FundEscrow`, `MarkDelivered`, `RaiseDispute`, and holdback-bearing `ApproveFinal` / `AutoRelease`) enforces `time.bounded_upper_bound(tx.validity_range, 1_800_000)`: both `lower_bound` and `upper_bound` must be `Finite`, the interval must be non-empty, and `upper - lower <= 1_800_000` (30 minutes). This prevents 100-year holdback locks and arbiter-timeout deadlocks.
 
-### 3.2 Composability Rules (`ContractsLibrary` `docs/ARCHITECTURE.md` §1.1)
-Validators **NEVER** assert total `list.length(tx.inputs)`, total `list.length(tx.outputs)`, exact `tx.extra_signatories` equality, or absence of unrelated UTxOs. All payouts use `PayoutTag` inline datums to guarantee anti-double-satisfaction while allowing multi-escrow & vesting composition inside a single transaction.
+### 3.2 Fee, Split, and Holdback Math
+- Protocol fee (ceiling when `protocol_fee_bps > 0`): `(gross * bps + 9999) / 10000`
+- Broker fee (ceiling when `broker == Some(b)`): `min((gross * b.fee_bps + 9999) / 10000, max(0, gross - protocol_fee))`
+- Holdback (on `ApproveFinal` or final `AutoRelease` when `holdback_bps > 0`): `holdback_amount = (net_seller_pre_holdback * holdback_bps) / 10000`
+- **Vesting holdback instance-count defense:** Count `k` escrow inputs in `tx.inputs` at `own_input.output.address` carrying a beacon NFT under `own_policy` whose spend redeemer (`ApproveFinal` or final `AutoRelease`) produces the identical `VestingDatum`, and assert at least `k` matching clean outputs land at `Address(Script(datum.vesting_script_hash), None)`.
+- **Fair arbiter timeout fallback:** When `ArbiterTimeoutFallback` runs after `disputed_at + datum.dispute_timeout_ms`:
+  - If `was_delivered == False`: 100% of remaining stablecoins refund to Buyer (0 fees) plus `min_ada_lovelace`.
+  - If `was_delivered == True`: 50/50 split (`buyer_bps = 5000, seller_bps = 5000`, protocol/broker fees applied to seller share) plus `min_ada_lovelace` to Buyer.
+
+### 3.3 Composability Rules (`ContractsLibrary` `docs/ARCHITECTURE.md` §1.1)
+Validators never assert total `tx.inputs` length, total `tx.outputs` length, or exact `tx.extra_signatories` equality. `CreateDeal` requires `escrow_out.address.stake_credential == None` so off-chain indexers discover all deals deterministically at the enterprise script address.
 
 ---
 
-## 4. Security & Adversarial Threat Model (10 Mitigated Threats)
+## 4. Hardened Security Threat Model
 
-1. **Double Satisfaction:** Every payout output (Seller, Buyer, Broker, Treasury) carries `InlineDatum(PayoutTag { deal_id, milestone_idx, role_tag })` bound to the unique State-Thread NFT `deal_id`.
-2. **State-Thread Spoofing:** One-shot mint policy derives `deal_id = blake2b_256(cbor(seed_utxo))`, verifies `seed_utxo` is spent, validates initial datum invariants, and burns `-1` on every terminal close.
-3. **Min-ADA Lovelace Theft:** `min_ada_lovelace` is persisted on create/fund and returned to `buyer_address` on terminal close (or kept >= `min_ada_lovelace` on continuing outputs).
-4. **Validity Interval Inversion:** Strict helpers reject `NegativeInfinity` on `must_be_after` checks and reject `PositiveInfinity` on `must_be_before` checks.
-5. **Milestone Value Leakage:** Continuing escrow UTxO must preserve `remaining_stablecoin >= old_stablecoin - milestone.amount`, identical immutable fields, and the State-Thread NFT.
-6. **UTxO Token Dust DoS:** Continuing escrow UTxO may hold **strictly** `{ADA, State-Thread NFT}` (unfunded) or `{ADA, State-Thread NFT, deal stablecoin}` (funded) — zero extraneous tokens allowed.
-7. **Absent/Malicious Arbiter:** `MutualOverride` (Buyer + Seller) works even in `Disputed` state; `ArbiterTimeoutFallback` allows safe buyer refund after `disputed_at + config.dispute_timeout_ms`.
-8. **Fee Evasion / Excess Fee:** Fee parameters read from NFT-authenticated `Settings` reference input; protocol fee capped `<= 200` bps; `protocol_fee_bps + broker_fee_bps <= 2500`.
-9. **Midnight Attestation Replay:** Domain-separated over `(prefix, network_id, deal_id, action_code, terms_hash, payload_hash)` + cross-checked against spent escrow input datum + terminal NFT burn.
-10. **Inspection Griefing:** `MarkDelivered` anchors `delivered_at` to finite `tx.validity_range` upper bound; `AutoRelease` requires `lower_bound >= delivered_at + inspection_period_ms` while Buyer can still `RaiseDispute` anytime before expiry.
+1. **Double Satisfaction (Immediate + Vesting Holdback):** Immediate payouts carry unique `PayoutTag` inline datums. Vesting holdbacks enforce instance-count preservation (`matching_vesting_outputs >= k`).
+2. **State-Thread Spoofing:** One-shot mint policy derives `deal_id = blake2b_256(cbor(seed_utxo))`, locks at enterprise address (`stake_credential == None`), and burns `-1` on every terminal close.
+3. **Min-ADA Lovelace Theft:** `min_ada_lovelace` returns to `buyer_address` on every terminal close.
+4. **Validity Interval Manipulation:** Strict finite bounds plus 30-minute maximum window (`bounded_upper_bound`) prevent unbounded upper-bound locks and inverted-interval bypasses.
+5. **Milestone Value Leakage and Deadline Traps:** Continuing outputs preserve remaining stablecoin and immutable fields; per-milestone monotonic deadlines prevent milestone-0 approval delays from bricking milestone 1+.
+6. **Governance Rug-Pull on Active Deals:** `CreateDeal` snapshots `protocol_fee_bps`, `fee_treasury`, `midnight_gate`, `dispute_timeout_ms`, and `vesting_script_hash` into `EscrowDatum`.
+7. **UTxO Token Dust DoS:** Continuing escrow outputs permit strictly `{ADA, NFT}` (unfunded) or `{ADA, NFT, deal stablecoin}` (funded).
+8. **Absent or Colluding Arbiter:** `MutualOverride` always supersedes an absent arbiter; `ArbiterTimeoutFallback` uses `was_delivered` for 100% refund vs 50/50 split.
+9. **Midnight Attestation Replay and Key Duplication:** Domain-separated Blake2b-256 preimage, public-key-byte deduplication, spend-redeemer action binding, KYC enforcement on `AutoRelease`, and single-gated-deal isolation.
+10. **Compact Circuit Forgery and Front-Running:** `escrow_privacy.compact` authenticates party/arbiter commitments, enforces a depth-4 Merkle inclusion proof against `issuerRoot` in `proveCompliance`, rejects duplicate role compliance, and locks evidence after verdict commitment.

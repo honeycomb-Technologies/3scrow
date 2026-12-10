@@ -12,13 +12,13 @@ use threescrow/helpers.{
   test_midnight_gate_cred, with_status,
 }
 use threescrow/types.{
-  AttestorSig, Disputed, EscrowDatum, Funded, MidnightGateRedeemer,
-  ResolveDispute, action_delivery_proof, action_dispute_verdict,
+  ApproveFinal, ApproveMilestone, AttestorSig, AutoRelease, Disputed,
+  EscrowDatum, FundEscrow, Funded, MarkDelivered, MidnightGateRedeemer,
+  ResolveDispute, TimeoutRefund, action_delivery_proof, action_dispute_verdict,
   action_kyc_compliance,
 }
 
-// Deterministic RFC 8032 Ed25519 test keypairs (public keys) and Blake2b-256 digests
-// generated independently via Node crypto + Python hashlib.blake2b.
+// RFC 8032 Ed25519 test keypairs and Blake2b-256 digests generated independently.
 const pk_0: ByteArray =
   #"d04ab232742bb4ab3a1368bd4615e4e6d0224ab71a016baf8520a332c9778737"
 
@@ -41,6 +41,9 @@ const vec_kyc_payload: ByteArray =
 
 const vec_delivery_payload: ByteArray =
   #"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+
+const vec_other_delivery_hash: ByteArray =
+  #"1212121212121212121212121212121212121212121212121212121212121212"
 
 const vec_verdict_hash: ByteArray =
   #"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
@@ -78,7 +81,6 @@ const sig_verdict_0: ByteArray =
 const sig_verdict_1: ByteArray =
   #"6478b4604e90dee8f585d2f6e667fef231acf3f6f221591694b831464db2b64ff8701a2b4ab219d6975a1508ea6d5af5ca8eea81e618102f3929250ac4eb3c0b"
 
-// Tampered copy of sig_kyc_0 (first byte flipped from 0x86 to 0x87)
 const sig_kyc_0_tampered: ByteArray =
   #"879c701ec0ed6e1e90256e723d2eb91a80ffcbf8617d7479c61a7355d786837a01ef8968c6542f7ddf6f107faf45ff5eb2138e871621cc9d645926541335a504"
 
@@ -104,8 +106,6 @@ fn vec_base_datum() -> EscrowDatum {
     require_midnight_kyc: True,
   }
 }
-
-// ---------- Cross-language cryptographic digest verification ----------
 
 test digest_vectors_match_spec_byte_for_byte() {
   and {
@@ -134,14 +134,14 @@ test digest_vectors_match_spec_byte_for_byte() {
   }
 }
 
-// ---------- Happy-path Ed25519 attestations ----------
-
-test withdraw_1_of_1_kyc_attestation_passes() {
+test withdraw_1_of_1_kyc_attestation_on_fund_escrow_passes() {
   let out_ref = mock_out_ref(1)
   let datum = vec_base_datum()
+  let spend_rdmr: Data = FundEscrow
   let tx = Transaction {
     ..placeholder,
     inputs: [vec_escrow_input(out_ref, datum)],
+    redeemers: [Pair(Spend(out_ref), spend_rdmr)],
   }
   let rdmr = MidnightGateRedeemer {
     deal_id: vec_deal_id,
@@ -161,13 +161,12 @@ test withdraw_1_of_1_kyc_attestation_passes() {
   )
 }
 
-test withdraw_2_of_3_kyc_attestation_passes() {
+test withdraw_2_of_3_kyc_attestation_on_approve_and_auto_release_passes() {
   let out_ref = mock_out_ref(1)
   let datum = vec_base_datum()
-  let tx = Transaction {
-    ..placeholder,
-    inputs: [vec_escrow_input(out_ref, datum)],
-  }
+    |> with_status(
+        Funded { funded_at: 1_000, delivered_at: None, delivery_hash: None },
+      )
   let rdmr = MidnightGateRedeemer {
     deal_id: vec_deal_id,
     action_code: action_kyc_compliance,
@@ -178,26 +177,66 @@ test withdraw_2_of_3_kyc_attestation_passes() {
       AttestorSig { pk_index: 2, signature: sig_kyc_2 },
     ],
   }
-  midnight_gate.midnight_gate.withdraw(
-    all_pks,
-    2,
-    0,
-    test_escrow_policy,
-    rdmr,
-    test_midnight_gate_cred,
-    tx,
-  )
+  let r_milestone: Data = ApproveMilestone
+  let r_final: Data = ApproveFinal
+  let r_auto: Data = AutoRelease
+  let tx_m = Transaction {
+    ..placeholder,
+    inputs: [vec_escrow_input(out_ref, datum)],
+    redeemers: [Pair(Spend(out_ref), r_milestone)],
+  }
+  let tx_f = Transaction {
+    ..placeholder,
+    inputs: [vec_escrow_input(out_ref, datum)],
+    redeemers: [Pair(Spend(out_ref), r_final)],
+  }
+  let tx_a = Transaction {
+    ..placeholder,
+    inputs: [vec_escrow_input(out_ref, datum)],
+    redeemers: [Pair(Spend(out_ref), r_auto)],
+  }
+  and {
+    midnight_gate.midnight_gate.withdraw(
+      all_pks,
+      2,
+      0,
+      test_escrow_policy,
+      rdmr,
+      test_midnight_gate_cred,
+      tx_m,
+    ),
+    midnight_gate.midnight_gate.withdraw(
+      all_pks,
+      2,
+      0,
+      test_escrow_policy,
+      rdmr,
+      test_midnight_gate_cred,
+      tx_f,
+    ),
+    midnight_gate.midnight_gate.withdraw(
+      all_pks,
+      2,
+      0,
+      test_escrow_policy,
+      rdmr,
+      test_midnight_gate_cred,
+      tx_a,
+    ),
+  }
 }
 
-test withdraw_2_of_3_delivery_proof_on_funded_deal_passes() {
+test withdraw_2_of_3_delivery_proof_binds_mark_delivered_hash_passes() {
   let out_ref = mock_out_ref(1)
   let datum = vec_base_datum()
     |> with_status(
         Funded { funded_at: 1_000, delivered_at: None, delivery_hash: None },
       )
+  let spend_rdmr: Data = MarkDelivered { delivery_hash: vec_delivery_payload }
   let tx = Transaction {
     ..placeholder,
     inputs: [vec_escrow_input(out_ref, datum)],
+    redeemers: [Pair(Spend(out_ref), spend_rdmr)],
   }
   let rdmr = MidnightGateRedeemer {
     deal_id: vec_deal_id,
@@ -227,6 +266,7 @@ test withdraw_2_of_3_dispute_verdict_binds_resolve_redeemer_passes() {
         Disputed {
           disputed_at: 2_000,
           raised_by_buyer: True,
+          was_delivered: True,
           evidence_root: vec_kyc_payload,
         },
       )
@@ -261,14 +301,44 @@ test withdraw_2_of_3_dispute_verdict_binds_resolve_redeemer_passes() {
   )
 }
 
-// ---------- Threat #9 Adversarial Rejections ----------
+test withdraw_duplicate_pk_list_distinct_keys_passes() {
+  let out_ref = mock_out_ref(1)
+  let datum = vec_base_datum()
+  let spend_rdmr: Data = FundEscrow
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [vec_escrow_input(out_ref, datum)],
+    redeemers: [Pair(Spend(out_ref), spend_rdmr)],
+  }
+  let rdmr = MidnightGateRedeemer {
+    deal_id: vec_deal_id,
+    action_code: action_kyc_compliance,
+    terms_hash: vec_terms_hash,
+    payload_hash: vec_kyc_payload,
+    signatures: [
+      AttestorSig { pk_index: 0, signature: sig_kyc_0 },
+      AttestorSig { pk_index: 2, signature: sig_kyc_1 },
+    ],
+  }
+  midnight_gate.midnight_gate.withdraw(
+    [pk_0, pk_0, pk_1],
+    2,
+    0,
+    test_escrow_policy,
+    rdmr,
+    test_midnight_gate_cred,
+    tx,
+  )
+}
 
 test fail_duplicate_pk_index_replay_rejected() fail {
   let out_ref = mock_out_ref(1)
   let datum = vec_base_datum()
+  let spend_rdmr: Data = FundEscrow
   let tx = Transaction {
     ..placeholder,
     inputs: [vec_escrow_input(out_ref, datum)],
+    redeemers: [Pair(Spend(out_ref), spend_rdmr)],
   }
   let rdmr = MidnightGateRedeemer {
     deal_id: vec_deal_id,
@@ -291,12 +361,211 @@ test fail_duplicate_pk_index_replay_rejected() fail {
   )
 }
 
-test fail_below_threshold_signatures_rejected() fail {
+test fail_m4_duplicate_pk_bytes_at_distinct_indices_rejected() fail {
   let out_ref = mock_out_ref(1)
   let datum = vec_base_datum()
+  let spend_rdmr: Data = FundEscrow
   let tx = Transaction {
     ..placeholder,
     inputs: [vec_escrow_input(out_ref, datum)],
+    redeemers: [Pair(Spend(out_ref), spend_rdmr)],
+  }
+  let rdmr = MidnightGateRedeemer {
+    deal_id: vec_deal_id,
+    action_code: action_kyc_compliance,
+    terms_hash: vec_terms_hash,
+    payload_hash: vec_kyc_payload,
+    signatures: [
+      AttestorSig { pk_index: 0, signature: sig_kyc_0 },
+      AttestorSig { pk_index: 1, signature: sig_kyc_0 },
+    ],
+  }
+  midnight_gate.midnight_gate.withdraw(
+    [pk_0, pk_0, pk_1],
+    2,
+    0,
+    test_escrow_policy,
+    rdmr,
+    test_midnight_gate_cred,
+    tx,
+  )
+}
+
+test fail_h1_delivery_proof_impersonating_kyc_on_approve_final_rejected() fail {
+  let out_ref = mock_out_ref(1)
+  let datum = vec_base_datum()
+    |> with_status(
+        Funded { funded_at: 1_000, delivered_at: None, delivery_hash: None },
+      )
+  let spend_rdmr: Data = ApproveFinal
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [vec_escrow_input(out_ref, datum)],
+    redeemers: [Pair(Spend(out_ref), spend_rdmr)],
+  }
+  let rdmr = MidnightGateRedeemer {
+    deal_id: vec_deal_id,
+    action_code: action_delivery_proof,
+    terms_hash: vec_terms_hash,
+    payload_hash: vec_delivery_payload,
+    signatures: [
+      AttestorSig { pk_index: 0, signature: sig_delivery_0 },
+      AttestorSig { pk_index: 2, signature: sig_delivery_2 },
+    ],
+  }
+  midnight_gate.midnight_gate.withdraw(
+    all_pks,
+    2,
+    0,
+    test_escrow_policy,
+    rdmr,
+    test_midnight_gate_cred,
+    tx,
+  )
+}
+
+test fail_h1_delivery_proof_impersonating_kyc_on_auto_release_rejected() fail {
+  let out_ref = mock_out_ref(1)
+  let datum = vec_base_datum()
+    |> with_status(
+        Funded { funded_at: 1_000, delivered_at: None, delivery_hash: None },
+      )
+  let spend_rdmr: Data = AutoRelease
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [vec_escrow_input(out_ref, datum)],
+    redeemers: [Pair(Spend(out_ref), spend_rdmr)],
+  }
+  let rdmr = MidnightGateRedeemer {
+    deal_id: vec_deal_id,
+    action_code: action_delivery_proof,
+    terms_hash: vec_terms_hash,
+    payload_hash: vec_delivery_payload,
+    signatures: [
+      AttestorSig { pk_index: 0, signature: sig_delivery_0 },
+      AttestorSig { pk_index: 2, signature: sig_delivery_2 },
+    ],
+  }
+  midnight_gate.midnight_gate.withdraw(
+    all_pks,
+    2,
+    0,
+    test_escrow_policy,
+    rdmr,
+    test_midnight_gate_cred,
+    tx,
+  )
+}
+
+test fail_h1_delivery_proof_mismatched_delivery_hash_rejected() fail {
+  let out_ref = mock_out_ref(1)
+  let datum = vec_base_datum()
+    |> with_status(
+        Funded { funded_at: 1_000, delivered_at: None, delivery_hash: None },
+      )
+  let spend_rdmr: Data = MarkDelivered {
+    delivery_hash: vec_other_delivery_hash,
+  }
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [vec_escrow_input(out_ref, datum)],
+    redeemers: [Pair(Spend(out_ref), spend_rdmr)],
+  }
+  let rdmr = MidnightGateRedeemer {
+    deal_id: vec_deal_id,
+    action_code: action_delivery_proof,
+    terms_hash: vec_terms_hash,
+    payload_hash: vec_delivery_payload,
+    signatures: [
+      AttestorSig { pk_index: 0, signature: sig_delivery_0 },
+      AttestorSig { pk_index: 2, signature: sig_delivery_2 },
+    ],
+  }
+  midnight_gate.midnight_gate.withdraw(
+    all_pks,
+    2,
+    0,
+    test_escrow_policy,
+    rdmr,
+    test_midnight_gate_cred,
+    tx,
+  )
+}
+
+test fail_h1_kyc_attestation_on_mark_delivered_rejected() fail {
+  let out_ref = mock_out_ref(1)
+  let datum = vec_base_datum()
+    |> with_status(
+        Funded { funded_at: 1_000, delivered_at: None, delivery_hash: None },
+      )
+  let spend_rdmr: Data = MarkDelivered { delivery_hash: vec_delivery_payload }
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [vec_escrow_input(out_ref, datum)],
+    redeemers: [Pair(Spend(out_ref), spend_rdmr)],
+  }
+  let rdmr = MidnightGateRedeemer {
+    deal_id: vec_deal_id,
+    action_code: action_kyc_compliance,
+    terms_hash: vec_terms_hash,
+    payload_hash: vec_kyc_payload,
+    signatures: [
+      AttestorSig { pk_index: 0, signature: sig_kyc_0 },
+      AttestorSig { pk_index: 2, signature: sig_kyc_2 },
+    ],
+  }
+  midnight_gate.midnight_gate.withdraw(
+    all_pks,
+    2,
+    0,
+    test_escrow_policy,
+    rdmr,
+    test_midnight_gate_cred,
+    tx,
+  )
+}
+
+test fail_h1_unsupported_spend_redeemer_rejected() fail {
+  let out_ref = mock_out_ref(1)
+  let datum = vec_base_datum()
+    |> with_status(
+        Funded { funded_at: 1_000, delivered_at: None, delivery_hash: None },
+      )
+  let spend_rdmr: Data = TimeoutRefund
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [vec_escrow_input(out_ref, datum)],
+    redeemers: [Pair(Spend(out_ref), spend_rdmr)],
+  }
+  let rdmr = MidnightGateRedeemer {
+    deal_id: vec_deal_id,
+    action_code: action_kyc_compliance,
+    terms_hash: vec_terms_hash,
+    payload_hash: vec_kyc_payload,
+    signatures: [
+      AttestorSig { pk_index: 0, signature: sig_kyc_0 },
+      AttestorSig { pk_index: 2, signature: sig_kyc_2 },
+    ],
+  }
+  midnight_gate.midnight_gate.withdraw(
+    all_pks,
+    2,
+    0,
+    test_escrow_policy,
+    rdmr,
+    test_midnight_gate_cred,
+    tx,
+  )
+}
+
+test fail_below_threshold_signatures_rejected() fail {
+  let out_ref = mock_out_ref(1)
+  let datum = vec_base_datum()
+  let spend_rdmr: Data = FundEscrow
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [vec_escrow_input(out_ref, datum)],
+    redeemers: [Pair(Spend(out_ref), spend_rdmr)],
   }
   let rdmr = MidnightGateRedeemer {
     deal_id: vec_deal_id,
@@ -319,9 +588,11 @@ test fail_below_threshold_signatures_rejected() fail {
 test fail_tampered_ed25519_signature_rejected() fail {
   let out_ref = mock_out_ref(1)
   let datum = vec_base_datum()
+  let spend_rdmr: Data = FundEscrow
   let tx = Transaction {
     ..placeholder,
     inputs: [vec_escrow_input(out_ref, datum)],
+    redeemers: [Pair(Spend(out_ref), spend_rdmr)],
   }
   let rdmr = MidnightGateRedeemer {
     deal_id: vec_deal_id,
@@ -345,9 +616,11 @@ test fail_wrong_deal_id_in_escrow_input_rejected() fail {
   let out_ref = mock_out_ref(1)
   let other_deal_id = #"9999999999999999999999999999999999999999999999999999999999999999"
   let datum = EscrowDatum { ..vec_base_datum(), deal_id: other_deal_id }
+  let spend_rdmr: Data = FundEscrow
   let tx = Transaction {
     ..placeholder,
     inputs: [vec_escrow_input(out_ref, datum)],
+    redeemers: [Pair(Spend(out_ref), spend_rdmr)],
   }
   let rdmr = MidnightGateRedeemer {
     deal_id: vec_deal_id,
@@ -374,10 +647,10 @@ test fail_wrong_verdict_split_in_resolve_redeemer_rejected() fail {
         Disputed {
           disputed_at: 2_000,
           raised_by_buyer: True,
+          was_delivered: True,
           evidence_root: vec_kyc_payload,
         },
       )
-  // Attestation signed for (4000, 6000) but tx redeemer attempts (1000, 9000)!
   let tampered_spend_rdmr: Data = ResolveDispute {
     buyer_bps: 1000,
     seller_bps: 9000,
@@ -416,14 +689,20 @@ test fail_replay_kyc_attestation_on_disputed_deal_rejected() fail {
         Disputed {
           disputed_at: 2_000,
           raised_by_buyer: True,
+          was_delivered: True,
           evidence_root: vec_kyc_payload,
         },
       )
+  let spend_rdmr: Data = ResolveDispute {
+    buyer_bps: 4000,
+    seller_bps: 6000,
+    verdict_hash: vec_verdict_hash,
+  }
   let tx = Transaction {
     ..placeholder,
     inputs: [vec_escrow_input(out_ref, datum)],
+    redeemers: [Pair(Spend(out_ref), spend_rdmr)],
   }
-  // Valid KYC attestation cannot authorize a Disputed deal (must be action_code == 3).
   let rdmr = MidnightGateRedeemer {
     deal_id: vec_deal_id,
     action_code: action_kyc_compliance,
@@ -454,11 +733,16 @@ test fail_cross_deal_piggyback_second_kyc_escrow_rejected() fail {
     deal_id: #"7777777777777777777777777777777777777777777777777777777777777777",
     require_midnight_kyc: True,
   }
+  let spend_rdmr: Data = FundEscrow
   let tx = Transaction {
     ..placeholder,
     inputs: [
       vec_escrow_input(out_ref_1, datum_1),
       vec_escrow_input(out_ref_2, datum_2),
+    ],
+    redeemers: [
+      Pair(Spend(out_ref_1), spend_rdmr),
+      Pair(Spend(out_ref_2), spend_rdmr),
     ],
   }
   let rdmr = MidnightGateRedeemer {
@@ -482,11 +766,12 @@ test fail_cross_deal_piggyback_second_kyc_escrow_rejected() fail {
 test fail_wrong_network_id_domain_separation_rejected() fail {
   let out_ref = mock_out_ref(1)
   let datum = vec_base_datum()
+  let spend_rdmr: Data = FundEscrow
   let tx = Transaction {
     ..placeholder,
     inputs: [vec_escrow_input(out_ref, datum)],
+    redeemers: [Pair(Spend(out_ref), spend_rdmr)],
   }
-  // Signatures were produced for network_id=0 (testnet); replaying on network_id=1 (mainnet) fails!
   let rdmr = MidnightGateRedeemer {
     deal_id: vec_deal_id,
     action_code: action_kyc_compliance,
@@ -504,8 +789,6 @@ test fail_wrong_network_id_domain_separation_rejected() fail {
     tx,
   )
 }
-
-// ---------- Conway withdraw-0 publish certificate rules ----------
 
 test publish_register_credential_accepted() {
   let cert = RegisterCredential {

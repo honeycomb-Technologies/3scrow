@@ -1,39 +1,57 @@
 use aiken/cbor
 use aiken/collection/dict
 use aiken/collection/list
-use aiken/crypto
+use aiken/collection/pairs
+use aiken/crypto.{ScriptHash}
 use aiken/primitive/bytearray
-use cardano/address.{Script}
+use cardano/address.{Address, Credential, Script, VerificationKey}
 use cardano/assets.{PolicyId}
 use cardano/transaction.{
-  InlineDatum, Input, Output, OutputReference, Transaction,
+  InlineDatum, Input, Output, OutputReference, Spend, Transaction,
 }
 use contracts_library/authorization.{is_authorized}
+use contracts_library/vesting/types.{VestingDatum} as vesting_types
 use threescrow/settings
 use threescrow/time
 use threescrow/types.{
-  AwaitingFunding, BrokerConfig, Disputed, EscrowConfig, EscrowDatum, Funded,
-  Milestone, PayoutTag, bps_denominator, max_broker_fee_bps, max_holdback_bps,
-  max_milestones, max_total_fee_bps, min_escrow_ada, role_broker, role_buyer,
+  ApproveFinal, AutoRelease, AwaitingFunding, BrokerConfig, Disputed,
+  EscrowConfig, EscrowDatum, EscrowSpendRedeemer, Funded, Milestone, PayoutTag,
+  bps_denominator, max_broker_fee_bps, max_holdback_bps, max_milestones,
+  max_total_fee_bps, max_tx_window_ms, min_escrow_ada, role_broker, role_buyer,
   role_seller, role_treasury, terminal_milestone_idx,
 }
 use threescrow/value
+
+/// Enforce payment-credential coupling for key parties while allowing `Script`
+/// credentials (withdraw-0 multisigs or DAOs) to name a spendable payout address.
+fn party_address_matches(cred: Credential, addr: Address) -> Bool {
+  when cred is {
+    VerificationKey(_) -> addr.payment_credential == cred
+    Script(_) -> True
+  }
+}
 
 fn validate_initial_milestones(
   milestones: List<Milestone>,
   expected_total: Int,
 ) -> Bool {
-  let (count, sum, all_valid) = list.foldl(
+  let (count, sum, _prev_deadline, all_valid) = list.foldl(
     milestones,
-    (0, 0, True),
+    (0, 0, 0, True),
     fn(m, acc) {
-      let (c, s, ok) = acc
+      let (c, s, prev_deadline, ok) = acc
+      let deadline_ok = if c == 0 {
+        m.deadline > 0
+      } else {
+        m.deadline >= prev_deadline
+      }
       let valid_m = and {
         m.amount > 0,
         bytearray.length(m.spec_hash) == 32,
+        deadline_ok,
         !m.released,
       }
-      (c + 1, s + m.amount, ok && valid_m)
+      (c + 1, s + m.amount, m.deadline, ok && valid_m)
     },
   )
   and {
@@ -90,8 +108,6 @@ fn release_milestone_at(
   }
 }
 
-/// Locate the unique continuing escrow UTxO carrying `(own_policy, deal_id) == 1`
-/// at `own_input.output.address` with an inline `EscrowDatum` and no reference script.
 fn expect_continuing_output(
   outputs: List<Output>,
   own_policy: PolicyId,
@@ -117,7 +133,6 @@ fn expect_continuing_output(
 fn check_optional_payouts(
   tx: Transaction,
   datum: EscrowDatum,
-  config: EscrowConfig,
   milestone_idx: Int,
   seller_amount: Int,
   broker_amount: Int,
@@ -149,7 +164,7 @@ fn check_optional_payouts(
   }
   let treasury_ok = treasury_amount <= 0 || value.has_tagged_payout(
     tx.outputs,
-    config.fee_treasury,
+    datum.fee_treasury,
     datum.stablecoin,
     treasury_amount,
     0,
@@ -162,13 +177,91 @@ fn check_optional_payouts(
   }
 }
 
-/// Shared non-final milestone settlement used by `ApproveMilestone` and non-final `AutoRelease`.
+/// Count escrow inputs in `tx.inputs` whose final release produces `target_vesting_datum`
+/// at `target_vesting_hash`, defeating batched holdback double satisfaction.
+fn count_matching_holdback_inputs(
+  tx: Transaction,
+  own_policy: PolicyId,
+  own_input: Input,
+  target_vesting_hash: ScriptHash,
+  target_vesting_datum: VestingDatum,
+  upper: Int,
+) -> Int {
+  list.count(
+    tx.inputs,
+    fn(input) {
+      if input.output_reference == own_input.output_reference {
+        True
+      } else if input.output.address == own_input.output.address && !dict.is_empty(
+        assets.tokens(input.output.value, own_policy),
+      ) {
+        when input.output.datum is {
+          InlineDatum(raw_other) -> {
+            expect other_datum: EscrowDatum = raw_other
+            if assets.quantity_of(
+              input.output.value,
+              own_policy,
+              other_datum.deal_id,
+            ) == 1 {
+              expect Some(raw_rdmr) = pairs.get_first(
+                tx.redeemers,
+                Spend(input.output_reference),
+              )
+              expect other_rdmr: EscrowSpendRedeemer = raw_rdmr
+              let is_final_release = when other_rdmr is {
+                ApproveFinal -> True
+                AutoRelease ->
+                  other_datum.current_milestone == list.length(
+                    other_datum.milestones,
+                  ) - 1
+                _ -> False
+              }
+              if is_final_release && other_datum.vesting_script_hash == target_vesting_hash {
+                let other_remaining = assets.quantity_of(
+                  input.output.value,
+                  other_datum.stablecoin.policy_id,
+                  other_datum.stablecoin.asset_name,
+                )
+                let other_split = value.calc_final_split(
+                  other_remaining,
+                  other_datum.protocol_fee_bps,
+                  other_datum.broker,
+                  other_datum.holdback_bps,
+                )
+                if other_split.holdback_amount > 0 {
+                  let other_vesting_datum = value.expected_vesting_datum(
+                    other_datum.seller,
+                    other_datum.buyer,
+                    other_datum.stablecoin,
+                    other_split.holdback_amount,
+                    upper,
+                    other_datum.holdback_duration_ms,
+                  )
+                  other_vesting_datum == target_vesting_datum
+                } else {
+                  False
+                }
+              } else {
+                False
+              }
+            } else {
+              False
+            }
+          }
+          _ -> False
+        }
+      } else {
+        False
+      }
+    },
+  )
+}
+
 fn settle_non_final_milestone(
   tx: Transaction,
   own_policy: PolicyId,
   own_input: Input,
   datum: EscrowDatum,
-  config: EscrowConfig,
   funded_at: Int,
 ) -> Bool {
   let n = list.length(datum.milestones)
@@ -180,13 +273,12 @@ fn settle_non_final_milestone(
 
   let split = value.calc_milestone_split(
     m.amount,
-    config.protocol_fee_bps,
+    datum.protocol_fee_bps,
     datum.broker,
   )
   let payouts_ok = check_optional_payouts(
     tx,
     datum,
-    config,
     datum.current_milestone,
     split.seller_net,
     split.broker_fee,
@@ -226,13 +318,11 @@ fn settle_non_final_milestone(
   }
 }
 
-/// Shared terminal final-milestone settlement used by `ApproveFinal` and final `AutoRelease`.
 fn settle_final_release(
   tx: Transaction,
   own_policy: PolicyId,
   own_input: Input,
   datum: EscrowDatum,
-  config: EscrowConfig,
 ) -> Bool {
   let n = list.length(datum.milestones)
   expect datum.current_milestone == n - 1
@@ -251,14 +341,13 @@ fn settle_final_release(
 
   let split = value.calc_final_split(
     remaining,
-    config.protocol_fee_bps,
+    datum.protocol_fee_bps,
     datum.broker,
     datum.holdback_bps,
   )
   let payouts_ok = check_optional_payouts(
     tx,
     datum,
-    config,
     terminal_milestone_idx,
     split.immediate_seller,
     split.broker_fee,
@@ -277,10 +366,11 @@ fn settle_final_release(
     },
   )
   let holdback_ok = if split.holdback_amount > 0 {
-    expect Some(upper) = time.finite_upper_bound(tx.validity_range)
-    value.has_vesting_holdback_output(
-      tx.outputs,
-      config.vesting_script_hash,
+    expect Some(upper) = time.bounded_upper_bound(
+      tx.validity_range,
+      max_tx_window_ms,
+    )
+    let my_vesting_datum = value.expected_vesting_datum(
       datum.seller,
       datum.buyer,
       datum.stablecoin,
@@ -288,6 +378,26 @@ fn settle_final_release(
       upper,
       datum.holdback_duration_ms,
     )
+    let matching_inputs = count_matching_holdback_inputs(
+      tx,
+      own_policy,
+      own_input,
+      datum.vesting_script_hash,
+      my_vesting_datum,
+      upper,
+    )
+    let matching_outputs = value.count_matching_vesting_outputs(
+      tx.outputs,
+      datum.vesting_script_hash,
+      my_vesting_datum,
+      datum.stablecoin,
+      split.holdback_amount,
+    )
+    and {
+      datum.holdback_duration_ms > 0,
+      matching_inputs >= 1,
+      matching_outputs >= matching_inputs,
+    }
   } else {
     True
   }
@@ -299,7 +409,6 @@ fn settle_final_release(
   }
 }
 
-/// Validate `CreateDeal` mint: one-shot beacon NFT creation + full initial datum invariants.
 pub fn validate_create_deal(
   tx: Transaction,
   policy_id: PolicyId,
@@ -326,6 +435,7 @@ pub fn validate_create_deal(
       ) == 1
     },
   )
+  expect escrow_out.address.stake_credential == None
   expect escrow_out.reference_script == None
   expect InlineDatum(raw_datum) = escrow_out.datum
   expect datum: EscrowDatum = raw_datum
@@ -336,16 +446,20 @@ pub fn validate_create_deal(
     minted_name == deal_id,
     datum.deal_id == deal_id,
     settings.is_allowed_stablecoin(config, datum.stablecoin),
-    datum.buyer_address.payment_credential == datum.buyer,
-    datum.seller_address.payment_credential == datum.seller,
+    party_address_matches(datum.buyer, datum.buyer_address),
+    party_address_matches(datum.seller, datum.seller_address),
     validate_initial_milestones(datum.milestones, datum.total_amount),
     datum.current_milestone == 0,
-    datum.delivery_deadline > 0,
     datum.inspection_period_ms >= config.min_inspection_ms,
     is_valid_holdback(datum.holdback_bps, datum.holdback_duration_ms),
     is_valid_broker(datum.broker, config.protocol_fee_bps),
     bytearray.length(datum.terms_hash) == 32,
     datum.min_ada_lovelace >= min_escrow_ada,
+    datum.protocol_fee_bps == config.protocol_fee_bps,
+    datum.fee_treasury == config.fee_treasury,
+    datum.midnight_gate == config.midnight_gate,
+    datum.dispute_timeout_ms == config.dispute_timeout_ms,
+    datum.vesting_script_hash == config.vesting_script_hash,
     datum.status == AwaitingFunding,
     value.has_strict_unfunded_assets(
       escrow_out.value,
@@ -356,8 +470,6 @@ pub fn validate_create_deal(
   }
 }
 
-/// Validate `BurnDeal` mint: burns `-1` of `deal_id` and never mints under `policy_id`.
-/// Allows burning multiple deal NFTs in a single composable transaction.
 pub fn validate_burn_deal(
   tx: Transaction,
   policy_id: PolicyId,
@@ -375,16 +487,18 @@ pub fn validate_burn_deal(
   }
 }
 
-/// `AwaitingFunding -> Funded`: buyer locks exact `total_amount` stablecoin.
 pub fn validate_fund_escrow(
   tx: Transaction,
   own_policy: PolicyId,
   own_input: Input,
   datum: EscrowDatum,
-  config: EscrowConfig,
 ) -> Bool {
   expect AwaitingFunding = datum.status
-  expect Some(upper) = time.finite_upper_bound(tx.validity_range)
+  expect Some(upper) = time.bounded_upper_bound(
+    tx.validity_range,
+    max_tx_window_ms,
+  )
+  expect [first_milestone, ..] = datum.milestones
 
   let buyer_ok = is_authorized(
     datum.buyer,
@@ -392,9 +506,13 @@ pub fn validate_fund_escrow(
     tx.withdrawals,
   )
   let kyc_ok = !datum.require_midnight_kyc || is_authorized(
-    config.midnight_gate,
+    datum.midnight_gate,
     tx.extra_signatories,
     tx.withdrawals,
+  )
+  let before_deadline = time.must_be_before(
+    tx.validity_range,
+    first_milestone.deadline,
   )
 
   let (cont_output, next_datum) = expect_continuing_output(
@@ -411,6 +529,7 @@ pub fn validate_fund_escrow(
   and {
     buyer_ok,
     kyc_ok,
+    before_deadline,
     next_datum == expected_datum,
     value.has_strict_funded_assets_exact(
       cont_output.value,
@@ -423,7 +542,6 @@ pub fn validate_fund_escrow(
   }
 }
 
-/// `AwaitingFunding -> Closed`: buyer or seller cancels before funding, returning min-ADA to buyer.
 pub fn validate_cancel_unfunded(
   tx: Transaction,
   own_policy: PolicyId,
@@ -457,7 +575,6 @@ pub fn validate_cancel_unfunded(
   }
 }
 
-/// `Funded { delivered_at: None } -> Funded { delivered_at: Some(upper), delivery_hash: Some(hash) }`.
 pub fn validate_mark_delivered(
   tx: Transaction,
   own_policy: PolicyId,
@@ -466,17 +583,21 @@ pub fn validate_mark_delivered(
   delivery_hash: ByteArray,
 ) -> Bool {
   expect Funded { funded_at, delivered_at: None, delivery_hash: None } = datum.status
-  expect Some(upper) = time.finite_upper_bound(tx.validity_range)
+  expect Some(upper) = time.bounded_upper_bound(
+    tx.validity_range,
+    max_tx_window_ms,
+  )
+  expect Some(active_milestone) = list.at(
+    datum.milestones,
+    datum.current_milestone,
+  )
 
   let seller_ok = is_authorized(
     datum.seller,
     tx.extra_signatories,
     tx.withdrawals,
   )
-  let before_deadline = time.must_be_before(
-    tx.validity_range,
-    datum.delivery_deadline,
-  )
+  let before_deadline = !active_milestone.released && upper <= active_milestone.deadline
   let hash_ok = bytearray.length(delivery_hash) == 32
 
   let (cont_output, next_datum) = expect_continuing_output(
@@ -515,13 +636,11 @@ pub fn validate_mark_delivered(
   }
 }
 
-/// Buyer approves a non-final milestone, releasing its net payout and advancing `current_milestone`.
 pub fn validate_approve_milestone(
   tx: Transaction,
   own_policy: PolicyId,
   own_input: Input,
   datum: EscrowDatum,
-  config: EscrowConfig,
 ) -> Bool {
   expect Funded { funded_at, .. } = datum.status
 
@@ -531,7 +650,7 @@ pub fn validate_approve_milestone(
     tx.withdrawals,
   )
   let kyc_ok = !datum.require_midnight_kyc || is_authorized(
-    config.midnight_gate,
+    datum.midnight_gate,
     tx.extra_signatories,
     tx.withdrawals,
   )
@@ -539,24 +658,15 @@ pub fn validate_approve_milestone(
   and {
     buyer_ok,
     kyc_ok,
-    settle_non_final_milestone(
-      tx,
-      own_policy,
-      own_input,
-      datum,
-      config,
-      funded_at,
-    ),
+    settle_non_final_milestone(tx, own_policy, own_input, datum, funded_at),
   }
 }
 
-/// Buyer approves the final milestone, closing the deal and settling payouts + optional vesting holdback.
 pub fn validate_approve_final(
   tx: Transaction,
   own_policy: PolicyId,
   own_input: Input,
   datum: EscrowDatum,
-  config: EscrowConfig,
 ) -> Bool {
   expect Funded { .. } = datum.status
 
@@ -566,7 +676,7 @@ pub fn validate_approve_final(
     tx.withdrawals,
   )
   let kyc_ok = !datum.require_midnight_kyc || is_authorized(
-    config.midnight_gate,
+    datum.midnight_gate,
     tx.extra_signatories,
     tx.withdrawals,
   )
@@ -574,22 +684,25 @@ pub fn validate_approve_final(
   and {
     buyer_ok,
     kyc_ok,
-    settle_final_release(tx, own_policy, own_input, datum, config),
+    settle_final_release(tx, own_policy, own_input, datum),
   }
 }
 
-/// Seller auto-releases the active milestone (non-final or final) once `delivered_at + inspection_period_ms` has passed.
 pub fn validate_auto_release(
   tx: Transaction,
   own_policy: PolicyId,
   own_input: Input,
   datum: EscrowDatum,
-  config: EscrowConfig,
 ) -> Bool {
   expect Funded { funded_at, delivered_at: Some(delivered_at), .. } = datum.status
 
   let seller_ok = is_authorized(
     datum.seller,
+    tx.extra_signatories,
+    tx.withdrawals,
+  )
+  let kyc_ok = !datum.require_midnight_kyc || is_authorized(
+    datum.midnight_gate,
     tx.extra_signatories,
     tx.withdrawals,
   )
@@ -599,26 +712,19 @@ pub fn validate_auto_release(
   )
   let n = list.length(datum.milestones)
   let settlement_ok = if datum.current_milestone < n - 1 {
-    settle_non_final_milestone(
-      tx,
-      own_policy,
-      own_input,
-      datum,
-      config,
-      funded_at,
-    )
+    settle_non_final_milestone(tx, own_policy, own_input, datum, funded_at)
   } else {
-    settle_final_release(tx, own_policy, own_input, datum, config)
+    settle_final_release(tx, own_policy, own_input, datum)
   }
 
   and {
     seller_ok,
+    kyc_ok,
     inspection_elapsed,
     settlement_ok,
   }
 }
 
-/// `Funded -> Disputed`: buyer or seller escalates with a 32-byte Midnight evidence commitment.
 pub fn validate_raise_dispute(
   tx: Transaction,
   own_policy: PolicyId,
@@ -626,8 +732,11 @@ pub fn validate_raise_dispute(
   datum: EscrowDatum,
   evidence_root: ByteArray,
 ) -> Bool {
-  expect Funded { .. } = datum.status
-  expect Some(upper) = time.finite_upper_bound(tx.validity_range)
+  expect Funded { delivered_at, .. } = datum.status
+  expect Some(upper) = time.bounded_upper_bound(
+    tx.validity_range,
+    max_tx_window_ms,
+  )
 
   let buyer_auth = is_authorized(
     datum.buyer,
@@ -647,24 +756,20 @@ pub fn validate_raise_dispute(
     own_input,
     datum.deal_id,
   )
-  expect  
-      Disputed {
-        disputed_at: next_disputed_at,
-        raised_by_buyer: next_raised_by_buyer,
-        evidence_root: next_evidence_root,
-      }
-    = next_datum.status
+  expect Disputed { raised_by_buyer: next_raised_by_buyer, .. } = next_datum.status
 
   let raiser_ok = if buyer_auth && seller_auth {
     True
   } else {
     next_raised_by_buyer == buyer_auth
   }
+  let was_delivered = delivered_at != None
   let expected_datum = EscrowDatum {
     ..datum,
     status: Disputed {
       disputed_at: upper,
       raised_by_buyer: next_raised_by_buyer,
+      was_delivered,
       evidence_root,
     },
   }
@@ -676,8 +781,6 @@ pub fn validate_raise_dispute(
 
   and {
     bytearray.length(evidence_root) == 32,
-    next_disputed_at == upper,
-    next_evidence_root == evidence_root,
     raiser_ok,
     next_datum == expected_datum,
     value.has_strict_funded_assets(
@@ -691,13 +794,11 @@ pub fn validate_raise_dispute(
   }
 }
 
-/// `Disputed -> Closed`: arbiter + Midnight dispute verdict attestation settles remaining funds.
 pub fn validate_resolve_dispute(
   tx: Transaction,
   own_policy: PolicyId,
   own_input: Input,
   datum: EscrowDatum,
-  config: EscrowConfig,
   buyer_bps: Int,
   seller_bps: Int,
   verdict_hash: ByteArray,
@@ -710,7 +811,7 @@ pub fn validate_resolve_dispute(
     tx.withdrawals,
   )
   let gate_ok = is_authorized(
-    config.midnight_gate,
+    datum.midnight_gate,
     tx.extra_signatories,
     tx.withdrawals,
   )
@@ -729,14 +830,13 @@ pub fn validate_resolve_dispute(
   )
   let split = value.calc_dispute_split(
     remaining,
-    config.protocol_fee_bps,
+    datum.protocol_fee_bps,
     datum.broker,
     buyer_bps,
   )
   let payouts_ok = check_optional_payouts(
     tx,
     datum,
-    config,
     terminal_milestone_idx,
     split.seller_net,
     split.broker_fee,
@@ -765,14 +865,11 @@ pub fn validate_resolve_dispute(
   }
 }
 
-/// `Funded | Disputed -> Closed`: buyer + seller mutually agree on an arbitrary split.
-/// 100% buyer refund incurs zero protocol or broker fees.
 pub fn validate_mutual_override(
   tx: Transaction,
   own_policy: PolicyId,
   own_input: Input,
   datum: EscrowDatum,
-  config: EscrowConfig,
   buyer_bps: Int,
   seller_bps: Int,
 ) -> Bool {
@@ -805,14 +902,13 @@ pub fn validate_mutual_override(
   )
   let split = value.calc_mutual_split(
     remaining,
-    config.protocol_fee_bps,
+    datum.protocol_fee_bps,
     datum.broker,
     buyer_bps,
   )
   let payouts_ok = check_optional_payouts(
     tx,
     datum,
-    config,
     terminal_milestone_idx,
     split.seller_net,
     split.broker_fee,
@@ -842,7 +938,6 @@ pub fn validate_mutual_override(
   }
 }
 
-/// `Funded { delivered_at: None } -> Closed`: buyer reclaims 100% after `delivery_deadline`.
 pub fn validate_timeout_refund(
   tx: Transaction,
   own_policy: PolicyId,
@@ -850,6 +945,10 @@ pub fn validate_timeout_refund(
   datum: EscrowDatum,
 ) -> Bool {
   expect Funded { delivered_at: None, .. } = datum.status
+  expect Some(active_milestone) = list.at(
+    datum.milestones,
+    datum.current_milestone,
+  )
 
   let buyer_ok = is_authorized(
     datum.buyer,
@@ -858,7 +957,7 @@ pub fn validate_timeout_refund(
   )
   let deadline_passed = time.must_be_after(
     tx.validity_range,
-    datum.delivery_deadline,
+    active_milestone.deadline,
   )
   let burned = assets.quantity_of(tx.mint, own_policy, datum.deal_id) == -1
   let remaining = assets.quantity_of(
@@ -887,24 +986,23 @@ pub fn validate_timeout_refund(
   }
 }
 
-/// `Disputed -> Closed`: buyer reclaims 100% if arbiter fails to act within `config.dispute_timeout_ms`.
 pub fn validate_arbiter_timeout_fallback(
   tx: Transaction,
   own_policy: PolicyId,
   own_input: Input,
   datum: EscrowDatum,
-  config: EscrowConfig,
 ) -> Bool {
-  expect Disputed { disputed_at, .. } = datum.status
+  expect Disputed { disputed_at, was_delivered, .. } = datum.status
 
-  let buyer_ok = is_authorized(
+  // Allow either party to settle after timeout so an absent buyer cannot trap seller's 50% share.
+  let party_ok = is_authorized(
     datum.buyer,
     tx.extra_signatories,
     tx.withdrawals,
-  )
+  ) || is_authorized(datum.seller, tx.extra_signatories, tx.withdrawals)
   let timeout_passed = time.must_be_after(
     tx.validity_range,
-    disputed_at + config.dispute_timeout_ms,
+    disputed_at + datum.dispute_timeout_ms,
   )
   let burned = assets.quantity_of(tx.mint, own_policy, datum.deal_id) == -1
   let remaining = assets.quantity_of(
@@ -912,11 +1010,30 @@ pub fn validate_arbiter_timeout_fallback(
     datum.stablecoin.policy_id,
     datum.stablecoin.asset_name,
   )
-  let refund_ok = value.has_tagged_payout(
+  let buyer_bps = if was_delivered {
+    5_000
+  } else {
+    bps_denominator
+  }
+  let split = value.calc_mutual_split(
+    remaining,
+    datum.protocol_fee_bps,
+    datum.broker,
+    buyer_bps,
+  )
+  let payouts_ok = check_optional_payouts(
+    tx,
+    datum,
+    terminal_milestone_idx,
+    split.seller_net,
+    split.broker_fee,
+    split.protocol_fee,
+  )
+  let buyer_ok = value.has_tagged_payout(
     tx.outputs,
     datum.buyer_address,
     datum.stablecoin,
-    remaining,
+    split.buyer_share,
     datum.min_ada_lovelace,
     PayoutTag {
       deal_id: datum.deal_id,
@@ -926,9 +1043,10 @@ pub fn validate_arbiter_timeout_fallback(
   )
 
   and {
-    buyer_ok,
+    party_ok,
     timeout_passed,
     burned,
-    refund_ok,
+    payouts_ok,
+    buyer_ok,
   }
 }

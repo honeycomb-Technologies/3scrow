@@ -8,13 +8,13 @@ use cardano/certificate.{Certificate}
 use cardano/transaction.{InlineDatum, Spend, Transaction}
 use contracts_library/withdraw_zero
 use threescrow/types.{
-  AttestorSig, AwaitingFunding, Disputed, EscrowDatum, EscrowSpendRedeemer,
-  Funded, MidnightGateRedeemer, ResolveDispute, action_delivery_proof,
+  ApproveFinal, ApproveMilestone, AttestorSig, AutoRelease, AwaitingFunding,
+  Disputed, EscrowDatum, EscrowSpendRedeemer, FundEscrow, Funded, MarkDelivered,
+  MidnightGateRedeemer, ResolveDispute, action_delivery_proof,
   action_dispute_verdict, action_kyc_compliance, bps_denominator,
   midnight_domain_prefix,
 }
 
-/// Canonical 32-byte Blake2b-256 domain-separated attestation digest per spec/3scrow.md §2.4.
 pub fn build_attestation_message(
   network_id: Int,
   deal_id: ByteArray,
@@ -31,7 +31,6 @@ pub fn build_attestation_message(
     |> crypto.blake2b_256
 }
 
-/// Canonical 32-byte Blake2b-256 dispute verdict payload commitment per spec/3scrow.md §2.4.
 pub fn build_verdict_commitment(
   deal_id: ByteArray,
   buyer_bps: Int,
@@ -45,28 +44,32 @@ pub fn build_verdict_commitment(
     |> crypto.blake2b_256
 }
 
+/// Deduplicate by public key bytes so duplicate entries in `attestor_pks`
+/// cannot inflate threshold counts.
 fn verify_signatures(
   attestor_pks: List<ByteArray>,
   message: ByteArray,
   signatures: List<AttestorSig>,
-  seen_indices: List<Int>,
+  seen_pks: List<ByteArray>,
   valid_count: Int,
 ) -> Option<Int> {
   when signatures is {
     [] -> Some(valid_count)
     [AttestorSig { pk_index, signature }, ..rest] ->
-      if pk_index < 0 || list.has(seen_indices, pk_index) {
+      if pk_index < 0 {
         None
       } else {
         when list.at(attestor_pks, pk_index) is {
           None -> None
           Some(pk) ->
-            if crypto.verify_ed25519_signature(pk, message, signature) {
+            if list.has(seen_pks, pk) {
+              None
+            } else if crypto.verify_ed25519_signature(pk, message, signature) {
               verify_signatures(
                 attestor_pks,
                 message,
                 rest,
-                [pk_index, ..seen_indices],
+                [pk, ..seen_pks],
                 valid_count + 1,
               )
             } else {
@@ -149,7 +152,7 @@ validator midnight_gate(
     expect InlineDatum(raw_matched) = matched_input.output.datum
     expect matched_datum: EscrowDatum = raw_matched
 
-    // Prevent a single withdraw-0 attestation from authorizing unrelated gated deals in the same tx.
+    // Prevent one withdraw-0 attestation from authorizing unrelated gated deals in the same tx.
     let no_other_gated_escrow = list.all(
       escrow_inputs,
       fn(input) {
@@ -171,17 +174,27 @@ validator midnight_gate(
       },
     )
 
-    let action_binding_ok = when matched_datum.status is {
-      Disputed { .. } -> {
-        expect redeemer.action_code == action_dispute_verdict
-        expect Some(raw_spend_rdmr) = pairs.get_first(
-          tx.redeemers,
-          Spend(matched_input.output_reference),
-        )
-        expect  
-            ResolveDispute { buyer_bps, seller_bps, verdict_hash }: EscrowSpendRedeemer
-          = raw_spend_rdmr
+    expect Some(raw_spend_rdmr) = pairs.get_first(
+      tx.redeemers,
+      Spend(matched_input.output_reference),
+    )
+    expect spend_rdmr: EscrowSpendRedeemer = raw_spend_rdmr
+
+    let action_binding_ok = when (matched_datum.status, spend_rdmr) is {
+      (AwaitingFunding, FundEscrow) ->
+        redeemer.action_code == action_kyc_compliance
+      (Funded { .. }, ApproveMilestone) |
+      (Funded { .. }, ApproveFinal) |
+      (Funded { .. }, AutoRelease) ->
+        redeemer.action_code == action_kyc_compliance
+      (Funded { .. }, MarkDelivered { delivery_hash }) -> and {
+          redeemer.action_code == action_delivery_proof,
+          bytearray.length(delivery_hash) == 32,
+          redeemer.payload_hash == delivery_hash,
+        }
+      (Disputed { .. }, ResolveDispute { buyer_bps, seller_bps, verdict_hash }) ->
         and {
+          redeemer.action_code == action_dispute_verdict,
           buyer_bps >= 0,
           seller_bps >= 0,
           buyer_bps + seller_bps == bps_denominator,
@@ -193,10 +206,7 @@ validator midnight_gate(
             verdict_hash,
           ),
         }
-      }
-      AwaitingFunding -> redeemer.action_code == action_kyc_compliance
-      Funded { .. } ->
-        redeemer.action_code == action_kyc_compliance || redeemer.action_code == action_delivery_proof
+      _ -> False
     }
 
     no_other_gated_escrow && action_binding_ok

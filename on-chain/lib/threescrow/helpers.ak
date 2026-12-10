@@ -7,12 +7,11 @@ use cardano/transaction.{
   InlineDatum, Input, NoDatum, Output, OutputReference, Transaction, placeholder,
 }
 use contracts_library/settings/types.{SettingsDatum} as settings_types
-use contracts_library/vesting/types.{VestedAsset, VestingDatum} as vesting_types
 use threescrow/types.{
   AssetClass, AwaitingFunding, BrokerConfig, EscrowConfig, EscrowDatum,
   EscrowStatus, Milestone, PayoutTag, ProtocolSettings,
-  holdback_recovery_buffer_ms,
 }
+use threescrow/value
 
 pub const test_settings_policy: PolicyId =
   #"11111111111111111111111111111111111111111111111111111111"
@@ -50,6 +49,18 @@ pub const test_arbiter_vkh: ByteArray =
 pub const test_arbiter_script_hash: ByteArray =
   #"c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1"
 
+pub const test_arbiter_member_0: ByteArray =
+  #"c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0"
+
+pub const test_arbiter_member_1: ByteArray =
+  #"c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2"
+
+pub const test_arbiter_member_2: ByteArray =
+  #"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3"
+
+pub const test_outsider_vkh: ByteArray =
+  #"ffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+
 pub const test_buyer_wallet_hash: ByteArray =
   #"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
 
@@ -76,6 +87,10 @@ pub const test_evidence_root: ByteArray =
 
 pub const test_verdict_hash: ByteArray =
   #"0606060606060606060606060606060606060606060606060606060606060606"
+
+pub const test_milestone_0_deadline: Int = 2_000_000_000
+
+pub const test_milestone_1_deadline: Int = 3_000_000_000
 
 pub const test_stablecoin: AssetClass =
   AssetClass {
@@ -160,6 +175,7 @@ pub fn default_broker() -> BrokerConfig {
 }
 
 pub fn default_datum(seed_utxo: OutputReference) -> EscrowDatum {
+  let cfg = default_config()
   EscrowDatum {
     deal_id: derived_deal_id(seed_utxo),
     buyer: test_buyer_cred,
@@ -174,22 +190,28 @@ pub fn default_datum(seed_utxo: OutputReference) -> EscrowDatum {
       Milestone {
         amount: 40_000_000,
         spec_hash: test_spec_hash_0,
+        deadline: test_milestone_0_deadline,
         released: False,
       },
       Milestone {
         amount: 60_000_000,
         spec_hash: test_spec_hash_1,
+        deadline: test_milestone_1_deadline,
         released: False,
       },
     ],
     current_milestone: 0,
-    delivery_deadline: 2_000_000_000,
     inspection_period_ms: 86_400_000,
     holdback_bps: 1_000,
     holdback_duration_ms: 604_800_000,
     require_midnight_kyc: False,
     terms_hash: test_terms_hash,
     min_ada_lovelace: 2_000_000,
+    protocol_fee_bps: cfg.protocol_fee_bps,
+    fee_treasury: cfg.fee_treasury,
+    midnight_gate: cfg.midnight_gate,
+    dispute_timeout_ms: cfg.dispute_timeout_ms,
+    vesting_script_hash: cfg.vesting_script_hash,
     status: AwaitingFunding,
   }
 }
@@ -254,23 +276,16 @@ pub fn vesting_holdback_output(
   holdback_amount: Int,
   start_time: Int,
 ) -> Output {
-  let end_time = start_time + datum.holdback_duration_ms
-  let v_datum = VestingDatum {
-    beneficiary: datum.seller,
-    locker: datum.buyer,
-    vesting: [
-      VestedAsset {
-        policy: datum.stablecoin.policy_id,
-        name: datum.stablecoin.asset_name,
-        total: holdback_amount,
-      },
-    ],
+  let v_datum = value.expected_vesting_datum(
+    datum.seller,
+    datum.buyer,
+    datum.stablecoin,
+    holdback_amount,
     start_time,
-    end_time,
-    recovery_time: end_time + holdback_recovery_buffer_ms,
-  }
+    datum.holdback_duration_ms,
+  )
   Output {
-    address: Address(Script(test_vesting_hash), None),
+    address: Address(Script(datum.vesting_script_hash), None),
     value: assets.from_lovelace(2_000_000)
       |> assets.add(
           datum.stablecoin.policy_id,
@@ -286,6 +301,13 @@ pub fn base_tx(config: EscrowConfig) -> Transaction {
   Transaction {
     ..placeholder,
     reference_inputs: [mock_settings_ref(config)],
+    validity_range: interval.between(1_000_000_000, 1_000_060_000),
+  }
+}
+
+pub fn spend_tx() -> Transaction {
+  Transaction {
+    ..placeholder,
     validity_range: interval.between(1_000_000_000, 1_000_060_000),
   }
 }

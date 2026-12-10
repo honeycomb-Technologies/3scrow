@@ -1,9 +1,9 @@
 name = "3scrow/on-chain"
-version = "0.1.0"
+version = "0.2.0"
 compiler = "v1.1.24"
 plutus = "v3"
 license = "Apache-2.0"
-description = "3scrow — Non-custodial stablecoin escrow validators on Cardano with ContractsLibrary composability and Midnight privacy gates"
+description = "3scrow non-custodial stablecoin escrow validators on Cardano with ContractsLibrary composability and Midnight privacy gates"
 
 [repository]
 user = "honeycomb-Technologies"

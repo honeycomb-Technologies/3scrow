@@ -1,17 +1,22 @@
 import {
   assertValidBpsSplit,
   blake2b256Hex,
+  buildMidnightGateMessageHex,
+  bytesToHex,
   canonicalJsonBytes,
+  computeCompactComplianceNullifier,
+  computeCompactDealTermsCommitment,
+  computeCompactDeliveryCommitment,
+  computeCompactEvidenceRoot,
+  computeCompactVerdictCommitment,
+  computeKycMerkleRootFromProof,
+  computePartyCommitment,
   computeVerdictCommitment,
-  concatBytes,
   createThresholdAttestationSignatures,
   deriveDeterministicAttestorKeyPairs,
   normalizeHex32,
   parseFixedHex,
   randomHex,
-  u16BigEndian,
-  utf8ToBytes,
-  buildMidnightGateMessageHex,
 } from "./crypto.js";
 import {
   createDisputeEvidenceEnvelope,
@@ -30,6 +35,7 @@ import {
   type ComplianceBitmask,
   type ComplianceRole,
   type DealLedgerSnapshot,
+  type DealPartyCommitments,
   type DisputeEvidenceEnvelope,
   type DisputeEvidencePayload,
   type EscrowPrivacyCircuitName,
@@ -48,34 +54,143 @@ import {
   type VerdictRuling,
 } from "./types.js";
 
-function padDomain32(label: string): Uint8Array {
-  const raw = utf8ToBytes(label);
-  if (raw.length > 32) {
-    throw new MidnightPrivacyError("INVALID_LENGTH", `Domain tag exceeds 32 bytes: ${label}`);
-  }
-  const padded = new Uint8Array(32);
-  padded.set(raw, 0);
-  return padded;
+const ZERO_HEX_32 = "00".repeat(32);
+const DUMMY_CONTRACT_ADDRESS = "0".repeat(64);
+const COMPACT_RUNTIME_SPECIFIER = ["@midnight-ntwrk", "compact-runtime"].join("/");
+
+interface CompactKycWitnessValue {
+  readonly subjectSecret: Uint8Array;
+  readonly isActive: boolean;
+  readonly isSanctioned: boolean;
+  readonly jurisdictionCode: bigint;
+  readonly leafSalt: Uint8Array;
+  readonly merkleSiblings: Uint8Array[];
+  readonly merklePathBits: boolean[];
 }
 
-const DOMAIN_TERMS = padDomain32("3scrow:terms:v1");
-const DOMAIN_KYC = padDomain32("3scrow:kyc:v1");
-const DOMAIN_DELIVERY = padDomain32("3scrow:delivery:v1");
-const DOMAIN_EVIDENCE = padDomain32("3scrow:evidence:v1");
-const DOMAIN_VERDICT = padDomain32("3scrow:verdict:v1");
-const ROLE_TAG_BUYER = padDomain32("role:buyer");
-const ROLE_TAG_SELLER = padDomain32("role:seller");
-const ZERO_BYTES_32 = new Uint8Array(32);
+interface CompactPrivateState {
+  readonly termsSecret: Uint8Array;
+  readonly evidenceSecret: Uint8Array;
+  readonly arbiterSecret: Uint8Array;
+  readonly kyc: CompactKycWitnessValue;
+}
+
+interface CompactCircuitCallResult {
+  readonly result: Uint8Array;
+  readonly context: {
+    readonly callContext: {
+      readonly currentQueryContext: {
+        readonly state: unknown;
+      };
+    };
+  };
+}
+
+interface CompactImpureCircuits {
+  commitDealTerms(
+    context: unknown,
+    dealId: Uint8Array,
+    termsDigest: Uint8Array,
+    buyerCommit: Uint8Array,
+    sellerCommit: Uint8Array,
+    arbiterCommit: Uint8Array,
+  ): Promise<CompactCircuitCallResult>;
+  proveCompliance(
+    context: unknown,
+    dealId: Uint8Array,
+    roleBit: bigint,
+    issuerRoot: Uint8Array,
+  ): Promise<CompactCircuitCallResult>;
+  commitDelivery(
+    context: unknown,
+    dealId: Uint8Array,
+    milestoneIdx: bigint,
+    artifactDigest: Uint8Array,
+  ): Promise<CompactCircuitCallResult>;
+  submitDisputeEvidence(
+    context: unknown,
+    dealId: Uint8Array,
+    ciphertextHash: Uint8Array,
+  ): Promise<CompactCircuitCallResult>;
+  commitVerdict(
+    context: unknown,
+    dealId: Uint8Array,
+    buyerBps: bigint,
+    sellerBps: bigint,
+    rulingDigest: Uint8Array,
+  ): Promise<CompactCircuitCallResult>;
+}
+
+interface CompactContractInstance {
+  readonly impureCircuits: CompactImpureCircuits;
+  initialState(context: unknown): Promise<{ readonly currentContractState: unknown }>;
+}
+
+interface CompactRuntimeApi {
+  createConstructorContext(privateState: CompactPrivateState, address: string): unknown;
+  createCircuitContext(params: {
+    readonly circuitId: string;
+    readonly contractAddress: string;
+    readonly coinPublicKeyOrZswapState: string;
+    readonly contractState: unknown;
+    readonly privateState: CompactPrivateState;
+  }): unknown;
+}
 
 interface RawCompactContractModule {
-  readonly Contract?: unknown;
+  readonly Contract?: new (witnesses: Record<string, unknown>) => CompactContractInstance;
   readonly ledger?: unknown;
   readonly circuitSignatures?: Record<string, unknown>;
 }
 
+interface CompactRuntimeSession {
+  readonly runtime: CompactRuntimeApi;
+  readonly contract: CompactContractInstance;
+  contractState: unknown;
+}
+
+function defaultCompactPrivateState(): CompactPrivateState {
+  const zero = new Uint8Array(32);
+  return {
+    termsSecret: zero,
+    evidenceSecret: zero,
+    arbiterSecret: zero,
+    kyc: {
+      subjectSecret: zero,
+      isActive: false,
+      isSanctioned: false,
+      jurisdictionCode: 0n,
+      leafSalt: zero,
+      merkleSiblings: [zero, zero, zero, zero],
+      merklePathBits: [false, false, false, false],
+    },
+  };
+}
+
+function createCompactWitnesses(): Record<string, unknown> {
+  return {
+    localTermsSecret: ({ privateState }: { privateState: CompactPrivateState }) => [
+      privateState,
+      privateState.termsSecret,
+    ],
+    localKycCredential: ({ privateState }: { privateState: CompactPrivateState }) => [
+      privateState,
+      privateState.kyc,
+    ],
+    localEvidenceSecret: ({ privateState }: { privateState: CompactPrivateState }) => [
+      privateState,
+      privateState.evidenceSecret,
+    ],
+    localArbiterSecret: ({ privateState }: { privateState: CompactPrivateState }) => [
+      privateState,
+      privateState.arbiterSecret,
+    ],
+  };
+}
+
 /**
  * Browser-safe dynamic loader for the compiled `contracts/escrow_privacy.compact` output.
- * Degrades cleanly (returns `{ loaded: false }`) when run in a browser bundle without WASM runtime.
+ * Degrades cleanly (returns `{ loaded: false }`) in browser bundles without compact-runtime WASM.
  */
 export async function loadCompiledCompactArtifact(
   moduleUrl?: string,
@@ -112,10 +227,61 @@ export async function loadCompiledCompactArtifact(
   }
 }
 
+function validateAttestorKeyPairs(attestors: readonly AttestorKeyPair[]): AttestorKeyPair[] {
+  const seenIndices = new Set<number>();
+  const seenPublicKeys = new Set<string>();
+  const normalized: AttestorKeyPair[] = [];
+
+  for (const entry of attestors) {
+    if (!Number.isInteger(entry.pkIndex) || entry.pkIndex < 0) {
+      throw new MidnightPrivacyError(
+        "INVALID_LENGTH",
+        `Attestor pkIndex must be a non-negative integer, got ${entry.pkIndex}`,
+      );
+    }
+    const publicKeyHex = normalizeHex32(entry.publicKeyHex, `attestor[${entry.pkIndex}].publicKeyHex`);
+    const privateKeyHex = normalizeHex32(
+      entry.privateKeyHex,
+      `attestor[${entry.pkIndex}].privateKeyHex`,
+    );
+    if (seenIndices.has(entry.pkIndex)) {
+      throw new MidnightPrivacyError(
+        "DUPLICATE_ATTESTOR",
+        `Duplicate attestor pkIndex ${entry.pkIndex}`,
+      );
+    }
+    if (seenPublicKeys.has(publicKeyHex)) {
+      throw new MidnightPrivacyError(
+        "DUPLICATE_ATTESTOR",
+        `Duplicate attestor publicKeyHex at pkIndex ${entry.pkIndex}`,
+      );
+    }
+    seenIndices.add(entry.pkIndex);
+    seenPublicKeys.add(publicKeyHex);
+    normalized.push({ pkIndex: entry.pkIndex, publicKeyHex, privateKeyHex });
+  }
+
+  return normalized;
+}
+
+function parseNonZeroCommitmentHex(hex: string, label: string): string {
+  const normalized = normalizeHex32(hex, label);
+  if (normalized === ZERO_HEX_32) {
+    throw new MidnightPrivacyError(
+      "INVALID_PARTY_COMMITMENT",
+      `${label} must be a non-zero 32-byte party commitment`,
+    );
+  }
+  return normalized;
+}
+
 export interface CommitDealTermsParams {
   readonly dealId: string;
   readonly terms: PrivateDealTerms;
   readonly viewingKeys: readonly PartyViewingKey[];
+  readonly buyerCommitHex: string;
+  readonly sellerCommitHex: string;
+  readonly arbiterCommitHex: string;
   readonly termsSaltHex?: string;
   readonly termsSecretHex?: string;
   readonly createdAtIso?: string;
@@ -125,6 +291,7 @@ export interface CommitDealTermsResult {
   readonly dealId: string;
   readonly termsDigestHex: string;
   readonly termsCommitmentHex: string;
+  readonly partyCommitments: DealPartyCommitments;
   readonly bundle: SelectiveDisclosureBundle;
   readonly publicObserverView: PublicObserverView;
   readonly mode: MidnightMode;
@@ -153,6 +320,9 @@ export interface CommitDeliveryParams {
   readonly dealId: string;
   readonly milestoneIdx: number;
   readonly artifactDigestHex: string;
+  /** Seller 32-byte secret whose `computePartyCommitment` matches committed `sellerCommitHex`. */
+  readonly sellerSecretHex?: string;
+  /** Alias for `sellerSecretHex` matching the Compact witness name `localEvidenceSecret`. */
   readonly evidenceSecretHex?: string;
   /** Optional explicit 32-byte terms hash; defaults to ledger `dealTerms[dealId]`. */
   readonly termsHashHex?: string;
@@ -169,6 +339,9 @@ export interface SubmitDisputeEvidenceParams {
   readonly dealId: string;
   readonly evidence: DisputeEvidencePayload;
   readonly viewingKeys: readonly PartyViewingKey[];
+  /** Buyer or seller 32-byte secret authenticated against committed `dealParties`. */
+  readonly partySecretHex?: string;
+  /** Alias for `partySecretHex` matching the Compact witness name `localEvidenceSecret`. */
   readonly evidenceSecretHex?: string;
   readonly createdAtIso?: string;
 }
@@ -188,7 +361,8 @@ export interface CommitVerdictParams {
   readonly buyerBps: number;
   readonly sellerBps: number;
   readonly ruling: VerdictRuling;
-  readonly arbiterSecretHex?: string;
+  /** Arbiter 32-byte secret whose `computePartyCommitment` matches committed `arbiterCommitHex`. */
+  readonly arbiterSecretHex: string;
   readonly verdictHashHex?: string;
   /** Optional explicit 32-byte terms hash; defaults to ledger `dealTerms[dealId]`. */
   readonly termsHashHex?: string;
@@ -206,6 +380,12 @@ export interface CommitVerdictResult {
   readonly attestation: MidnightAttestation;
 }
 
+interface ProofServerHealthProbe {
+  readonly healthy: boolean;
+  readonly endpoint?: "/health" | "/version";
+  readonly statusText: string;
+}
+
 interface ExecutionProofResolution {
   readonly proofStatus: MidnightProofStatus;
   readonly diagnostic?: string;
@@ -219,13 +399,17 @@ export class MidnightPrivacyEngine {
 
   private readonly attestors: readonly AttestorKeyPair[];
   private readonly allowFallbackToLocalSim: boolean;
+  private readonly executeCompiledContract: boolean;
   private readonly compiledContractUrl?: string;
   private readonly probeTimeoutMs: number;
   private readonly fetchFn: typeof fetch;
   private cachedCompactArtifact?: CompiledCompactContractArtifact;
+  private compactSessionPromise?: Promise<CompactRuntimeSession | null>;
+  private compactLoadError?: string;
 
   // Public Midnight ledger maps mirroring `contracts/escrow_privacy.compact`.
   private readonly dealTerms = new Map<string, string>();
+  private readonly dealParties = new Map<string, DealPartyCommitments>();
   private readonly kycNullifiers = new Map<string, boolean>();
   private readonly dealCompliance = new Map<string, ComplianceBitmask>();
   private readonly deliveryCommitments = new Map<string, string>();
@@ -238,12 +422,26 @@ export class MidnightPrivacyEngine {
   constructor(options: MidnightEngineOptions = {}) {
     this.mode = options.mode ?? "local-sim";
     this.networkId = options.networkId ?? 0;
-    this.attestors =
-      options.attestors && options.attestors.length > 0
-        ? [...options.attestors]
-        : deriveDeterministicAttestorKeyPairs(3);
-    this.threshold = options.threshold ?? Math.min(2, this.attestors.length);
 
+    const providedAttestors = options.attestorKeyPairs ?? options.attestors;
+    if (providedAttestors !== undefined) {
+      if (providedAttestors.length === 0) {
+        throw new MidnightPrivacyError(
+          "MISSING_ATTESTORS",
+          "MidnightPrivacyEngine received an empty attestorKeyPairs list; provide at least one attestor keypair",
+        );
+      }
+      this.attestors = validateAttestorKeyPairs(providedAttestors);
+    } else if (options.allowDemoAttestors === true) {
+      this.attestors = validateAttestorKeyPairs(deriveDeterministicAttestorKeyPairs(3));
+    } else {
+      throw new MidnightPrivacyError(
+        "MISSING_ATTESTORS",
+        "MidnightPrivacyEngine requires explicit `attestorKeyPairs` (or `allowDemoAttestors: true` for local devnet/demo only)",
+      );
+    }
+
+    this.threshold = options.threshold ?? Math.min(2, this.attestors.length);
     if (!Number.isInteger(this.threshold) || this.threshold < 1 || this.threshold > this.attestors.length) {
       throw new MidnightPrivacyError(
         "INSUFFICIENT_ATTESTORS",
@@ -253,6 +451,7 @@ export class MidnightPrivacyEngine {
 
     this.preprodConfig = createMidnightPreprodConfig(options.preprodConfig);
     this.allowFallbackToLocalSim = options.allowFallbackToLocalSim ?? true;
+    this.executeCompiledContract = options.executeCompiledContract ?? this.mode === "live";
     this.compiledContractUrl = options.compiledContractUrl;
     this.probeTimeoutMs = options.probeTimeoutMs ?? 2_500;
     this.fetchFn = options.fetchFn ?? globalThis.fetch.bind(globalThis);
@@ -278,9 +477,11 @@ export class MidnightPrivacyEngine {
   getDealLedgerSnapshot(dealIdHex: string): DealLedgerSnapshot {
     const dealId = normalizeHex32(dealIdHex, "dealId");
     const complianceMask: ComplianceBitmask = this.dealCompliance.get(dealId) ?? 0;
+    const parties = this.dealParties.get(dealId) ?? null;
     return {
       dealId,
       termsCommitmentHex: this.dealTerms.get(dealId) ?? null,
+      partyCommitments: parties ? { ...parties } : null,
       complianceMask,
       buyerCompliant: (complianceMask & COMPLIANCE_ROLE_BITS.buyer) !== 0,
       sellerCompliant: (complianceMask & COMPLIANCE_ROLE_BITS.seller) !== 0,
@@ -315,17 +516,14 @@ export class MidnightPrivacyEngine {
   }
 
   async checkLiveConnectivity(): Promise<MidnightLiveDiagnostics> {
-    const proofProbe = await this.probeUrl(`${this.preprodConfig.proofServerUrl.replace(/\/$/, "")}/health`);
-    const proofServerReachable =
-      proofProbe.reachable ||
-      (await this.probeUrl(this.preprodConfig.proofServerUrl)).reachable;
-
+    const proofProbe = await this.probeProofServer();
     const blockfrostConfigured = Boolean(this.preprodConfig.blockfrostProjectId);
+
     const [indexerProbe, artifact] = await Promise.all([
       blockfrostConfigured
-        ? this.probeUrl(this.preprodConfig.indexerHttpUrl)
+        ? this.probeUrlStrict200(this.preprodConfig.indexerHttpUrl)
         : Promise.resolve({
-            reachable: false,
+            ok: false,
             statusText: "No Blockfrost Midnight project_id configured",
           }),
       this.loadCompactArtifact(),
@@ -334,13 +532,13 @@ export class MidnightPrivacyEngine {
     return {
       mode: this.mode,
       proofServerUrl: this.preprodConfig.proofServerUrl,
-      proofServerReachable,
-      proofServerStatusText: proofServerReachable
-        ? `Reachable (${proofProbe.statusText})`
-        : `Offline (${proofProbe.statusText}) — start with 'just -f midnight/Justfile proof-server'`,
+      proofServerReachable: proofProbe.healthy,
+      proofServerStatusText: proofProbe.healthy
+        ? `Healthy (${proofProbe.statusText})`
+        : `Unavailable (${proofProbe.statusText}). Start with 'just -f midnight/Justfile proof-server'`,
       indexerHttpUrl: this.preprodConfig.indexerHttpUrl,
       blockfrostConfigured,
-      indexerReachable: indexerProbe.reachable,
+      indexerReachable: indexerProbe.ok,
       compactArtifactLoaded: artifact.loaded,
       compactArtifactCircuits: artifact.exportedCircuits,
       contractCircuits: [...ESCROW_PRIVACY_CIRCUITS],
@@ -350,17 +548,18 @@ export class MidnightPrivacyEngine {
 
   async commitDealTerms(params: CommitDealTermsParams): Promise<CommitDealTermsResult> {
     const dealId = normalizeHex32(params.dealId, "dealId");
-    if (this.dealTerms.has(dealId)) {
+    if (this.dealTerms.has(dealId) || this.dealParties.has(dealId)) {
       throw new MidnightPrivacyError(
         "DEAL_ALREADY_COMMITTED",
         `Deal terms already committed on Midnight ledger for deal ${dealId}`,
       );
     }
 
-    const proof = await this.resolveCircuitProof("commitDealTerms");
-    const termsSecretBytes = parseFixedHex(
+    const buyerCommitHex = parseNonZeroCommitmentHex(params.buyerCommitHex, "buyerCommitHex");
+    const sellerCommitHex = parseNonZeroCommitmentHex(params.sellerCommitHex, "sellerCommitHex");
+    const arbiterCommitHex = parseNonZeroCommitmentHex(params.arbiterCommitHex, "arbiterCommitHex");
+    const termsSecretHex = normalizeHex32(
       params.termsSecretHex ?? randomHex(32),
-      32,
       "termsSecretHex",
     );
 
@@ -371,16 +570,43 @@ export class MidnightPrivacyEngine {
       createdAtIso: params.createdAtIso,
     });
 
-    const termsCommitmentHex = blake2b256Hex(
-      concatBytes(
-        DOMAIN_TERMS,
-        parseFixedHex(dealId, 32, "dealId"),
-        parseFixedHex(bundle.termsHashHex, 32, "termsDigest"),
-        termsSecretBytes,
-      ),
+    const expectedCommitmentHex = computeCompactDealTermsCommitment(
+      dealId,
+      bundle.termsHashHex,
+      termsSecretHex,
     );
 
-    this.dealTerms.set(dealId, termsCommitmentHex);
+    const privateState: CompactPrivateState = {
+      ...defaultCompactPrivateState(),
+      termsSecret: parseFixedHex(termsSecretHex, 32, "termsSecretHex"),
+    };
+
+    const execution = await this.executeCircuit("commitDealTerms", expectedCommitmentHex, async (session) => {
+      const ctx = session.runtime.createCircuitContext({
+        circuitId: "commitDealTerms",
+        contractAddress: DUMMY_CONTRACT_ADDRESS,
+        coinPublicKeyOrZswapState: DUMMY_CONTRACT_ADDRESS,
+        contractState: session.contractState,
+        privateState,
+      });
+      return session.contract.impureCircuits.commitDealTerms(
+        ctx,
+        parseFixedHex(dealId, 32, "dealId"),
+        parseFixedHex(bundle.termsHashHex, 32, "termsDigest"),
+        parseFixedHex(buyerCommitHex, 32, "buyerCommitHex"),
+        parseFixedHex(sellerCommitHex, 32, "sellerCommitHex"),
+        parseFixedHex(arbiterCommitHex, 32, "arbiterCommitHex"),
+      );
+    });
+
+    const partyCommitments: DealPartyCommitments = {
+      buyerCommitHex,
+      sellerCommitHex,
+      arbiterCommitHex,
+    };
+
+    this.dealTerms.set(dealId, execution.resultHex);
+    this.dealParties.set(dealId, partyCommitments);
     this.bundles.set(dealId, bundle);
 
     const publicObserverView = createPublicObserverView(
@@ -391,17 +617,27 @@ export class MidnightPrivacyEngine {
     return {
       dealId,
       termsDigestHex: bundle.termsHashHex,
-      termsCommitmentHex,
+      termsCommitmentHex: execution.resultHex,
+      partyCommitments,
       bundle,
       publicObserverView,
       mode: this.mode,
-      proofStatus: proof.proofStatus,
-      ...(proof.diagnostic ? { diagnostic: proof.diagnostic } : {}),
+      proofStatus: execution.proof.proofStatus,
+      ...(execution.proof.diagnostic ? { diagnostic: execution.proof.diagnostic } : {}),
     };
   }
 
   async proveCompliance(params: ProveComplianceParams): Promise<ProveComplianceResult> {
     const dealId = normalizeHex32(params.dealId, "dealId");
+    const committedTerms = this.dealTerms.get(dealId);
+    const parties = this.dealParties.get(dealId);
+    if (!committedTerms || !parties) {
+      throw new MidnightPrivacyError(
+        "DEAL_NOT_COMMITTED",
+        `Deal terms and party commitments must be committed before proving compliance for deal ${dealId}`,
+      );
+    }
+
     if (params.role !== "buyer" && params.role !== "seller") {
       throw new MidnightPrivacyError(
         "INVALID_ROLE",
@@ -409,26 +645,36 @@ export class MidnightPrivacyEngine {
       );
     }
 
+    const roleBit = COMPLIANCE_ROLE_BITS[params.role];
+    const currentMask: ComplianceBitmask = this.dealCompliance.get(dealId) ?? 0;
+    if ((currentMask & roleBit) !== 0) {
+      throw new MidnightPrivacyError(
+        "ROLE_ALREADY_COMPLIANT",
+        `Compliance already proved for role '${params.role}' on deal ${dealId}`,
+      );
+    }
+
     const expectedIssuerRoot = normalizeHex32(params.issuerRootHex, "issuerRootHex");
-    const credSubjectSecret = parseFixedHex(
+    const subjectSecretHex = normalizeHex32(
       params.credential.subjectSecretHex,
-      32,
       "credential.subjectSecretHex",
     );
-    const credIssuerRoot = normalizeHex32(
-      params.credential.issuerRootHex,
-      "credential.issuerRootHex",
-    );
+    const leafSaltHex = normalizeHex32(params.credential.leafSaltHex, "credential.leafSaltHex");
 
-    // Exact circuit assertions mirroring `contracts/escrow_privacy.compact::proveCompliance`.
+    const expectedPartyCommit =
+      params.role === "buyer" ? parties.buyerCommitHex : parties.sellerCommitHex;
+    if (computePartyCommitment(subjectSecretHex) !== expectedPartyCommit) {
+      throw new MidnightPrivacyError(
+        "UNAUTHORIZED_PARTY",
+        `KYC credential subject does not match committed ${params.role} party for deal ${dealId}`,
+      );
+    }
+
     if (!params.credential.isActive) {
       throw new MidnightPrivacyError("KYC_INACTIVE", "KYC credential is inactive or expired");
     }
     if (params.credential.isSanctioned) {
       throw new MidnightPrivacyError("KYC_SANCTIONED", "Subject is on sanctions list");
-    }
-    if (credIssuerRoot !== expectedIssuerRoot) {
-      throw new MidnightPrivacyError("KYC_ISSUER_MISMATCH", "KYC issuer root mismatch");
     }
     if (
       !Number.isInteger(params.credential.jurisdictionCode) ||
@@ -441,46 +687,89 @@ export class MidnightPrivacyEngine {
       );
     }
 
-    const roleBit = COMPLIANCE_ROLE_BITS[params.role];
-    const roleTag = params.role === "buyer" ? ROLE_TAG_BUYER : ROLE_TAG_SELLER;
-    const complianceNullifierHex = blake2b256Hex(
-      concatBytes(
-        DOMAIN_KYC,
-        parseFixedHex(dealId, 32, "dealId"),
-        roleTag,
-        credSubjectSecret,
-      ),
+    const computedRoot = computeKycMerkleRootFromProof(
+      {
+        subjectSecretHex,
+        isActive: params.credential.isActive,
+        isSanctioned: params.credential.isSanctioned,
+        jurisdictionCode: params.credential.jurisdictionCode,
+        leafSaltHex,
+      },
+      params.credential.merkleSiblingsHex,
+      params.credential.merklePathBits,
     );
+    if (computedRoot !== expectedIssuerRoot) {
+      throw new MidnightPrivacyError(
+        "KYC_MERKLE_PROOF_INVALID",
+        "KYC credential Merkle inclusion proof does not match issuerRoot",
+      );
+    }
 
-    if (this.kycNullifiers.has(complianceNullifierHex)) {
+    const expectedNullifierHex = computeCompactComplianceNullifier(
+      dealId,
+      params.role,
+      subjectSecretHex,
+    );
+    if (this.kycNullifiers.has(expectedNullifierHex)) {
       throw new MidnightPrivacyError(
         "NULLIFIER_REUSED",
         `Compliance nullifier already used for deal ${dealId} (${params.role})`,
       );
     }
 
-    const termsHashHex = this.resolveTermsHash(dealId, params.termsHashHex);
-    const proof = await this.resolveCircuitProof("proveCompliance");
+    const termsHashHex = params.termsHashHex
+      ? normalizeHex32(params.termsHashHex, "termsHashHex")
+      : committedTerms;
 
-    this.kycNullifiers.set(complianceNullifierHex, true);
-    const currentMask: ComplianceBitmask = this.dealCompliance.get(dealId) ?? 0;
-    const nextMask = ((currentMask | roleBit) as ComplianceBitmask);
+    const privateState: CompactPrivateState = {
+      ...defaultCompactPrivateState(),
+      kyc: {
+        subjectSecret: parseFixedHex(subjectSecretHex, 32, "credential.subjectSecretHex"),
+        isActive: params.credential.isActive,
+        isSanctioned: params.credential.isSanctioned,
+        jurisdictionCode: BigInt(params.credential.jurisdictionCode),
+        leafSalt: parseFixedHex(leafSaltHex, 32, "credential.leafSaltHex"),
+        merkleSiblings: params.credential.merkleSiblingsHex.map((s, idx) =>
+          parseFixedHex(s, 32, `credential.merkleSiblingsHex[${idx}]`),
+        ),
+        merklePathBits: [...params.credential.merklePathBits],
+      },
+    };
+
+    const execution = await this.executeCircuit("proveCompliance", expectedNullifierHex, async (session) => {
+      const ctx = session.runtime.createCircuitContext({
+        circuitId: "proveCompliance",
+        contractAddress: DUMMY_CONTRACT_ADDRESS,
+        coinPublicKeyOrZswapState: DUMMY_CONTRACT_ADDRESS,
+        contractState: session.contractState,
+        privateState,
+      });
+      return session.contract.impureCircuits.proveCompliance(
+        ctx,
+        parseFixedHex(dealId, 32, "dealId"),
+        BigInt(roleBit),
+        parseFixedHex(expectedIssuerRoot, 32, "issuerRootHex"),
+      );
+    });
+
+    this.kycNullifiers.set(execution.resultHex, true);
+    const nextMask = (currentMask | roleBit) as ComplianceBitmask;
     this.dealCompliance.set(dealId, nextMask);
 
     const attestation = this.issueAttestation({
       dealId,
       actionCode: MIDNIGHT_ACTION_CODES.KYC_COMPLIANCE,
       termsHash: termsHashHex,
-      payloadHash: complianceNullifierHex,
-      midnightCommitmentHex: complianceNullifierHex,
+      payloadHash: execution.resultHex,
+      midnightCommitmentHex: execution.resultHex,
       circuitName: "proveCompliance",
-      proof,
+      proof: execution.proof,
     });
 
     return {
       dealId,
       role: params.role,
-      complianceNullifierHex,
+      complianceNullifierHex: execution.resultHex,
       complianceMask: nextMask,
       attestation,
     };
@@ -489,10 +778,17 @@ export class MidnightPrivacyEngine {
   async commitDelivery(params: CommitDeliveryParams): Promise<CommitDeliveryResult> {
     const dealId = normalizeHex32(params.dealId, "dealId");
     const committedTerms = this.dealTerms.get(dealId);
-    if (!committedTerms) {
+    const parties = this.dealParties.get(dealId);
+    if (!committedTerms || !parties) {
       throw new MidnightPrivacyError(
         "DEAL_NOT_COMMITTED",
         `Deal terms must be committed before recording delivery for deal ${dealId}`,
+      );
+    }
+    if (this.disputeVerdicts.has(dealId)) {
+      throw new MidnightPrivacyError(
+        "VERDICT_ALREADY_COMMITTED",
+        `Cannot record delivery after dispute verdict is committed for deal ${dealId}`,
       );
     }
     if (
@@ -506,25 +802,51 @@ export class MidnightPrivacyEngine {
       );
     }
 
-    const artifactDigestBytes = parseFixedHex(params.artifactDigestHex, 32, "artifactDigestHex");
-    const evidenceSecretBytes = parseFixedHex(
-      params.evidenceSecretHex ?? randomHex(32),
-      32,
-      "evidenceSecretHex",
-    );
-    const proof = await this.resolveCircuitProof("commitDelivery");
+    const rawSecret = params.sellerSecretHex ?? params.evidenceSecretHex;
+    if (!rawSecret) {
+      throw new MidnightPrivacyError(
+        "UNAUTHORIZED_PARTY",
+        "sellerSecretHex is required to authenticate delivery commitment",
+      );
+    }
+    const sellerSecretHex = normalizeHex32(rawSecret, "sellerSecretHex");
+    if (computePartyCommitment(sellerSecretHex) !== parties.sellerCommitHex) {
+      throw new MidnightPrivacyError(
+        "UNAUTHORIZED_PARTY",
+        `Caller secret does not match committed seller for deal ${dealId}`,
+      );
+    }
 
-    const deliveryCommitmentHex = blake2b256Hex(
-      concatBytes(
-        DOMAIN_DELIVERY,
+    const artifactDigestHex = normalizeHex32(params.artifactDigestHex, "artifactDigestHex");
+    const expectedCommitmentHex = computeCompactDeliveryCommitment(
+      dealId,
+      params.milestoneIdx,
+      artifactDigestHex,
+      sellerSecretHex,
+    );
+
+    const privateState: CompactPrivateState = {
+      ...defaultCompactPrivateState(),
+      evidenceSecret: parseFixedHex(sellerSecretHex, 32, "sellerSecretHex"),
+    };
+
+    const execution = await this.executeCircuit("commitDelivery", expectedCommitmentHex, async (session) => {
+      const ctx = session.runtime.createCircuitContext({
+        circuitId: "commitDelivery",
+        contractAddress: DUMMY_CONTRACT_ADDRESS,
+        coinPublicKeyOrZswapState: DUMMY_CONTRACT_ADDRESS,
+        contractState: session.contractState,
+        privateState,
+      });
+      return session.contract.impureCircuits.commitDelivery(
+        ctx,
         parseFixedHex(dealId, 32, "dealId"),
-        u16BigEndian(params.milestoneIdx, "milestoneIdx"),
-        artifactDigestBytes,
-        evidenceSecretBytes,
-      ),
-    );
+        BigInt(params.milestoneIdx),
+        parseFixedHex(artifactDigestHex, 32, "artifactDigestHex"),
+      );
+    });
 
-    this.deliveryCommitments.set(dealId, deliveryCommitmentHex);
+    this.deliveryCommitments.set(dealId, execution.resultHex);
 
     const termsHashHex = params.termsHashHex
       ? normalizeHex32(params.termsHashHex, "termsHashHex")
@@ -534,16 +856,16 @@ export class MidnightPrivacyEngine {
       dealId,
       actionCode: MIDNIGHT_ACTION_CODES.DELIVERY_PROOF,
       termsHash: termsHashHex,
-      payloadHash: deliveryCommitmentHex,
-      midnightCommitmentHex: deliveryCommitmentHex,
+      payloadHash: execution.resultHex,
+      midnightCommitmentHex: execution.resultHex,
       circuitName: "commitDelivery",
-      proof,
+      proof: execution.proof,
     });
 
     return {
       dealId,
       milestoneIdx: params.milestoneIdx,
-      deliveryCommitmentHex,
+      deliveryCommitmentHex: execution.resultHex,
       attestation,
     };
   }
@@ -552,19 +874,35 @@ export class MidnightPrivacyEngine {
     params: SubmitDisputeEvidenceParams,
   ): Promise<SubmitDisputeEvidenceResult> {
     const dealId = normalizeHex32(params.dealId, "dealId");
-    if (!this.dealTerms.has(dealId)) {
+    const parties = this.dealParties.get(dealId);
+    if (!this.dealTerms.has(dealId) || !parties) {
       throw new MidnightPrivacyError(
         "DEAL_NOT_COMMITTED",
         `Deal terms must be committed before submitting dispute evidence for deal ${dealId}`,
       );
     }
+    if (this.disputeVerdicts.has(dealId)) {
+      throw new MidnightPrivacyError(
+        "VERDICT_ALREADY_COMMITTED",
+        `Dispute evidence is locked after verdict commitment for deal ${dealId}`,
+      );
+    }
 
-    const proof = await this.resolveCircuitProof("submitDisputeEvidence");
-    const evidenceSecretBytes = parseFixedHex(
-      params.evidenceSecretHex ?? randomHex(32),
-      32,
-      "evidenceSecretHex",
-    );
+    const rawSecret = params.partySecretHex ?? params.evidenceSecretHex;
+    if (!rawSecret) {
+      throw new MidnightPrivacyError(
+        "UNAUTHORIZED_PARTY",
+        "partySecretHex is required to authenticate dispute evidence submission",
+      );
+    }
+    const partySecretHex = normalizeHex32(rawSecret, "partySecretHex");
+    const callerCommit = computePartyCommitment(partySecretHex);
+    if (callerCommit !== parties.buyerCommitHex && callerCommit !== parties.sellerCommitHex) {
+      throw new MidnightPrivacyError(
+        "UNAUTHORIZED_PARTY",
+        `Caller secret does not match committed buyer or seller for deal ${dealId}`,
+      );
+    }
 
     const envelope = await createDisputeEvidenceEnvelope({
       evidence: { ...params.evidence, dealId },
@@ -572,38 +910,52 @@ export class MidnightPrivacyEngine {
       createdAtIso: params.createdAtIso,
     });
 
-    const prevRootHex = this.evidenceRoots.get(dealId);
-    const prevRootBytes = prevRootHex
-      ? parseFixedHex(prevRootHex, 32, "prevEvidenceRoot")
-      : ZERO_BYTES_32;
-
-    const evidenceRootHex = blake2b256Hex(
-      concatBytes(
-        DOMAIN_EVIDENCE,
-        parseFixedHex(dealId, 32, "dealId"),
-        prevRootBytes,
-        parseFixedHex(envelope.envelope.ciphertextHashHex, 32, "ciphertextHashHex"),
-        evidenceSecretBytes,
-      ),
+    const prevRootHex = this.evidenceRoots.get(dealId) ?? ZERO_HEX_32;
+    const expectedRootHex = computeCompactEvidenceRoot(
+      dealId,
+      prevRootHex,
+      envelope.envelope.ciphertextHashHex,
+      partySecretHex,
     );
 
-    this.evidenceRoots.set(dealId, evidenceRootHex);
+    const privateState: CompactPrivateState = {
+      ...defaultCompactPrivateState(),
+      evidenceSecret: parseFixedHex(partySecretHex, 32, "partySecretHex"),
+    };
+
+    const execution = await this.executeCircuit("submitDisputeEvidence", expectedRootHex, async (session) => {
+      const ctx = session.runtime.createCircuitContext({
+        circuitId: "submitDisputeEvidence",
+        contractAddress: DUMMY_CONTRACT_ADDRESS,
+        coinPublicKeyOrZswapState: DUMMY_CONTRACT_ADDRESS,
+        contractState: session.contractState,
+        privateState,
+      });
+      return session.contract.impureCircuits.submitDisputeEvidence(
+        ctx,
+        parseFixedHex(dealId, 32, "dealId"),
+        parseFixedHex(envelope.envelope.ciphertextHashHex, 32, "ciphertextHashHex"),
+      );
+    });
+
+    this.evidenceRoots.set(dealId, execution.resultHex);
 
     return {
       dealId,
-      evidenceRootHex,
+      evidenceRootHex: execution.resultHex,
       ciphertextHashHex: envelope.envelope.ciphertextHashHex,
       envelope,
       mode: this.mode,
-      proofStatus: proof.proofStatus,
-      ...(proof.diagnostic ? { diagnostic: proof.diagnostic } : {}),
+      proofStatus: execution.proof.proofStatus,
+      ...(execution.proof.diagnostic ? { diagnostic: execution.proof.diagnostic } : {}),
     };
   }
 
   async commitVerdict(params: CommitVerdictParams): Promise<CommitVerdictResult> {
     const dealId = normalizeHex32(params.dealId, "dealId");
     const committedTerms = this.dealTerms.get(dealId);
-    if (!committedTerms) {
+    const parties = this.dealParties.get(dealId);
+    if (!committedTerms || !parties) {
       throw new MidnightPrivacyError(
         "DEAL_NOT_COMMITTED",
         `Deal terms must be committed before committing a verdict for deal ${dealId}`,
@@ -624,12 +976,13 @@ export class MidnightPrivacyEngine {
       );
     }
 
-    const proof = await this.resolveCircuitProof("commitVerdict");
-    const arbiterSecretBytes = parseFixedHex(
-      params.arbiterSecretHex ?? randomHex(32),
-      32,
-      "arbiterSecretHex",
-    );
+    const arbiterSecretHex = normalizeHex32(params.arbiterSecretHex, "arbiterSecretHex");
+    if (computePartyCommitment(arbiterSecretHex) !== parties.arbiterCommitHex) {
+      throw new MidnightPrivacyError(
+        "UNAUTHORIZED_PARTY",
+        `Caller secret does not match committed arbiter for deal ${dealId}`,
+      );
+    }
 
     const normalizedRuling: VerdictRuling = {
       ...params.ruling,
@@ -647,19 +1000,37 @@ export class MidnightPrivacyEngine {
       verdictHashHex,
     );
 
-    // Midnight ledger commitment mirroring `escrow_privacy.compact::commitVerdict`.
-    const midnightVerdictCommitmentHex = blake2b256Hex(
-      concatBytes(
-        DOMAIN_VERDICT,
-        parseFixedHex(dealId, 32, "dealId"),
-        u16BigEndian(params.buyerBps, "buyerBps"),
-        u16BigEndian(params.sellerBps, "sellerBps"),
-        parseFixedHex(verdictHashHex, 32, "verdictHashHex"),
-        arbiterSecretBytes,
-      ),
+    const expectedMidnightVerdictHex = computeCompactVerdictCommitment(
+      dealId,
+      params.buyerBps,
+      params.sellerBps,
+      verdictHashHex,
+      arbiterSecretHex,
     );
 
-    this.disputeVerdicts.set(dealId, midnightVerdictCommitmentHex);
+    const privateState: CompactPrivateState = {
+      ...defaultCompactPrivateState(),
+      arbiterSecret: parseFixedHex(arbiterSecretHex, 32, "arbiterSecretHex"),
+    };
+
+    const execution = await this.executeCircuit("commitVerdict", expectedMidnightVerdictHex, async (session) => {
+      const ctx = session.runtime.createCircuitContext({
+        circuitId: "commitVerdict",
+        contractAddress: DUMMY_CONTRACT_ADDRESS,
+        coinPublicKeyOrZswapState: DUMMY_CONTRACT_ADDRESS,
+        contractState: session.contractState,
+        privateState,
+      });
+      return session.contract.impureCircuits.commitVerdict(
+        ctx,
+        parseFixedHex(dealId, 32, "dealId"),
+        BigInt(params.buyerBps),
+        BigInt(params.sellerBps),
+        parseFixedHex(verdictHashHex, 32, "verdictHashHex"),
+      );
+    });
+
+    this.disputeVerdicts.set(dealId, execution.resultHex);
 
     const termsHashHex = params.termsHashHex
       ? normalizeHex32(params.termsHashHex, "termsHashHex")
@@ -670,9 +1041,9 @@ export class MidnightPrivacyEngine {
       actionCode: MIDNIGHT_ACTION_CODES.DISPUTE_VERDICT,
       termsHash: termsHashHex,
       payloadHash: verdictCommitmentHex,
-      midnightCommitmentHex: midnightVerdictCommitmentHex,
+      midnightCommitmentHex: execution.resultHex,
       circuitName: "commitVerdict",
-      proof,
+      proof: execution.proof,
     });
 
     return {
@@ -681,23 +1052,138 @@ export class MidnightPrivacyEngine {
       sellerBps: params.sellerBps,
       verdictHashHex,
       verdictCommitmentHex,
-      midnightVerdictCommitmentHex,
+      midnightVerdictCommitmentHex: execution.resultHex,
       attestation,
     };
   }
 
-  private resolveTermsHash(dealId: string, explicitTermsHashHex?: string): string {
-    if (explicitTermsHashHex !== undefined) {
-      return normalizeHex32(explicitTermsHashHex, "termsHashHex");
+  private async getCompactSession(): Promise<CompactRuntimeSession | null> {
+    if (!this.compactSessionPromise) {
+      this.compactSessionPromise = this.initCompactSession();
     }
-    const committed = this.dealTerms.get(dealId);
-    if (!committed) {
+    return this.compactSessionPromise;
+  }
+
+  private async initCompactSession(): Promise<CompactRuntimeSession | null> {
+    const targetUrl =
+      this.compiledContractUrl ??
+      new URL("../build/escrow_privacy/contract/index.js", import.meta.url).href;
+    try {
+      const [runtimeMod, contractMod] = await Promise.all([
+        import(/* @vite-ignore */ COMPACT_RUNTIME_SPECIFIER) as Promise<Partial<CompactRuntimeApi>>,
+        import(/* @vite-ignore */ targetUrl) as Promise<RawCompactContractModule>,
+      ]);
+      if (
+        typeof runtimeMod.createConstructorContext !== "function" ||
+        typeof runtimeMod.createCircuitContext !== "function" ||
+        typeof contractMod.Contract !== "function"
+      ) {
+        this.compactLoadError = "Compiled Compact contract or runtime exports are incomplete";
+        return null;
+      }
+      const runtime: CompactRuntimeApi = {
+        createConstructorContext: runtimeMod.createConstructorContext,
+        createCircuitContext: runtimeMod.createCircuitContext,
+      };
+      const contract = new contractMod.Contract(createCompactWitnesses());
+      const init = await contract.initialState(
+        runtime.createConstructorContext(defaultCompactPrivateState(), DUMMY_CONTRACT_ADDRESS),
+      );
+      return {
+        runtime,
+        contract,
+        contractState: init.currentContractState,
+      };
+    } catch (error) {
+      this.compactLoadError = error instanceof Error ? error.message : String(error);
+      return null;
+    }
+  }
+
+  private async executeCircuit(
+    circuitName: EscrowPrivacyCircuitName,
+    expectedResultHex: string,
+    invokeCompact: (session: CompactRuntimeSession) => Promise<CompactCircuitCallResult>,
+  ): Promise<{ readonly resultHex: string; readonly proof: ExecutionProofResolution }> {
+    const shouldRunCompact = this.mode === "live" || this.executeCompiledContract;
+
+    if (this.mode === "local-sim" && !shouldRunCompact) {
+      return {
+        resultHex: expectedResultHex,
+        proof: { proofStatus: "local-sim" },
+      };
+    }
+
+    let proofServerProbe: ProofServerHealthProbe | null = null;
+    if (this.mode === "live") {
+      proofServerProbe = await this.probeProofServer();
+      if (!proofServerProbe.healthy && !this.allowFallbackToLocalSim) {
+        throw new MidnightPrivacyError(
+          "PROOF_SERVER_OFFLINE",
+          `Midnight proof server at ${this.preprodConfig.proofServerUrl} did not return HTTP 200 on /health or /version (${proofServerProbe.statusText}). ` +
+            `Start it with 'just -f midnight/Justfile proof-server' (midnightntwrk/proof-server:9.0.2).`,
+        );
+      }
+    }
+
+    const session = await this.getCompactSession();
+    if (!session) {
+      const reason = this.compactLoadError ?? "Compiled Compact contract runtime unavailable";
+      if (!this.allowFallbackToLocalSim) {
+        throw new MidnightPrivacyError(
+          "COMPACT_RUNTIME_UNAVAILABLE",
+          `Cannot execute compiled Compact circuit '${circuitName}': ${reason}`,
+        );
+      }
+      const diagnostic =
+        proofServerProbe && proofServerProbe.healthy
+          ? `Proof server returned ${proofServerProbe.statusText}, but compiled Compact runtime was unavailable (${reason}). Executed in local-sim.`
+          : `Compiled Compact runtime unavailable (${reason}). Executed in local-sim.`;
+      return {
+        resultHex: expectedResultHex,
+        proof: { proofStatus: "local-sim", diagnostic },
+      };
+    }
+
+    const callResult = await invokeCompact(session);
+    const compactResultHex = bytesToHex(callResult.result);
+    if (compactResultHex !== expectedResultHex) {
       throw new MidnightPrivacyError(
-        "DEAL_NOT_COMMITTED",
-        `Deal ${dealId} has no committed terms; call commitDealTerms() first or supply termsHashHex`,
+        "COMPACT_RUNTIME_UNAVAILABLE",
+        `Compact circuit '${circuitName}' output mismatch against deterministic commitment model`,
       );
     }
-    return committed;
+    session.contractState = callResult.context.callContext.currentQueryContext.state;
+
+    if (this.mode === "live" && proofServerProbe?.healthy) {
+      return {
+        resultHex: compactResultHex,
+        proof: {
+          proofStatus: "live-proof-server",
+          diagnostic: `Compiled circuit '${circuitName}' verified and proof server returned ${proofServerProbe.statusText}`,
+        },
+      };
+    }
+
+    if (this.mode === "live") {
+      return {
+        resultHex: compactResultHex,
+        proof: {
+          proofStatus: "compact-runtime-verified",
+          diagnostic:
+            `Proof server at ${this.preprodConfig.proofServerUrl} unavailable (${proofServerProbe?.statusText ?? "unknown"}). ` +
+            `Start with 'just -f midnight/Justfile proof-server' (midnightntwrk/proof-server:9.0.2). Verified locally via compact-runtime.`,
+        },
+      };
+    }
+
+    return {
+      resultHex: compactResultHex,
+      proof: {
+        proofStatus: "compact-runtime-verified",
+        diagnostic: `Compiled circuit '${circuitName}' verified locally via compact-runtime`,
+      },
+    };
   }
 
   private issueAttestation(params: {
@@ -740,45 +1226,31 @@ export class MidnightPrivacyEngine {
     };
   }
 
-  private async resolveCircuitProof(
-    circuitName: EscrowPrivacyCircuitName,
-  ): Promise<ExecutionProofResolution> {
-    if (this.mode === "local-sim") {
-      return { proofStatus: "simulated-zk" };
-    }
-
-    const healthUrl = `${this.preprodConfig.proofServerUrl.replace(/\/$/, "")}/health`;
-    const health = await this.probeUrl(healthUrl);
-    if (health.reachable) {
+  private async probeProofServer(): Promise<ProofServerHealthProbe> {
+    const base = this.preprodConfig.proofServerUrl.replace(/\/$/, "");
+    const health = await this.probeUrlStrict200(`${base}/health`);
+    if (health.ok) {
       return {
-        proofStatus: "live-zk-proven",
-        diagnostic: `Proof server reachable at ${this.preprodConfig.proofServerUrl} for circuit '${circuitName}'`,
+        healthy: true,
+        endpoint: "/health",
+        statusText: `${health.statusText} (/health)`,
       };
     }
-
-    const rootProbe = await this.probeUrl(this.preprodConfig.proofServerUrl);
-    if (rootProbe.reachable) {
+    const version = await this.probeUrlStrict200(`${base}/version`);
+    if (version.ok) {
       return {
-        proofStatus: "live-zk-proven",
-        diagnostic: `Proof server reachable at ${this.preprodConfig.proofServerUrl} for circuit '${circuitName}'`,
+        healthy: true,
+        endpoint: "/version",
+        statusText: `${version.statusText} (/version)`,
       };
     }
-
-    const message =
-      `Midnight proof server at ${this.preprodConfig.proofServerUrl} is offline (${health.statusText}). ` +
-      `Start it with 'just -f midnight/Justfile proof-server' (midnightntwrk/proof-server:9.0.2).`;
-
-    if (!this.allowFallbackToLocalSim) {
-      throw new MidnightPrivacyError("PROOF_SERVER_OFFLINE", message);
-    }
-
     return {
-      proofStatus: "live-fallback-sim",
-      diagnostic: `${message} Falling back to deterministic local-sim execution.`,
+      healthy: false,
+      statusText: `/health: ${health.statusText}, /version: ${version.statusText}`,
     };
   }
 
-  private async probeUrl(url: string): Promise<{ reachable: boolean; statusText: string }> {
+  private async probeUrlStrict200(url: string): Promise<{ readonly ok: boolean; readonly statusText: string }> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.probeTimeoutMs);
     try {
@@ -787,13 +1259,13 @@ export class MidnightPrivacyEngine {
         signal: controller.signal,
       });
       return {
-        reachable: response.status < 500,
+        ok: response.status === 200,
         statusText: `HTTP ${response.status}`,
       };
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       return {
-        reachable: false,
+        ok: false,
         statusText: reason,
       };
     } finally {
