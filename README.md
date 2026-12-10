@@ -59,7 +59,7 @@ just test
 1. `on-chain`: 1,014 Aiken checks (900 randomized fuzz checks + 81 `escrow_vault`, 23 `midnight_gate`, and 10 `multisig_arbiter` unit and exploit tests).
 2. `midnight`: 14 Vitest tests executing all 5 compiled Compact circuits live on `@midnight-ntwrk/compact-runtime@0.21.0`, depth-4 Merkle KYC proofs, AES-256-GCM selective disclosure, and Cardano Blake2b/Ed25519 parity vectors.
 3. `off-chain`: 22 Vitest unit tests covering Plutus Data codecs, exact split math, browser safety, and provider loaders.
-4. `frontend`: Vitest suite covering Demeter/Blockfrost/Koios provider URLs, fee comparison math, and deployment manifest validation.
+4. `frontend`: 19 Vitest tests covering Demeter/Blockfrost/Koios provider URLs, HTTP 429 retry and parameter caching, fee comparison math, and deployment manifest validation.
 5. `devnet`: Ephemeral Yaci DevKit live Plutus V3 E2E suite executing real on-chain transactions (Settings launch, SmartWallet treasury + fee sweep, 2-of-2 `multisig_arbiter` dispute resolution, Midnight depth-4 Merkle KYC withdraw-0, 2-milestone + broker + `Linear Vesting` holdback happy path, `cancelUnfunded`, `mutualOverride`, and paused-settings isolation).
 
 ### Run the Preprod Frontend (One Command)
@@ -87,16 +87,41 @@ You can also enter or switch Demeter, Blockfrost, or Koios Preprod API keys at r
 just deploy-preprod
 ```
 
-## Cardano Preprod Deployment
+## Cardano Preprod deployment
 
-| Component | Policy ID / Script Hash / Address |
-| --- | --- |
-| `escrow_vault` (unparameterized blueprint hash) | `f37fa79d31ebdc0d1edbac2c284cb6c9df98cf3726725b72bd345877` |
-| `midnight_gate` (unparameterized blueprint hash) | `dbdcedefd1da058a8b952f81c26ba2c220a7f5a7eda00abf610a49f2` |
-| `multisig_arbiter` (unparameterized blueprint hash) | `f4703314146031df81f07d5f94281b0e111b59472dc8e477f37515c4` |
-| `test_stablecoin` (`tUSDCx`) Policy ID | `8f8c28a5d79c3e71bc10584827486ffc6282dfa2e4791d73b27dcfb7` (asset hex `745553444378`) |
-| Official Preprod `USDCx` (Circle xReserve) | `31dde3db98ad05feb688d4dbb146b3b6054e1246cbcef98c79b0bf66` (asset hex `5553444378`) |
-| Deployed Preprod Instance Manifest | Populated in `off-chain/deployments/preprod.json` upon running `just deploy-preprod` |
+Live deployment manifest: [`off-chain/deployments/preprod.json`](off-chain/deployments/preprod.json) (mirrored to [`frontend/public/preprod.deployment.json`](frontend/public/preprod.deployment.json)).
+
+### Deployed validators, policies, and addresses
+
+| Component | Script hash / policy ID | Preprod address / reward address | CIP-33 reference script / proof tx |
+| --- | --- | --- | --- |
+| `escrow_vault` (parameterized) | `2c0e2e9a0018fa2d7f003e59e0b1eb9ea424d93d1da40d0738591bdf` | [`addr_test1wqkqut56qqv05ttlqql9nc93aw02gfxe85w6grg88pv3hhcm3epmj`](https://preprod.cardanoscan.io/address/addr_test1wqkqut56qqv05ttlqql9nc93aw02gfxe85w6grg88pv3hhcm3epmj) | Ref UTxO [`6e4d2799...ca6be5#0`](https://preprod.cardanoscan.io/transaction/6e4d27997dd1c9cc66f3a261cde6aaed75d66d6d6f967a701335477253ca6be5) |
+| `midnight_gate` (2-of-3 Ed25519 withdraw-0) | `7c7986adeae1622b0507881bde5034c90268b0bf70a191e5831d2cd5` | [`stake_test17p78np4datsky2c9q7yphhjsxnysy69shac2ry09svwje4gzj9t7a`](https://preprod.cardanoscan.io/stakeKey/stake_test17p78np4datsky2c9q7yphhjsxnysy69shac2ry09svwje4gzj9t7a) | Registered [`6b3416e7...10a56`](https://preprod.cardanoscan.io/transaction/6b3416e7cd505ed425a79e618d99a4551e5fbf3b4de400ca1dae1bf763c10a56), Ref UTxO [`ff75918c...a277#0`](https://preprod.cardanoscan.io/transaction/ff75918cb5a5f24e5361c4029e7acb8f805a734ea3bd5e72ad87832fbaeca277) |
+| `multisig_arbiter` (withdraw-0) | `084a0f0f91f2d9cadb7aaee174a6308c036ec04f4e3eed6f05433d6d` | [`stake_test17qyy5rc0j8ednjkm02hwza9xxzxqxmkqfa8ramt0q4pn6mg065qlf`](https://preprod.cardanoscan.io/stakeKey/stake_test17qyy5rc0j8ednjkm02hwza9xxzxqxmkqfa8ramt0q4pn6mg065qlf) | Registered [`02824cba...0e6c7`](https://preprod.cardanoscan.io/transaction/02824cba3eecfbcdb0cec278828aee79ea7297a91c1f96e046cb717e95a0e6c7), Ref UTxO [`b10c6d16...ed69#0`](https://preprod.cardanoscan.io/transaction/b10c6d169e60933ce30340d590d0b5a0ea076ae3b71f7424e622b7ae557ced69) |
+| `ProtocolSettings` (`ContractsLibrary` `settings_typed`, 60s apply delay) | `8eaf590b790e560a769ec895f2aae6f558e2ee5e88ddb032ae42f50d` (token `73657474696e6773`) | [`addr_test1wz827kgt0y89vznknmyftu42um643chwt6ydmvpj4ep02rg9wn284`](https://preprod.cardanoscan.io/address/addr_test1wz827kgt0y89vznknmyftu42um643chwt6ydmvpj4ep02rg9wn284) | Launch [`881f95e6...879f56`](https://preprod.cardanoscan.io/transaction/881f95e6e40d15cf35d45bb46dfe49a31bc1aba34fc119740fe0c969c9879f56) |
+| `Linear Vesting` holdback (`ContractsLibrary`) | `22de5b9b3db7c2e9f7cef943d5c8a6e667193114328c9676276a8bb1` | [`addr_test1wq3dukum8kmu960hemu584wg5mnxwxf3zsege9nkya4ghvg0mmkaq`](https://preprod.cardanoscan.io/address/addr_test1wq3dukum8kmu960hemu584wg5mnxwxf3zsege9nkya4ghvg0mmkaq) | Holdback UTxO [`f1c3bc8d...acfa#4`](https://preprod.cardanoscan.io/transaction/f1c3bc8d20d5fe125494277a513f17583bc11812d3ec2a0966203e91290aacfa) |
+| Fee Treasury (`ContractsLibrary` `SmartWallet`) | `658140dabe0e4e3a0d7c8099d1283f8f8b00e8a8ff27571d7174db42` (settings `85839de9d8974b9779bea24970650f58d7de0e69c074a17a2b95978a`) | [`addr_test1wpjczsx6hc8yuwsd0jqfn5fg878ckq8g4rljw4caw96dkssl5cs77`](https://preprod.cardanoscan.io/address/addr_test1wpjczsx6hc8yuwsd0jqfn5fg878ckq8g4rljw4caw96dkssl5cs77) | Mint [`d3efc823...f4410`](https://preprod.cardanoscan.io/transaction/d3efc823ae0bd695fdfcbcf923a8ee3edde8b847491f084ee32c455903ef4410), Sweep [`87d97c65...4b3dbe`](https://preprod.cardanoscan.io/transaction/87d97c6556aaab587decd1b96f226b87c024250fc5ceb7a22c66ecbd0e4b3dbe) |
+| Spendable Fee Collector | Key hash `c7bbc4b010ea315f765b5a761de0ba81f6db395c59b2c892e6132ee5` | [`addr_test1qrrmh39szr4rzhmktdd8v80qh2qldkeet3vm9jyjucfjaeg5wfxyt0tm8cltls9hluux8yt0y5uewveq80zdm7rhazjqynxl6z`](https://preprod.cardanoscan.io/address/addr_test1qrrmh39szr4rzhmktdd8v80qh2qldkeet3vm9jyjucfjaeg5wfxyt0tm8cltls9hluux8yt0y5uewveq80zdm7rhazjqynxl6z) | Collects `PayoutTag` fees before treasury sweep |
+| CIP-33 Reference Script Holder | Key credential (HD account 1) | [`addr_test1qqljsnqcuuhj859h66yctrulhjqqwwn8apu3qkephwzyxs372wd26ufx9t7su26qxtjaum6jwmjmyfmw0zvx59hpc84qhm6z6t`](https://preprod.cardanoscan.io/address/addr_test1qqljsnqcuuhj859h66yctrulhjqqwwn8apu3qkephwzyxs372wd26ufx9t7su26qxtjaum6jwmjmyfmw0zvx59hpc84qhm6z6t) | Holds all 3 CIP-33 reference scripts |
+| `test_stablecoin` (`tUSDCx`, 6 decimals) | [`8f8c28a5d79c3e71bc10584827486ffc6282dfa2e4791d73b27dcfb7`](https://preprod.cardanoscan.io/tokenPolicy/8f8c28a5d79c3e71bc10584827486ffc6282dfa2e4791d73b27dcfb7) (asset hex `745553444378`) | Allowlisted in `ProtocolSettings` | Faucet mint [`14a74cb4...18d1d`](https://preprod.cardanoscan.io/transaction/14a74cb4a8c33be0eed9a9ee58e7bdc851326b4c91d6d7c398688e3ad7c18d1d) |
+| Official Preprod `USDCx` (Circle xReserve) | [`31dde3db98ad05feb688d4dbb146b3b6054e1246cbcef98c79b0bf66`](https://preprod.cardanoscan.io/tokenPolicy/31dde3db98ad05feb688d4dbb146b3b6054e1246cbcef98c79b0bf66) (asset hex `5553444378`) | Allowlisted in `ProtocolSettings` | Native Circle xReserve Preprod asset |
+
+Unparameterized blueprint validator hashes (`on-chain/plutus.json`): `escrow_vault` `f37fa79d31ebdc0d1edbac2c284cb6c9df98cf3726725b72bd345877`, `midnight_gate` `dbdcedefd1da058a8b952f81c26ba2c220a7f5a7eda00abf610a49f2`, `multisig_arbiter` `f4703314146031df81f07d5f94281b0e111b59472dc8e477f37515c4`.
+
+### Verified live Preprod transactions
+
+1. **Completed full lifecycle (Deal 1, `1,000 tUSDCx`, 2% broker, 20% 7-day holdback, Midnight KYC):** Deal ID `c2a2e32b2f1a061dd3013796a5e1cdf15161669fe77f91dbde260a8796614152`.
+   - Create deal: [`c7a52ad76a492d4c536a36492d0a08e45ffe916f94e861d49f084c643c909a0a`](https://preprod.cardanoscan.io/transaction/c7a52ad76a492d4c536a36492d0a08e45ffe916f94e861d49f084c643c909a0a)
+   - Fund escrow (`midnight_gate` withdraw-0 KYC): [`c5bf075805c2b0f6aedd405f442bfc94a3e4c3e8ad1ef56032af39aaf495bae7`](https://preprod.cardanoscan.io/transaction/c5bf075805c2b0f6aedd405f442bfc94a3e4c3e8ad1ef56032af39aaf495bae7)
+   - Mark delivered (seller commitment): [`a46c116971550301c01306aa1d6e2f991ffd5616c0c02e2654af54bb58c4b310`](https://preprod.cardanoscan.io/transaction/a46c116971550301c01306aa1d6e2f991ffd5616c0c02e2654af54bb58c4b310)
+   - Approve final (atomic payout split + `195.20 tUSDCx` `Linear Vesting` holdback at `#4` + beacon NFT burn): [`f1c3bc8d20d5fe125494277a513f17583bc11812d3ec2a0966203e91290aacfa`](https://preprod.cardanoscan.io/transaction/f1c3bc8d20d5fe125494277a513f17583bc11812d3ec2a0966203e91290aacfa)
+   - Sweep `4.00 tUSDCx` protocol fee into `SmartWallet` treasury: [`87d97c6556aaab587decd1b96f226b87c024250fc5ceb7a22c66ecbd0e4b3dbe`](https://preprod.cardanoscan.io/transaction/87d97c6556aaab587decd1b96f226b87c024250fc5ceb7a22c66ecbd0e4b3dbe)
+2. **Unfunded cancellation proof (`CancelUnfunded` + beacon burn + buyer min-ADA return):** Deal ID `facf01374317a9225f54f13966d86ad9fa94b1ea1f05d14c0bb6ac68317dc6b7`.
+   - Create draft: [`05306ffe6419a1fb45059032fe8369353bcc0b9e51834b7021d2b2b41b5b82c6`](https://preprod.cardanoscan.io/transaction/05306ffe6419a1fb45059032fe8369353bcc0b9e51834b7021d2b2b41b5b82c6)
+   - Cancel unfunded: [`127591715dce1d0ca32bc34dd0019edb23539be81b3bc266cf80937989623539`](https://preprod.cardanoscan.io/transaction/127591715dce1d0ca32bc34dd0019edb23539be81b3bc266cf80937989623539)
+3. **Active funded 2-milestone deal (live in `just frontend`, `6,000 tUSDCx`, 2.5% broker, 20% holdback, Midnight KYC):** Deal ID `b9200b3a712bd8738ee490367f8343782d4c791b426854b8a1598e2680190574`.
+   - Create deal: [`d3eb143b1e76f4c12bef2c07f45285faa43c8036267774fbf5b690a8f68354cf`](https://preprod.cardanoscan.io/transaction/d3eb143b1e76f4c12bef2c07f45285faa43c8036267774fbf5b690a8f68354cf)
+   - Fund escrow (`midnight_gate` withdraw-0 KYC): [`5d7d3145e90910c6179e7e2a16c0b815dcbb280b0f7f502c34193e34b038e4d0`](https://preprod.cardanoscan.io/transaction/5d7d3145e90910c6179e7e2a16c0b815dcbb280b0f7f502c34193e34b038e4d0)
 
 ## Open-Source Components and Attribution
 

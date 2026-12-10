@@ -141,22 +141,127 @@ export function resolveCardanoEndpoint(
   }
 }
 
+const BROWSER_PROVIDER_MIN_INTERVAL_MS = 300;
+const PROTOCOL_PARAMS_CACHE_TTL_MS = 300_000;
+const BROWSER_RETRY_DELAYS_MS = [1_000, 2_500, 5_000] as const;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function isTransientHttpError(error: unknown): boolean {
+  const msg =
+    error instanceof Error
+      ? `${error.message} ${JSON.stringify(error)}`
+      : typeof error === "string"
+        ? error
+        : JSON.stringify(error);
+  return /status["']?\s*[:=]\s*(429|502|503|504)\b|\b(429|too many requests|rate limit|failed to fetch|networkerror)\b/i.test(
+    msg,
+  );
+}
+
+/**
+ * Pace outbound provider calls, retry transient HTTP 429/5xx responses, and cache
+ * epoch protocol parameters so Demeter free-tier endpoints avoid burst rejections.
+ */
+export function hardenBrowserProvider<T extends object>(
+  provider: T,
+  options?: { readonly minIntervalMs?: number; readonly retryDelaysMs?: readonly number[] },
+): T {
+  const minIntervalMs = options?.minIntervalMs ?? BROWSER_PROVIDER_MIN_INTERVAL_MS;
+  const retryDelaysMs = options?.retryDelaysMs ?? BROWSER_RETRY_DELAYS_MS;
+  let queue: Promise<void> = Promise.resolve();
+  let lastRequestAt = 0;
+  let cachedParams: { value: unknown; expiresAt: number } | null = null;
+
+  const schedule = <R>(fn: () => Promise<R>): Promise<R> => {
+    const run = async (): Promise<R> => {
+      const elapsed = Date.now() - lastRequestAt;
+      if (minIntervalMs > 0 && elapsed < minIntervalMs) {
+        await sleep(minIntervalMs - elapsed);
+      }
+      lastRequestAt = Date.now();
+      return fn();
+    };
+    const next = queue.then(run, run);
+    queue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+
+  const withRetry = async <R>(fn: () => Promise<R>): Promise<R> => {
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+      try {
+        return await schedule(fn);
+      } catch (error) {
+        lastError = error;
+        if (!isTransientHttpError(error) || attempt === retryDelaysMs.length) {
+          throw error;
+        }
+        await sleep(retryDelaysMs[attempt]!);
+      }
+    }
+    throw lastError;
+  };
+
+  const methods = [
+    "get",
+    "post",
+    "fetchAddressUTxOs",
+    "fetchUTxOs",
+    "fetchAccountInfo",
+    "fetchTxInfo",
+    "fetchBlockInfo",
+    "fetchAssetAddresses",
+    "fetchAssetMetadata",
+    "submitTx",
+  ] as const;
+
+  const record = provider as Record<string, (...args: unknown[]) => Promise<unknown>>;
+  for (const name of methods) {
+    const orig = record[name];
+    if (typeof orig === "function") {
+      record[name] = (...args: unknown[]) => withRetry(() => orig.apply(provider, args));
+    }
+  }
+
+  const origFetchParams = record.fetchProtocolParameters;
+  if (typeof origFetchParams === "function") {
+    record.fetchProtocolParameters = async (...args: unknown[]) => {
+      if (args.length === 0 && cachedParams !== null && Date.now() < cachedParams.expiresAt) {
+        return cachedParams.value;
+      }
+      const value = await withRetry(() => origFetchParams.apply(provider, args));
+      if (args.length === 0) {
+        cachedParams = { value, expiresAt: Date.now() + PROTOCOL_PARAMS_CACHE_TTL_MS };
+      }
+      return value;
+    };
+  }
+
+  return provider;
+}
+
 export function createCardanoProvider(config: CardanoProviderConfig): CardanoProvider {
   switch (config.kind) {
     case "demeter":
-      return new BlockfrostProvider(resolveDemeterUrl(config.apiKey));
+      return hardenBrowserProvider(new BlockfrostProvider(resolveDemeterUrl(config.apiKey)));
     case "blockfrost": {
       const value = config.projectId.trim();
       if (value.length === 0) {
         throw new Error("Blockfrost Preprod project ID is required");
       }
-      return new BlockfrostProvider(value);
+      return hardenBrowserProvider(new BlockfrostProvider(value));
     }
     case "koios": {
       const key = config.apiKey?.trim();
-      return key && key.length > 0
-        ? new KoiosProvider("preprod", key)
-        : new KoiosProvider("preprod");
+      return hardenBrowserProvider(
+        key && key.length > 0
+          ? new KoiosProvider("preprod", key)
+          : new KoiosProvider("preprod"),
+      );
     }
     default: {
       const _exhaustive: never = config;

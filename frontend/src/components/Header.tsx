@@ -367,18 +367,26 @@ export function Header(props: HeaderProps) {
 
           {/* Compact Balance Readout */}
           <div className="hidden items-center gap-3 font-mono text-[11px] tabular-nums text-slate-400 md:flex">
-            <span className="text-slate-500">
-              {props.appMode === "demo" ? "Sandbox Balance:" : "Wallet Balance:"}
-            </span>
-            <span className="text-slate-200">{formatAda(props.activeBalances.lovelace)}</span>
-            <span className="text-slate-700">|</span>
-            <span className="text-emerald-300">
-              {formatTokenAmount(props.activeBalances.tUsdcx, "tUSDCx")}
-            </span>
-            <span className="text-slate-700">|</span>
-            <span className="text-slate-300">
-              {formatTokenAmount(props.activeBalances.usdcx, "USDCx")}
-            </span>
+            {props.appMode === "live" && props.walletState.status !== "connected" ? (
+              <span className="text-slate-400">
+                Read-only Preprod view · Connect CIP-30 wallet to sign
+              </span>
+            ) : (
+              <>
+                <span className="text-slate-500">
+                  {props.appMode === "demo" ? "Sandbox Balance:" : "Wallet Balance:"}
+                </span>
+                <span className="text-slate-200">{formatAda(props.activeBalances.lovelace)}</span>
+                <span className="text-slate-700">|</span>
+                <span className="text-emerald-300">
+                  {formatTokenAmount(props.activeBalances.tUsdcx, "tUSDCx")}
+                </span>
+                <span className="text-slate-700">|</span>
+                <span className="text-slate-300">
+                  {formatTokenAmount(props.activeBalances.usdcx, "USDCx")}
+                </span>
+              </>
+            )}
           </div>
         </div>
       </div>

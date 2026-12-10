@@ -131,6 +131,103 @@ export function loadEnv(
   };
 }
 
+const PUBLIC_PROVIDER_MIN_INTERVAL_MS = 450;
+const PROTOCOL_PARAMS_CACHE_TTL_MS = 300_000;
+const RETRY_DELAYS_MS = [1_500, 3_000, 6_000, 10_000, 15_000] as const;
+
+function isTransientProviderError(error: unknown): boolean {
+  const msg =
+    error instanceof Error
+      ? `${error.message} ${JSON.stringify(error)}`
+      : typeof error === "string"
+        ? error
+        : JSON.stringify(error);
+  return /status["']?\s*[:=]\s*(429|502|503|504)\b|\b(429|too many requests|rate limit|ECONNRESET|ETIMEDOUT)\b/i.test(
+    msg,
+  );
+}
+
+/**
+ * Pace outbound calls and retry transient HTTP 429/5xx responses on public
+ * providers (especially Demeter free tier), while caching epoch protocol
+ * parameters to eliminate redundant bursts during multi-tx deployments.
+ */
+function hardenPublicProvider<T extends BlockfrostProvider | KoiosProvider>(provider: T): T {
+  let queue: Promise<void> = Promise.resolve();
+  let lastRequestAt = 0;
+  let cachedParams: { value: unknown; expiresAt: number } | null = null;
+
+  const schedule = <R>(fn: () => Promise<R>): Promise<R> => {
+    const run = async (): Promise<R> => {
+      const elapsed = Date.now() - lastRequestAt;
+      if (elapsed < PUBLIC_PROVIDER_MIN_INTERVAL_MS) {
+        await wait(PUBLIC_PROVIDER_MIN_INTERVAL_MS - elapsed);
+      }
+      lastRequestAt = Date.now();
+      return fn();
+    };
+    const next = queue.then(run, run);
+    queue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+
+  const withRetry = async <R>(fn: () => Promise<R>): Promise<R> => {
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+      try {
+        return await schedule(fn);
+      } catch (error) {
+        lastError = error;
+        if (!isTransientProviderError(error) || attempt === RETRY_DELAYS_MS.length) {
+          throw error;
+        }
+        await wait(RETRY_DELAYS_MS[attempt]!);
+      }
+    }
+    throw lastError;
+  };
+
+  const methods = [
+    "get",
+    "post",
+    "fetchAddressUTxOs",
+    "fetchUTxOs",
+    "fetchAccountInfo",
+    "fetchTxInfo",
+    "fetchBlockInfo",
+    "fetchAssetAddresses",
+    "fetchAssetMetadata",
+    "submitTx",
+  ] as const;
+
+  const record = provider as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+  for (const name of methods) {
+    const orig = record[name];
+    if (typeof orig === "function") {
+      record[name] = (...args: unknown[]) => withRetry(() => orig.apply(provider, args));
+    }
+  }
+
+  const origFetchParams = record.fetchProtocolParameters;
+  if (typeof origFetchParams === "function") {
+    record.fetchProtocolParameters = async (...args: unknown[]) => {
+      if (args.length === 0 && cachedParams !== null && Date.now() < cachedParams.expiresAt) {
+        return cachedParams.value;
+      }
+      const value = await withRetry(() => origFetchParams.apply(provider, args));
+      if (args.length === 0) {
+        cachedParams = { value, expiresAt: Date.now() + PROTOCOL_PARAMS_CACHE_TTL_MS };
+      }
+      return value;
+    };
+  }
+
+  return provider;
+}
+
 export function createProvider(config: ProviderConfig): ChainProvider {
   switch (config.kind) {
     case "yaci":
@@ -138,13 +235,15 @@ export function createProvider(config: ProviderConfig): ChainProvider {
         ? new YaciProvider(config.url, config.adminUrl)
         : new YaciProvider(config.url);
     case "demeter":
-      return new BlockfrostProvider(config.url);
+      return hardenPublicProvider(new BlockfrostProvider(config.url));
     case "blockfrost":
-      return new BlockfrostProvider(config.url ?? config.projectId);
+      return hardenPublicProvider(new BlockfrostProvider(config.url ?? config.projectId));
     case "koios":
-      return config.apiKey
-        ? new KoiosProvider(config.network, config.apiKey)
-        : new KoiosProvider(config.network);
+      return hardenPublicProvider(
+        config.apiKey
+          ? new KoiosProvider(config.network, config.apiKey)
+          : new KoiosProvider(config.network),
+      );
     default: {
       const _exhaustive: never = config;
       throw new Error(`Unsupported provider kind: ${String(_exhaustive)}`);
@@ -411,7 +510,7 @@ export async function waitForTx(
         }
       }
     }
-    await wait(2000);
+    await wait(provider instanceof YaciProvider ? 2_000 : 5_000);
   }
   throw new Error(
     `tx ${txHash} was not confirmed within ${timeoutMs}ms (last state: ${lastState})`,
@@ -430,7 +529,7 @@ export async function waitUntil(
     if (Date.now() > deadline) {
       throw new Error("Chain time did not advance past target timestamp");
     }
-    await wait(2000);
+    await wait(provider instanceof YaciProvider ? 2_000 : 5_000);
   }
 }
 

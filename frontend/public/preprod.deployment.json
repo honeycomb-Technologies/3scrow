@@ -1,5 +1,110 @@
 {
-  "deployed": false,
   "network": "preprod",
-  "note": "Copy off-chain/deployments/preprod.json over this file after running Preprod deployment. The UI operates cleanly in Pre-Deploy & Interactive Sandbox modes until live addresses are synced."
+  "networkId": 0,
+  "settings": {
+    "seedUtxo": {
+      "txHash": "7c132bdb30077466cb5cfae22868600e612196b54f6225c3d4c7e8be5d95b9f4",
+      "outputIndex": 2
+    },
+    "authCredential": {
+      "kind": "key",
+      "hash": "c7bbc4b010ea315f765b5a761de0ba81f6db395c59b2c892e6132ee5"
+    },
+    "applyDelay": 60000,
+    "policyId": "8eaf590b790e560a769ec895f2aae6f558e2ee5e88ddb032ae42f50d",
+    "tokenName": "73657474696e6773",
+    "address": "addr_test1wz827kgt0y89vznknmyftu42um643chwt6ydmvpj4ep02rg9wn284"
+  },
+  "escrowVault": {
+    "scriptHash": "2c0e2e9a0018fa2d7f003e59e0b1eb9ea424d93d1da40d0738591bdf",
+    "policyId": "2c0e2e9a0018fa2d7f003e59e0b1eb9ea424d93d1da40d0738591bdf",
+    "address": "addr_test1wqkqut56qqv05ttlqql9nc93aw02gfxe85w6grg88pv3hhcm3epmj",
+    "referenceScriptUtxo": {
+      "txHash": "6e4d27997dd1c9cc66f3a261cde6aaed75d66d6d6f967a701335477253ca6be5",
+      "outputIndex": 0
+    }
+  },
+  "midnightGate": {
+    "attestorPks": [
+      "7d3dcb37c513f49c55420d351299e009bd06902f1273147857a5f61f22a73684",
+      "e12ccc70adbbfb95ffa8bed46d5265c6c36bb44c4d24391636635a4d2c02c094",
+      "bc0d48f3a6fecfcb0fb1e105e314d836d82f9b8f8e4f74a917fe8d7373ed6c52"
+    ],
+    "threshold": 2,
+    "networkId": 0,
+    "escrowScriptHash": "2c0e2e9a0018fa2d7f003e59e0b1eb9ea424d93d1da40d0738591bdf",
+    "scriptHash": "7c7986adeae1622b0507881bde5034c90268b0bf70a191e5831d2cd5",
+    "rewardAddress": "stake_test17p78np4datsky2c9q7yphhjsxnysy69shac2ry09svwje4gzj9t7a",
+    "registered": true,
+    "referenceScriptUtxo": {
+      "txHash": "ff75918cb5a5f24e5361c4029e7acb8f805a734ea3bd5e72ad87832fbaeca277",
+      "outputIndex": 0
+    }
+  },
+  "multisigArbiter": {
+    "members": [
+      "c7bbc4b010ea315f765b5a761de0ba81f6db395c59b2c892e6132ee5"
+    ],
+    "threshold": 1,
+    "networkId": 0,
+    "scriptHash": "084a0f0f91f2d9cadb7aaee174a6308c036ec04f4e3eed6f05433d6d",
+    "rewardAddress": "stake_test17qyy5rc0j8ednjkm02hwza9xxzxqxmkqfa8ramt0q4pn6mg065qlf",
+    "registered": true,
+    "referenceScriptUtxo": {
+      "txHash": "b10c6d169e60933ce30340d590d0b5a0ea076ae3b71f7424e622b7ae557ced69",
+      "outputIndex": 0
+    }
+  },
+  "vesting": {
+    "scriptHash": "22de5b9b3db7c2e9f7cef943d5c8a6e667193114328c9676276a8bb1",
+    "address": "addr_test1wq3dukum8kmu960hemu584wg5mnxwxf3zsege9nkya4ghvg0mmkaq"
+  },
+  "feeCollectorAddress": "addr_test1qrrmh39szr4rzhmktdd8v80qh2qldkeet3vm9jyjucfjaeg5wfxyt0tm8cltls9hluux8yt0y5uewveq80zdm7rhazjqynxl6z",
+  "refScriptHolderAddress": "addr_test1qqljsnqcuuhj859h66yctrulhjqqwwn8apu3qkephwzyxs372wd26ufx9t7su26qxtjaum6jwmjmyfmw0zvx59hpc84qhm6z6t",
+  "treasuryWallet": {
+    "walletSettingsSeedUtxo": {
+      "txHash": "7c132bdb30077466cb5cfae22868600e612196b54f6225c3d4c7e8be5d95b9f4",
+      "outputIndex": 0
+    },
+    "walletSettingsPolicyId": "85839de9d8974b9779bea24970650f58d7de0e69c074a17a2b95978a",
+    "walletSettingsAddress": "addr_test1wzzc880fmzt5h9meh63yjur9pavd0hswd8q8fgt69w2e0zsxr0p2z",
+    "walletSeedUtxo": {
+      "txHash": "7c132bdb30077466cb5cfae22868600e612196b54f6225c3d4c7e8be5d95b9f4",
+      "outputIndex": 1
+    },
+    "walletTokenName": "337363726f772d7472656173757279",
+    "walletPolicyId": "658140dabe0e4e3a0d7c8099d1283f8f8b00e8a8ff27571d7174db42",
+    "walletAddress": "addr_test1wpjczsx6hc8yuwsd0jqfn5fg878ckq8g4rljw4caw96dkssl5cs77",
+    "admin": {
+      "kind": "key",
+      "hash": "c7bbc4b010ea315f765b5a761de0ba81f6db395c59b2c892e6132ee5"
+    },
+    "members": [
+      "c7bbc4b010ea315f765b5a761de0ba81f6db395c59b2c892e6132ee5"
+    ],
+    "threshold": 1,
+    "lovelaceSpendingLimit": 500000000
+  },
+  "stablecoins": {
+    "officialUsdcx": {
+      "policyId": "31dde3db98ad05feb688d4dbb146b3b6054e1246cbcef98c79b0bf66",
+      "assetName": "5553444378"
+    },
+    "testUsdcx": {
+      "policyId": "8f8c28a5d79c3e71bc10584827486ffc6282dfa2e4791d73b27dcfb7",
+      "assetName": "745553444378"
+    }
+  },
+  "txHashes": {
+    "treasurySettingsLaunch": "3eade670810363e476e061ae7a70497d11b95f3a7b3d662c97fa2ef4d36eba01",
+    "treasuryWalletMint": "d3efc823ae0bd695fdfcbcf923a8ee3edde8b847491f084ee32c455903ef4410",
+    "protocolSettingsLaunch": "881f95e6e40d15cf35d45bb46dfe49a31bc1aba34fc119740fe0c969c9879f56",
+    "midnightGateRegister": "6b3416e7cd505ed425a79e618d99a4551e5fbf3b4de400ca1dae1bf763c10a56",
+    "multisigArbiterRegister": "02824cba3eecfbcdb0cec278828aee79ea7297a91c1f96e046cb717e95a0e6c7",
+    "escrowRefScriptDeploy": "6e4d27997dd1c9cc66f3a261cde6aaed75d66d6d6f967a701335477253ca6be5",
+    "midnightGateRefScriptDeploy": "ff75918cb5a5f24e5361c4029e7acb8f805a734ea3bd5e72ad87832fbaeca277",
+    "multisigArbiterRefScriptDeploy": "b10c6d169e60933ce30340d590d0b5a0ea076ae3b71f7424e622b7ae557ced69",
+    "testStablecoinMint": "14a74cb4a8c33be0eed9a9ee58e7bdc851326b4c91d6d7c398688e3ad7c18d1d"
+  },
+  "deployedAtIso": "2026-12-10T17:58:52.168Z"
 }

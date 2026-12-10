@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   BLOCKFROST_PREPROD_URL,
   clearRuntimeSettings,
+  hardenBrowserProvider,
   KOIOS_PREPROD_URL,
   type KeyValueStorage,
   loadRuntimeSettings,
@@ -128,5 +129,38 @@ describe("Cardano & Midnight runtime provider configuration", () => {
 
     clearRuntimeSettings(storage);
     expect(loadRuntimeSettings(env, storage).hasCustomOverride).toBe(false);
+  });
+
+  it("retries transient HTTP 429 provider responses and caches protocol parameters", async () => {
+    let utxoAttempts = 0;
+    let paramCalls = 0;
+    const fakeProvider = {
+      async fetchAddressUTxOs() {
+        utxoAttempts += 1;
+        if (utxoAttempts < 3) {
+          throw new Error("Request failed with status: 429 Too Many Requests");
+        }
+        return ["ok"];
+      },
+      async fetchProtocolParameters() {
+        paramCalls += 1;
+        return { minFeeA: 44 };
+      },
+    };
+
+    const hardened = hardenBrowserProvider(fakeProvider, {
+      minIntervalMs: 0,
+      retryDelaysMs: [1, 1],
+    });
+
+    const utxos = await hardened.fetchAddressUTxOs();
+    expect(utxos).toEqual(["ok"]);
+    expect(utxoAttempts).toBe(3);
+
+    const p1 = await hardened.fetchProtocolParameters();
+    const p2 = await hardened.fetchProtocolParameters();
+    expect(p1).toEqual({ minFeeA: 44 });
+    expect(p2).toEqual({ minFeeA: 44 });
+    expect(paramCalls).toBe(1);
   });
 });

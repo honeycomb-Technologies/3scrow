@@ -290,6 +290,10 @@ export function useEscrowApp(): UseEscrowAppReturn {
     });
   }, []);
 
+  const hasAutoSelectedLiveRef = useRef(false);
+  const privateVaultsRef = useRef(privateVaults);
+  privateVaultsRef.current = privateVaults;
+
   useEffect(() => {
     let cancelled = false;
     const manifestUrl =
@@ -297,12 +301,20 @@ export function useEscrowApp(): UseEscrowAppReturn {
     loadDeploymentManifest(manifestUrl).then((result) => {
       if (!cancelled) {
         setDeploymentState(result);
+        if (
+          !hasAutoSelectedLiveRef.current &&
+          result.status === "loaded" &&
+          resolveCardanoEndpoint(runtimeSettings.cardano).configured
+        ) {
+          hasAutoSelectedLiveRef.current = true;
+          setAppMode("live");
+        }
       }
     });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [runtimeSettings.cardano]);
 
   useEffect(() => {
     try {
@@ -504,6 +516,9 @@ export function useEscrowApp(): UseEscrowAppReturn {
     [deploymentState, runtimeSettings.cardano],
   );
 
+  const connectedWallet =
+    walletState.status === "connected" ? walletState.wallet : null;
+
   const refreshLiveState = useCallback(async () => {
     if (deploymentState.status !== "loaded") {
       setLiveDeals([]);
@@ -529,22 +544,35 @@ export function useEscrowApp(): UseEscrowAppReturn {
         address: deployment.settings.address,
       };
 
-      const [settingsUtxo, vestingList] = await Promise.all([
-        findSettingsUtxo(provider, settingsRef),
-        listVestingHoldbacks(provider, 0),
-      ]);
+      const settingsUtxo = await findSettingsUtxo(provider, settingsRef);
+      const vestingList = await listVestingHoldbacks(provider, 0);
 
+      let decodedConfig: EscrowConfig | null = null;
       if (settingsUtxo?.output.plutusData) {
         const decoded = decodeProtocolSettingsUtxo(settingsUtxo.output.plutusData, 0);
-        setLiveConfig(decoded.state.current);
+        decodedConfig = decoded.state.current;
+        setLiveConfig(decodedConfig);
       }
 
-      const readonlyWallet =
-        walletState.status === "connected"
-          ? walletState.wallet
-          : {
-              getChangeAddress: async () => deployment.feeCollectorAddress,
-            };
+      const allowedUnits = new Set(
+        (decodedConfig?.allowedStablecoins ?? [
+          deployment.stablecoins.officialUsdcx,
+          deployment.stablecoins.testUsdcx,
+        ]).map((coin) => assetClassUnit(coin).toLowerCase()),
+      );
+      const protocolHoldbacks = vestingList.filter((entry) => {
+        if (entry.datum.vesting.length !== 1) return false;
+        const asset = entry.datum.vesting[0]!;
+        const unit = assetClassUnit({
+          policyId: asset.policyId,
+          assetName: asset.assetName,
+        }).toLowerCase();
+        return allowedUnits.has(unit);
+      });
+
+      const readonlyWallet = connectedWallet ?? {
+        getChangeAddress: async () => deployment.feeCollectorAddress,
+      };
 
       const escrow = new EscrowContract({
         provider,
@@ -556,6 +584,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
       });
 
       const parsedDeals = await escrow.listDeals();
+      const currentVaults = privateVaultsRef.current;
       const mappedDeals: UnifiedDeal[] = parsedDeals.map((parsed) => ({
         dealId: parsed.datum.dealId,
         datum: parsed.datum,
@@ -565,12 +594,12 @@ export function useEscrowApp(): UseEscrowAppReturn {
         outputIndex: parsed.outputIndex,
         source: "live",
         parsedUtxo: parsed,
-        privateVault: privateVaults[parsed.datum.dealId] ?? null,
+        privateVault: currentVaults[parsed.datum.dealId] ?? null,
       }));
 
       setLiveDeals(mappedDeals);
       setLiveHoldbacks(
-        vestingList.map((entry) => {
+        protocolHoldbacks.map((entry) => {
           const asset = entry.datum.vesting[0];
           const unit = asset
             ? assetClassUnit({ policyId: asset.policyId, assetName: asset.assetName })
@@ -590,11 +619,19 @@ export function useEscrowApp(): UseEscrowAppReturn {
         }),
       );
 
-      if (walletState.status === "connected") {
-        const balances = await refreshWalletBalances(walletState.wallet);
-        setWalletState((prev) =>
-          prev.status === "connected" ? { ...prev, balances } : prev,
-        );
+      if (connectedWallet) {
+        const balances = await refreshWalletBalances(connectedWallet);
+        setWalletState((prev) => {
+          if (prev.status !== "connected") return prev;
+          if (
+            prev.balances.lovelace === balances.lovelace &&
+            prev.balances.tUsdcx === balances.tUsdcx &&
+            prev.balances.usdcx === balances.usdcx
+          ) {
+            return prev;
+          }
+          return { ...prev, balances };
+        });
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -603,11 +640,10 @@ export function useEscrowApp(): UseEscrowAppReturn {
       setIsLoadingChain(false);
     }
   }, [
+    connectedWallet,
     deploymentState,
-    privateVaults,
     refreshWalletBalances,
     runtimeSettings.cardano,
-    walletState,
   ]);
 
   useEffect(() => {
