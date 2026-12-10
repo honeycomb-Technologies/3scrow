@@ -1,0 +1,5 @@
+{
+  "deployed": false,
+  "network": "preprod",
+  "note": "Copy off-chain/deployments/preprod.json over this file after running Preprod deployment. The UI operates cleanly in Pre-Deploy & Interactive Sandbox modes until live addresses are synced."
+}

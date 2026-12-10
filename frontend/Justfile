@@ -1,0 +1,28 @@
+# 3scrow Frontend (Vite + React + TypeScript + Tailwind + MeshJS v2 + Midnight)
+
+default:
+    @just --list
+
+install:
+    npm install
+
+dev:
+    @test -d node_modules || npm install
+    npm run dev
+
+build:
+    @test -d node_modules || npm install
+    npm run build
+
+preview:
+    npm run preview
+
+typecheck:
+    npm run typecheck
+
+test:
+    @test -d node_modules || npm install
+    npm run test
+
+clean:
+    rm -rf dist node_modules/.vite

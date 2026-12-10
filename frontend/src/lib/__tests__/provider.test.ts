@@ -1,0 +1,132 @@
+import { describe, expect, it } from "vitest";
+
+import {
+  BLOCKFROST_PREPROD_URL,
+  clearRuntimeSettings,
+  KOIOS_PREPROD_URL,
+  type KeyValueStorage,
+  loadRuntimeSettings,
+  loadRuntimeSettingsFromEnv,
+  resolveCardanoEndpoint,
+  resolveDemeterUrl,
+  saveRuntimeSettings,
+} from "../provider.js";
+
+function createMemoryStorage(): KeyValueStorage {
+  const map = new Map<string, string>();
+  return {
+    getItem: (key) => map.get(key) ?? null,
+    setItem: (key, value) => {
+      map.set(key, value);
+    },
+    removeItem: (key) => {
+      map.delete(key);
+    },
+  };
+}
+
+describe("Cardano & Midnight runtime provider configuration", () => {
+  it("resolves raw Demeter API keys to the Blockfrost-compatible Preprod URL", () => {
+    expect(resolveDemeterUrl("dmtr_blockfrost1abc123")).toBe(
+      "https://dmtr_blockfrost1abc123.cardano-preprod.blockfrost-m1.demeter.run/api/v0",
+    );
+  });
+
+  it("normalizes full Demeter HTTPS URLs with or without /api/v0 suffix", () => {
+    expect(
+      resolveDemeterUrl("https://dmtr_key.cardano-preprod.blockfrost-m1.demeter.run/"),
+    ).toBe("https://dmtr_key.cardano-preprod.blockfrost-m1.demeter.run/api/v0");
+    expect(
+      resolveDemeterUrl("https://dmtr_key.cardano-preprod.blockfrost-m1.demeter.run/api/v0/"),
+    ).toBe("https://dmtr_key.cardano-preprod.blockfrost-m1.demeter.run/api/v0");
+  });
+
+  it("throws when Demeter key is blank", () => {
+    expect(() => resolveDemeterUrl("   ")).toThrow();
+  });
+
+  it("reports configured state and masked keys for Demeter, Blockfrost, and Koios", () => {
+    const unconfiguredDemeter = resolveCardanoEndpoint({ kind: "demeter", apiKey: "" });
+    expect(unconfiguredDemeter.configured).toBe(false);
+    expect(unconfiguredDemeter.requiresKey).toBe(true);
+
+    const configuredBlockfrost = resolveCardanoEndpoint({
+      kind: "blockfrost",
+      projectId: "preprodAbCdEfGhIjKlMnOpQrStUvWxYz",
+    });
+    expect(configuredBlockfrost.configured).toBe(true);
+    expect(configuredBlockfrost.url).toBe(BLOCKFROST_PREPROD_URL);
+    expect(configuredBlockfrost.maskedKey).toBe("prepro…WxYz");
+
+    const publicKoios = resolveCardanoEndpoint({ kind: "koios" });
+    expect(publicKoios.configured).toBe(true);
+    expect(publicKoios.requiresKey).toBe(false);
+    expect(publicKoios.url).toBe(KOIOS_PREPROD_URL);
+    expect(publicKoios.maskedKey).toBeNull();
+  });
+
+  it("loads provider defaults from env with explicit provider selection and fallback precedence", () => {
+    const emptyEnv = loadRuntimeSettingsFromEnv({});
+    expect(emptyEnv.cardano).toEqual({ kind: "koios" });
+    expect(emptyEnv.midnight.mode).toBe("local-sim");
+    expect(emptyEnv.midnight.proofServerUrl).toBe("http://localhost:6300");
+
+    const demeterAuto = loadRuntimeSettingsFromEnv({
+      VITE_DEMETER_API_KEY: "dmtr_test_key",
+      VITE_BLOCKFROST_PROJECT_ID: "preprod_ignored",
+    });
+    expect(demeterAuto.cardano).toEqual({ kind: "demeter", apiKey: "dmtr_test_key" });
+
+    const explicitBlockfrost = loadRuntimeSettingsFromEnv({
+      VITE_CARDANO_PROVIDER: "blockfrost",
+      VITE_DEMETER_API_KEY: "dmtr_ignored",
+      VITE_BLOCKFROST_PROJECT_ID: "preprod_selected",
+      VITE_MIDNIGHT_MODE: "live",
+      VITE_MIDNIGHT_PROOF_SERVER_URL: "http://127.0.0.1:6300",
+    });
+    expect(explicitBlockfrost.cardano).toEqual({
+      kind: "blockfrost",
+      projectId: "preprod_selected",
+    });
+    expect(explicitBlockfrost.midnight.mode).toBe("live");
+    expect(explicitBlockfrost.midnight.proofServerUrl).toBe("http://127.0.0.1:6300");
+  });
+
+  it("persists runtime UI overrides and recovers cleanly from corrupt storage", () => {
+    const storage = createMemoryStorage();
+    const env = { VITE_CARDANO_PROVIDER: "koios" };
+
+    const initial = loadRuntimeSettings(env, storage);
+    expect(initial.hasCustomOverride).toBe(false);
+    expect(initial.settings.cardano.kind).toBe("koios");
+
+    saveRuntimeSettings(
+      {
+        cardano: { kind: "demeter", apiKey: "dmtr_override_key" },
+        midnight: {
+          mode: "live",
+          blockfrostProjectId: "midnight_bf_id",
+          proofServerUrl: "http://localhost:6300",
+          attestorSeed: "custom-seed",
+        },
+      },
+      storage,
+    );
+
+    const loaded = loadRuntimeSettings(env, storage);
+    expect(loaded.hasCustomOverride).toBe(true);
+    expect(loaded.settings.cardano).toEqual({
+      kind: "demeter",
+      apiKey: "dmtr_override_key",
+    });
+    expect(loaded.settings.midnight.mode).toBe("live");
+
+    storage.setItem("3scrow:runtime-settings:v1", "{not-valid-json");
+    const recovered = loadRuntimeSettings(env, storage);
+    expect(recovered.hasCustomOverride).toBe(false);
+    expect(recovered.settings.cardano.kind).toBe("koios");
+
+    clearRuntimeSettings(storage);
+    expect(loadRuntimeSettings(env, storage).hasCustomOverride).toBe(false);
+  });
+});
