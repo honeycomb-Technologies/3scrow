@@ -8,6 +8,7 @@ import type {
 } from "3scrow-off-chain";
 import type {
   DealLedgerSnapshot,
+  DealPartyCommitments,
   DisputeEvidenceEnvelope,
   MidnightAttestation,
   MidnightProofStatus,
@@ -48,10 +49,30 @@ export type WalletConnectionState =
       readonly wallet: BrowserWallet;
     };
 
+export interface DealPartySecrets {
+  readonly buyerSecretHex: string;
+  readonly sellerSecretHex: string;
+  readonly arbiterSecretHex: string;
+}
+
+export interface DealKycMerkleAudit {
+  readonly issuerRootHex: string;
+  readonly depth: number;
+  readonly capacity: number;
+  readonly leafCount: number;
+  readonly buyerLeafIndex: number;
+  readonly sellerLeafIndex: number;
+  readonly buyerLeafHashHex: string;
+  readonly sellerLeafHashHex: string;
+}
+
 export interface DealPrivateVault {
   readonly dealId: string;
   readonly bundle: SelectiveDisclosureBundle;
   readonly viewingKeys: Readonly<Record<PartyRole, string>>;
+  readonly partySecrets: DealPartySecrets;
+  readonly partyCommitments: DealPartyCommitments;
+  readonly kycMerkle: DealKycMerkleAudit;
   readonly evidenceEnvelopes: readonly DisputeEvidenceEnvelope[];
   readonly verdictRuling: VerdictRuling | null;
   readonly attestations: readonly MidnightAttestation[];
@@ -64,7 +85,7 @@ export type SettledOutcomeKind =
   | "DisputeResolved"
   | "MutualOverride"
   | "TimeoutRefunded"
-  | "ArbiterTimeoutRefunded"
+  | "ArbiterTimeoutFallback"
   | "Cancelled";
 
 export interface SettledOutcome {
@@ -114,6 +135,7 @@ export interface MilestoneDraft {
   readonly deliverables: string;
   readonly acceptanceCriteria: string;
   readonly amountUsd: string;
+  readonly deadlineDays: number;
 }
 
 export interface CreateDealFormInput {
@@ -130,7 +152,6 @@ export interface CreateDealFormInput {
   readonly brokerFeeBps: number;
   readonly stablecoinSymbol: "tUSDCx" | "USDCx";
   readonly milestones: readonly MilestoneDraft[];
-  readonly deliveryDeadlineDays: number;
   readonly inspectionPeriodHours: number;
   readonly enableHoldback: boolean;
   readonly holdbackBps: number;

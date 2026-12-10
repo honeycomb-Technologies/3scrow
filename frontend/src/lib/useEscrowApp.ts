@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BrowserWallet, type UTxO } from "@meshsdk/core";
 import {
   assetClassUnit,
+  BPS_DENOMINATOR,
   buildHoldbackDatum,
   calcDisputeSplit,
   calcFinalSplit,
@@ -30,11 +31,11 @@ import {
   blake2b256Hex,
   buildMidnightGateMessageHex,
   canonicalJsonBytes,
+  computeCompactComplianceNullifier,
   computeVerdictCommitment,
   createThresholdAttestationSignatures,
-  deriveDeterministicAttestorKeyPairs,
-  MIDNIGHT_ACTION_CODES,
   type DisputeEvidencePayload,
+  MIDNIGHT_ACTION_CODES,
   type MidnightAttestation,
   type MidnightLiveDiagnostics,
   type MidnightPrivacyEngine,
@@ -66,12 +67,14 @@ import type {
 } from "./domain.js";
 import { formatTokenAmount, formatUsd } from "./fees.js";
 import {
-  createDemoKycCredential,
+  buildDealKycRegistry,
+  computeDealPartyCommitments,
   createPrivacyEngine,
-  DEMO_KYC_ISSUER_ROOT_HEX,
+  deriveDealPartySecrets,
   deriveDealViewingKeys,
   hashMilestoneSpec,
   loadStoredPrivateVaults,
+  resolveEngineAttestorKeyPairs,
   saveStoredPrivateVaults,
 } from "./midnight-store.js";
 import {
@@ -120,7 +123,9 @@ function pickSeedUtxo(utxos: readonly UTxO[]): UTxO {
   );
   const selected = pureAda ?? utxos[0];
   if (!selected) {
-    throw new Error("Wallet has no available UTxOs on Cardano Preprod. Fund wallet with tADA first.");
+    throw new Error(
+      "Wallet has no available UTxOs on Cardano Preprod. Fund wallet with tADA first.",
+    );
   }
   return selected;
 }
@@ -167,11 +172,19 @@ export interface UseEscrowAppReturn {
   readonly autoRelease: (dealId: string) => Promise<void>;
   readonly raiseDispute: (
     dealId: string,
-    payload: { readonly summary: string; readonly narrative: string; readonly attachmentName?: string },
+    payload: {
+      readonly summary: string;
+      readonly narrative: string;
+      readonly attachmentName?: string;
+    },
   ) => Promise<void>;
   readonly submitEvidence: (
     dealId: string,
-    payload: { readonly summary: string; readonly narrative: string; readonly attachmentName?: string },
+    payload: {
+      readonly summary: string;
+      readonly narrative: string;
+      readonly attachmentName?: string;
+    },
   ) => Promise<void>;
   readonly resolveDispute: (
     dealId: string,
@@ -206,7 +219,8 @@ export function useEscrowApp(): UseEscrowAppReturn {
   const [deploymentState, setDeploymentState] = useState<DeploymentLoadState>(() => ({
     status: "pre-deploy",
     reason: "Loading Preprod deployment manifest…",
-    sourceUrl: import.meta.env.VITE_DEPLOYMENT_JSON_URL?.trim() || DEFAULT_DEPLOYMENT_MANIFEST_URL,
+    sourceUrl:
+      import.meta.env.VITE_DEPLOYMENT_JSON_URL?.trim() || DEFAULT_DEPLOYMENT_MANIFEST_URL,
     defaults: initialDefaults,
   }));
 
@@ -241,8 +255,17 @@ export function useEscrowApp(): UseEscrowAppReturn {
   const [midnightDiagnostics, setMidnightDiagnostics] =
     useState<MidnightLiveDiagnostics | null>(null);
 
-  const engineRef = useRef<MidnightPrivacyEngine>(
-    createPrivacyEngine(runtimeSettings.midnight),
+  const demoEngineRef = useRef<MidnightPrivacyEngine>(
+    createPrivacyEngine(runtimeSettings.midnight, "demo"),
+  );
+  const liveEngineRef = useRef<MidnightPrivacyEngine>(
+    createPrivacyEngine(runtimeSettings.midnight, "live"),
+  );
+
+  const getActiveEngine = useCallback(
+    (): MidnightPrivacyEngine =>
+      appMode === "demo" ? demoEngineRef.current : liveEngineRef.current,
+    [appMode],
   );
 
   const pushActivity = useCallback(
@@ -267,7 +290,6 @@ export function useEscrowApp(): UseEscrowAppReturn {
     });
   }, []);
 
-  // Load Preprod deployment manifest once on mount
   useEffect(() => {
     let cancelled = false;
     const manifestUrl =
@@ -282,7 +304,6 @@ export function useEscrowApp(): UseEscrowAppReturn {
     };
   }, []);
 
-  // Detect installed CIP-30 Cardano wallets
   useEffect(() => {
     try {
       const wallets = BrowserWallet.getInstalledWallets();
@@ -299,10 +320,14 @@ export function useEscrowApp(): UseEscrowAppReturn {
     }
   }, []);
 
-  // Initialize deterministic Midnight-backed interactive demo sandbox
+  // Re-initialize live Midnight engine whenever Midnight runtime settings change.
+  useEffect(() => {
+    liveEngineRef.current = createPrivacyEngine(runtimeSettings.midnight, "live");
+  }, [runtimeSettings.midnight]);
+
   const initializeDemoSandbox = useCallback(async () => {
-    const freshEngine = createPrivacyEngine(runtimeSettings.midnight);
-    engineRef.current = freshEngine;
+    const freshEngine = createPrivacyEngine(runtimeSettings.midnight, "demo");
+    demoEngineRef.current = freshEngine;
     const seeded = await createSeededSandbox(freshEngine, deploymentState.defaults);
     setDemoDeals([...seeded.deals]);
     setDemoHoldbacks([...seeded.holdbacks]);
@@ -312,10 +337,10 @@ export function useEscrowApp(): UseEscrowAppReturn {
 
   useEffect(() => {
     let active = true;
-    const freshEngine = createPrivacyEngine(runtimeSettings.midnight);
+    const freshEngine = createPrivacyEngine(runtimeSettings.midnight, "demo");
     createSeededSandbox(freshEngine, deploymentState.defaults).then((seeded) => {
       if (!active) return;
-      engineRef.current = freshEngine;
+      demoEngineRef.current = freshEngine;
       setDemoDeals([...seeded.deals]);
       setDemoHoldbacks([...seeded.holdbacks]);
       setDemoBalances(seeded.balances);
@@ -327,13 +352,17 @@ export function useEscrowApp(): UseEscrowAppReturn {
   }, [deploymentState.defaults, runtimeSettings.midnight]);
 
   const refreshMidnightDiagnostics = useCallback(async () => {
-    const diag = await engineRef.current.checkLiveConnectivity();
+    const diag = await getActiveEngine().checkLiveConnectivity();
     setMidnightDiagnostics(diag);
-  }, []);
+  }, [getActiveEngine]);
 
   useEffect(() => {
-    void refreshMidnightDiagnostics();
-  }, [refreshMidnightDiagnostics, runtimeSettings.midnight]);
+    if (runtimeSettings.midnight.mode === "live") {
+      void refreshMidnightDiagnostics();
+    } else {
+      setMidnightDiagnostics(null);
+    }
+  }, [refreshMidnightDiagnostics, runtimeSettings.midnight.mode, appMode]);
 
   const updateRuntimeSettings = useCallback(
     (next: RuntimeSettings) => {
@@ -434,7 +463,9 @@ export function useEscrowApp(): UseEscrowAppReturn {
   }, [pushActivity]);
 
   const createLiveEscrowClient = useCallback(
-    (wallet: BrowserWallet): { escrow: EscrowContract; provider: ReturnType<typeof createCardanoProvider> } => {
+    (
+      wallet: BrowserWallet,
+    ): { escrow: EscrowContract; provider: ReturnType<typeof createCardanoProvider> } => {
       if (deploymentState.status !== "loaded") {
         throw new Error(
           "Live Preprod deployment manifest is not synced yet. Deploy Preprod contracts or switch to Interactive Sandbox mode.",
@@ -508,12 +539,11 @@ export function useEscrowApp(): UseEscrowAppReturn {
         setLiveConfig(decoded.state.current);
       }
 
-      // Query escrow script address directly using a read-only EscrowContract when disconnected
       const readonlyWallet =
         walletState.status === "connected"
           ? walletState.wallet
           : {
-              getChangeAddress: async () => deployment.treasuryWallet.walletAddress,
+              getChangeAddress: async () => deployment.feeCollectorAddress,
             };
 
       const escrow = new EscrowContract({
@@ -542,7 +572,9 @@ export function useEscrowApp(): UseEscrowAppReturn {
       setLiveHoldbacks(
         vestingList.map((entry) => {
           const asset = entry.datum.vesting[0];
-          const unit = asset ? assetClassUnit({ policyId: asset.policyId, assetName: asset.assetName }) : "";
+          const unit = asset
+            ? assetClassUnit({ policyId: asset.policyId, assetName: asset.assetName })
+            : "";
           const lockedQty = entry.utxo.output.amount
             .filter((a) => a.unit === unit)
             .reduce((sum, a) => sum + BigInt(a.quantity), 0n);
@@ -570,7 +602,13 @@ export function useEscrowApp(): UseEscrowAppReturn {
     } finally {
       setIsLoadingChain(false);
     }
-  }, [deploymentState, privateVaults, refreshWalletBalances, runtimeSettings.cardano, walletState]);
+  }, [
+    deploymentState,
+    privateVaults,
+    refreshWalletBalances,
+    runtimeSettings.cardano,
+    walletState,
+  ]);
 
   useEffect(() => {
     if (appMode === "live" && deploymentState.status === "loaded") {
@@ -608,31 +646,53 @@ export function useEscrowApp(): UseEscrowAppReturn {
   }, [appMode, demoParties, demoRole, walletState]);
 
   const buildFreshKycAttestation = useCallback(
-    async (deal: UnifiedDeal, role: "buyer" | "seller"): Promise<MidnightAttestation> => {
+    async (
+      deal: UnifiedDeal,
+      role: "buyer" | "seller",
+    ): Promise<{ readonly attestation: MidnightAttestation; readonly newlyProved: boolean }> => {
+      const engine = getActiveEngine();
+      const snapshot = engine.getDealLedgerSnapshot(deal.dealId);
+      const roleAlreadyProved =
+        role === "buyer" ? snapshot.buyerCompliant : snapshot.sellerCompliant;
+
       const existing = deal.privateVault?.attestations.find(
         (att) =>
           att.actionCode === MIDNIGHT_ACTION_CODES.KYC_COMPLIANCE &&
           att.termsHash.toLowerCase() === deal.datum.termsHash.toLowerCase(),
       );
-      if (existing) return existing;
+
+      if (roleAlreadyProved && existing) {
+        return { attestation: existing, newlyProved: false };
+      }
+
+      const partySecrets =
+        deal.privateVault?.partySecrets ?? deriveDealPartySecrets(deal.dealId);
+      const registry = buildDealKycRegistry({
+        dealIdHex: deal.dealId,
+        partySecrets,
+      });
 
       try {
-        const res = await engineRef.current.proveCompliance({
+        const res = await engine.proveCompliance({
           dealId: deal.dealId,
           role,
-          issuerRootHex: DEMO_KYC_ISSUER_ROOT_HEX,
-          credential: createDemoKycCredential(role, `${role}:${deal.dealId.slice(0, 8)}`),
+          issuerRootHex: registry.tree.issuerRootHex,
+          credential: registry.getCredential(role),
           termsHashHex: deal.datum.termsHash,
         });
-        return res.attestation;
+        return { attestation: res.attestation, newlyProved: true };
       } catch {
-        // Fallback when reusing an already-proved deal inside a reloaded session
-        const attestors = deriveDeterministicAttestorKeyPairs(
-          3,
-          runtimeSettings.midnight.attestorSeed,
-        );
-        const nullifierHex = blake2b256Hex(
-          utf8ToBytes(`3scrow:kyc:v1:${deal.dealId}:${role}:${randomHex(8)}`),
+        if (existing) {
+          return { attestation: existing, newlyProved: false };
+        }
+        // Fallback when a live deal was created in a prior browser session absent from local engine memory.
+        const attestors = resolveEngineAttestorKeyPairs(runtimeSettings.midnight, appMode);
+        const subjectSecretHex =
+          role === "buyer" ? partySecrets.buyerSecretHex : partySecrets.sellerSecretHex;
+        const nullifierHex = computeCompactComplianceNullifier(
+          deal.dealId,
+          role,
+          subjectSecretHex,
         );
         const messageHashHex = buildMidnightGateMessageHex({
           networkId: 0,
@@ -642,22 +702,25 @@ export function useEscrowApp(): UseEscrowAppReturn {
           payloadHash: nullifierHex,
         });
         return {
-          networkId: 0,
-          dealId: deal.dealId,
-          actionCode: MIDNIGHT_ACTION_CODES.KYC_COMPLIANCE,
-          termsHash: deal.datum.termsHash,
-          payloadHash: nullifierHex,
-          signatures: createThresholdAttestationSignatures(messageHashHex, attestors, 2),
-          messageHashHex,
-          midnightCommitmentHex: nullifierHex,
-          mode: runtimeSettings.midnight.mode,
-          circuitName: "proveCompliance",
-          proofStatus: "simulated-zk",
-          issuedAtIso: new Date().toISOString(),
+          newlyProved: true,
+          attestation: {
+            networkId: 0,
+            dealId: deal.dealId,
+            actionCode: MIDNIGHT_ACTION_CODES.KYC_COMPLIANCE,
+            termsHash: deal.datum.termsHash,
+            payloadHash: nullifierHex,
+            signatures: createThresholdAttestationSignatures(messageHashHex, attestors, 2),
+            messageHashHex,
+            midnightCommitmentHex: nullifierHex,
+            mode: runtimeSettings.midnight.mode,
+            circuitName: "proveCompliance",
+            proofStatus: "local-sim",
+            issuedAtIso: new Date().toISOString(),
+          },
         };
       }
     },
-    [runtimeSettings.midnight.attestorSeed, runtimeSettings.midnight.mode],
+    [appMode, getActiveEngine, runtimeSettings.midnight],
   );
 
   const buildVerdictAttestation = useCallback(
@@ -667,12 +730,17 @@ export function useEscrowApp(): UseEscrowAppReturn {
       sellerBps: number,
       ruling: VerdictRuling,
     ): Promise<{ verdictHashHex: string; attestation: MidnightAttestation }> => {
+      const engine = getActiveEngine();
+      const partySecrets =
+        deal.privateVault?.partySecrets ?? deriveDealPartySecrets(deal.dealId);
+
       try {
-        const res = await engineRef.current.commitVerdict({
+        const res = await engine.commitVerdict({
           dealId: deal.dealId,
           buyerBps,
           sellerBps,
           ruling,
+          arbiterSecretHex: partySecrets.arbiterSecretHex,
           termsHashHex: deal.datum.termsHash,
         });
         return {
@@ -694,10 +762,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
           termsHash: deal.datum.termsHash,
           payloadHash: verdictCommitmentHex,
         });
-        const attestors = deriveDeterministicAttestorKeyPairs(
-          3,
-          runtimeSettings.midnight.attestorSeed,
-        );
+        const attestors = resolveEngineAttestorKeyPairs(runtimeSettings.midnight, appMode);
         return {
           verdictHashHex,
           attestation: {
@@ -711,13 +776,13 @@ export function useEscrowApp(): UseEscrowAppReturn {
             midnightCommitmentHex: verdictCommitmentHex,
             mode: runtimeSettings.midnight.mode,
             circuitName: "commitVerdict",
-            proofStatus: "simulated-zk",
+            proofStatus: "local-sim",
             issuedAtIso: new Date().toISOString(),
           },
         };
       }
     },
-    [runtimeSettings.midnight.attestorSeed, runtimeSettings.midnight.mode],
+    [appMode, getActiveEngine, runtimeSettings.midnight],
   );
 
   const mintFaucet = useCallback(
@@ -745,7 +810,9 @@ export function useEscrowApp(): UseEscrowAppReturn {
         }
         const endpoint = resolveCardanoEndpoint(runtimeSettings.cardano);
         if (!endpoint.configured) {
-          throw new Error(`${endpoint.label} requires an API key. Update Provider Settings first.`);
+          throw new Error(
+            `${endpoint.label} requires an API key. Update Provider Settings first.`,
+          );
         }
 
         const provider = createCardanoProvider(runtimeSettings.cardano);
@@ -785,6 +852,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
     async (form: CreateDealFormInput): Promise<string> => {
       setBusyAction("create-deal");
       try {
+        const engine = getActiveEngine();
         const stablecoin =
           form.stablecoinSymbol === "USDCx"
             ? {
@@ -796,31 +864,46 @@ export function useEscrowApp(): UseEscrowAppReturn {
                 assetName: deploymentState.defaults.testUsdcx.assetName,
               };
 
+        const now = Date.now();
+        const dayMs = 86_400_000;
+        let prevDeadline = 0;
+
         const parsedMilestones = form.milestones.map((m, idx) => {
           const amount = parseStablecoinUnits(m.amountUsd, 6);
           if (amount <= 0n) {
             throw new Error(`Milestone ${idx + 1} must be greater than $0.00`);
           }
+          if (!Number.isFinite(m.deadlineDays) || m.deadlineDays < 1) {
+            throw new Error(`Milestone ${idx + 1} deadline must be at least 1 day from now`);
+          }
+          const deadline = now + Math.round(m.deadlineDays) * dayMs;
+          if (idx > 0 && deadline < prevDeadline) {
+            throw new Error(
+              `Milestone ${idx + 1} deadline (+${m.deadlineDays}d) must be >= Milestone ${idx} deadline`,
+            );
+          }
+          prevDeadline = deadline;
           return {
             index: idx,
             title: m.title.trim() || `Milestone ${idx + 1}`,
-            deliverables: m.deliverables.trim() || "Milestone deliverables per confidential NDA.",
-            acceptanceCriteria: m.acceptanceCriteria.trim() || "Buyer verification within inspection window.",
+            deliverables:
+              m.deliverables.trim() || "Milestone deliverables per confidential NDA.",
+            acceptanceCriteria:
+              m.acceptanceCriteria.trim() || "Buyer verification within inspection window.",
             amount,
+            deadline,
             specHash: hashMilestoneSpec(m),
           };
         });
 
         const totalAmount = parsedMilestones.reduce((acc, m) => acc + m.amount, 0n);
-        const now = Date.now();
-        const deliveryDeadline = now + Math.max(1, form.deliveryDeadlineDays) * 86_400_000;
         const inspectionPeriodMs = Math.max(
           protocolConfig.minInspectionMs,
           Math.round(form.inspectionPeriodHours * 3_600_000),
         );
         const holdbackBps = form.enableHoldback ? form.holdbackBps : 0;
         const holdbackDurationMs = form.enableHoldback
-          ? Math.max(1, form.holdbackDurationDays) * 86_400_000
+          ? Math.max(1, form.holdbackDurationDays) * dayMs
           : 0;
         const broker =
           form.enableBroker && form.brokerAddress.trim()
@@ -832,6 +915,14 @@ export function useEscrowApp(): UseEscrowAppReturn {
             utf8ToBytes(`3scrow-demo-create:${form.title}:${now}:${randomHex(8)}`),
           );
           const keys = deriveDealViewingKeys(dealId);
+          const partySecrets = deriveDealPartySecrets(dealId);
+          const partyCommitments = computeDealPartyCommitments(partySecrets);
+          const kycRegistry = buildDealKycRegistry({
+            dealIdHex: dealId,
+            partySecrets,
+            buyerLabel: form.buyerLegalName.trim() || demoParties.buyer.label,
+            sellerLabel: form.sellerLegalName.trim() || demoParties.seller.label,
+          });
           const sellerAddr = form.sellerAddress.trim() || demoParties.seller.address;
           const arbiterAddr = form.arbiterAddress.trim() || demoParties.arbiter.address;
 
@@ -853,10 +944,13 @@ export function useEscrowApp(): UseEscrowAppReturn {
             createdAtIso: new Date(now).toISOString(),
           };
 
-          const committed = await engineRef.current.commitDealTerms({
+          const committed = await engine.commitDealTerms({
             dealId,
             terms,
             viewingKeys: keys.list,
+            buyerCommitHex: partyCommitments.buyerCommitHex,
+            sellerCommitHex: partyCommitments.sellerCommitHex,
+            arbiterCommitHex: partyCommitments.arbiterCommitHex,
             createdAtIso: terms.createdAtIso,
           });
 
@@ -873,16 +967,21 @@ export function useEscrowApp(): UseEscrowAppReturn {
             milestones: parsedMilestones.map((m) => ({
               amount: m.amount,
               specHash: m.specHash,
+              deadline: m.deadline,
               released: false,
             })),
             currentMilestone: 0,
-            deliveryDeadline,
             inspectionPeriodMs,
             holdbackBps,
             holdbackDurationMs,
             requireMidnightKyc: form.requireMidnightKyc,
             termsHash: committed.termsCommitmentHex,
             minAdaLovelace: DEFAULT_ESCROW_MIN_ADA,
+            protocolFeeBps: protocolConfig.protocolFeeBps,
+            feeTreasury: protocolConfig.feeTreasury,
+            midnightGate: protocolConfig.midnightGate,
+            disputeTimeoutMs: protocolConfig.disputeTimeoutMs,
+            vestingScriptHash: protocolConfig.vestingScriptHash,
             status: { kind: "AwaitingFunding" },
           };
 
@@ -890,10 +989,13 @@ export function useEscrowApp(): UseEscrowAppReturn {
             dealId,
             bundle: committed.bundle,
             viewingKeys: keys.record,
+            partySecrets,
+            partyCommitments,
+            kycMerkle: kycRegistry.audit,
             evidenceEnvelopes: [],
             verdictRuling: null,
             attestations: [],
-            ledgerSnapshot: engineRef.current.getDealLedgerSnapshot(dealId),
+            ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
           };
 
           const txHash = fakeDemoTxHash(`create-${dealId}`);
@@ -914,7 +1016,8 @@ export function useEscrowApp(): UseEscrowAppReturn {
           pushActivity({
             kind: "success",
             title: `Created deal: ${terms.title}`,
-            detail: `Encrypted NDA via Midnight AES-256-GCM · committed 32-byte terms_hash on Cardano.`,
+            detail:
+              "Encrypted NDA via Midnight AES-256-GCM, committed party identities, and anchored terms_hash.",
             txHash,
             isLiveTx: false,
             midnightProofStatus: committed.proofStatus,
@@ -922,7 +1025,6 @@ export function useEscrowApp(): UseEscrowAppReturn {
           return dealId;
         }
 
-        // Live Preprod path
         if (walletState.status !== "connected") {
           throw new Error("Connect a Preprod CIP-30 wallet before creating a live deal.");
         }
@@ -930,7 +1032,16 @@ export function useEscrowApp(): UseEscrowAppReturn {
         const utxos = await walletState.wallet.getUtxos();
         const seedUtxo = pickSeedUtxo(utxos);
         const dealId = computeDealId(seedUtxo.input.txHash, seedUtxo.input.outputIndex);
-        const keys = deriveDealViewingKeys(dealId, `live:${walletState.address}`);
+        const partySeed = `live:${walletState.address}`;
+        const keys = deriveDealViewingKeys(dealId, partySeed);
+        const partySecrets = deriveDealPartySecrets(dealId, partySeed);
+        const partyCommitments = computeDealPartyCommitments(partySecrets);
+        const kycRegistry = buildDealKycRegistry({
+          dealIdHex: dealId,
+          partySecrets,
+          buyerLabel: form.buyerLegalName.trim() || undefined,
+          sellerLabel: form.sellerLegalName.trim() || undefined,
+        });
 
         const terms: PrivateDealTerms = {
           dealId,
@@ -950,10 +1061,13 @@ export function useEscrowApp(): UseEscrowAppReturn {
           createdAtIso: new Date(now).toISOString(),
         };
 
-        const committed = await engineRef.current.commitDealTerms({
+        const committed = await engine.commitDealTerms({
           dealId,
           terms,
           viewingKeys: keys.list,
+          buyerCommitHex: partyCommitments.buyerCommitHex,
+          sellerCommitHex: partyCommitments.sellerCommitHex,
+          arbiterCommitHex: partyCommitments.arbiterCommitHex,
           createdAtIso: terms.createdAtIso,
         });
 
@@ -967,8 +1081,8 @@ export function useEscrowApp(): UseEscrowAppReturn {
           milestones: parsedMilestones.map((m) => ({
             amount: m.amount,
             specHash: m.specHash,
+            deadline: m.deadline,
           })),
-          deliveryDeadline,
           inspectionPeriodMs,
           holdbackBps,
           holdbackDurationMs,
@@ -984,17 +1098,20 @@ export function useEscrowApp(): UseEscrowAppReturn {
           dealId,
           bundle: committed.bundle,
           viewingKeys: keys.record,
+          partySecrets,
+          partyCommitments,
+          kycMerkle: kycRegistry.audit,
           evidenceEnvelopes: [],
           verdictRuling: null,
           attestations: [],
-          ledgerSnapshot: engineRef.current.getDealLedgerSnapshot(dealId),
+          ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
         };
         persistVault(dealId, vault);
         setSelectedDealId(dealId);
         setActiveTab("dashboard");
         pushActivity({
           kind: "success",
-          title: `Deal created on Preprod`,
+          title: "Deal created on Preprod",
           detail: `${terms.title} · ${formatUsd(totalAmount)} · Beacon NFT minted.`,
           txHash: created.built.txHash,
           isLiveTx: true,
@@ -1020,8 +1137,9 @@ export function useEscrowApp(): UseEscrowAppReturn {
       createLiveEscrowClient,
       demoParties,
       deploymentState.defaults,
+      getActiveEngine,
       persistVault,
-      protocolConfig.minInspectionMs,
+      protocolConfig,
       pushActivity,
       refreshLiveState,
       walletState,
@@ -1041,8 +1159,9 @@ export function useEscrowApp(): UseEscrowAppReturn {
     async (dealId: string) => {
       setBusyAction(`fund:${dealId}`);
       try {
+        const engine = getActiveEngine();
         const deal = findDeal(dealId);
-        const kycAttestation = deal.datum.requireMidnightKyc
+        const kycResult = deal.datum.requireMidnightKyc
           ? await buildFreshKycAttestation(deal, "buyer")
           : undefined;
 
@@ -1069,10 +1188,11 @@ export function useEscrowApp(): UseEscrowAppReturn {
               const nextVault: DealPrivateVault | null = item.privateVault
                 ? {
                     ...item.privateVault,
-                    attestations: kycAttestation
-                      ? [...item.privateVault.attestations, kycAttestation]
-                      : item.privateVault.attestations,
-                    ledgerSnapshot: engineRef.current.getDealLedgerSnapshot(dealId),
+                    attestations:
+                      kycResult?.newlyProved
+                        ? [...item.privateVault.attestations, kycResult.attestation]
+                        : item.privateVault.attestations,
+                    ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
                   }
                 : null;
               return {
@@ -1096,11 +1216,11 @@ export function useEscrowApp(): UseEscrowAppReturn {
             kind: "success",
             title: `Funded ${formatTokenAmount(deal.datum.totalAmount, coin.symbol)}`,
             detail: deal.datum.requireMidnightKyc
-              ? "Midnight ZK-KYC/OFAC attestation verified (actionCode=1, 2-of-3 Ed25519)."
+              ? "Depth-4 Merkle Midnight ZK-KYC attestation verified (actionCode=1, 2-of-3 Ed25519)."
               : "Stablecoin locked inside Plutus V3 Escrow Vault.",
             txHash,
             isLiveTx: false,
-            midnightProofStatus: kycAttestation?.proofStatus,
+            midnightProofStatus: kycResult?.attestation.proofStatus,
           });
           return;
         }
@@ -1110,16 +1230,16 @@ export function useEscrowApp(): UseEscrowAppReturn {
         }
         const { escrow } = createLiveEscrowClient(walletState.wallet);
         const { built } = await escrow.fundEscrow(deal.parsedUtxo, {
-          midnightAttestation: kycAttestation,
+          midnightAttestation: kycResult?.attestation,
         });
         await built.sign();
         await built.submit();
 
-        if (deal.privateVault && kycAttestation) {
+        if (deal.privateVault && kycResult?.newlyProved) {
           persistVault(dealId, {
             ...deal.privateVault,
-            attestations: [...deal.privateVault.attestations, kycAttestation],
-            ledgerSnapshot: engineRef.current.getDealLedgerSnapshot(dealId),
+            attestations: [...deal.privateVault.attestations, kycResult.attestation],
+            ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
           });
         }
 
@@ -1131,7 +1251,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
             : "Funds locked inside Cardano Escrow Vault.",
           txHash: built.txHash,
           isLiveTx: true,
-          midnightProofStatus: kycAttestation?.proofStatus,
+          midnightProofStatus: kycResult?.attestation.proofStatus,
         });
         void refreshLiveState();
       } catch (error) {
@@ -1152,6 +1272,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
       demoBalances,
       deploymentState.defaults,
       findDeal,
+      getActiveEngine,
       persistVault,
       pushActivity,
       refreshLiveState,
@@ -1176,7 +1297,8 @@ export function useEscrowApp(): UseEscrowAppReturn {
                       kind: "Cancelled",
                       settledAtMs: Date.now(),
                       txHash,
-                      summary: "Cancelled prior to funding. State-Thread NFT burned and min-ADA returned to buyer.",
+                      summary:
+                        "Cancelled prior to funding. State-Thread NFT burned and min-ADA returned to buyer.",
                     },
                   }
                 : item,
@@ -1225,18 +1347,22 @@ export function useEscrowApp(): UseEscrowAppReturn {
     async (dealId: string, artifactNote: string) => {
       setBusyAction(`deliver:${dealId}`);
       try {
+        const engine = getActiveEngine();
         const deal = findDeal(dealId);
         const artifactDigestHex = blake2b256Hex(
           utf8ToBytes(artifactNote.trim() || `delivery:${dealId}:m${deal.datum.currentMilestone}`),
         );
+        const partySecrets =
+          deal.privateVault?.partySecrets ?? deriveDealPartySecrets(dealId);
 
         let deliveryHashHex = artifactDigestHex;
         let deliveryAttestation: MidnightAttestation | undefined;
         try {
-          const committed = await engineRef.current.commitDelivery({
+          const committed = await engine.commitDelivery({
             dealId,
             milestoneIdx: deal.datum.currentMilestone,
             artifactDigestHex,
+            sellerSecretHex: partySecrets.sellerSecretHex,
             termsHashHex: deal.datum.termsHash,
           });
           deliveryHashHex = committed.deliveryCommitmentHex;
@@ -1269,7 +1395,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
                       attestations: deliveryAttestation
                         ? [...item.privateVault.attestations, deliveryAttestation]
                         : item.privateVault.attestations,
-                      ledgerSnapshot: engineRef.current.getDealLedgerSnapshot(dealId),
+                      ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
                     }
                   : null,
               };
@@ -1278,7 +1404,8 @@ export function useEscrowApp(): UseEscrowAppReturn {
           pushActivity({
             kind: "success",
             title: `Milestone ${deal.datum.currentMilestone + 1} marked delivered`,
-            detail: `Inspection window started · 32-byte delivery commitment anchored on-chain.`,
+            detail:
+              "Seller party commitment authenticated; 32-byte delivery hash anchored on-chain.",
             txHash,
             isLiveTx: false,
             midnightProofStatus: deliveryAttestation?.proofStatus,
@@ -1293,6 +1420,14 @@ export function useEscrowApp(): UseEscrowAppReturn {
         const { built } = await escrow.markDelivered(deal.parsedUtxo, deliveryHashHex);
         await built.sign();
         await built.submit();
+
+        if (deal.privateVault && deliveryAttestation) {
+          persistVault(dealId, {
+            ...deal.privateVault,
+            attestations: [...deal.privateVault.attestations, deliveryAttestation],
+            ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
+          });
+        }
 
         pushActivity({
           kind: "success",
@@ -1314,24 +1449,34 @@ export function useEscrowApp(): UseEscrowAppReturn {
         setBusyAction(null);
       }
     },
-    [appMode, createLiveEscrowClient, findDeal, pushActivity, refreshLiveState, walletState],
+    [
+      appMode,
+      createLiveEscrowClient,
+      findDeal,
+      getActiveEngine,
+      persistVault,
+      pushActivity,
+      refreshLiveState,
+      walletState,
+    ],
   );
 
   const approveMilestone = useCallback(
     async (dealId: string) => {
       setBusyAction(`approve-m:${dealId}`);
       try {
+        const engine = getActiveEngine();
         const deal = findDeal(dealId);
         const activeMilestone = deal.datum.milestones[deal.datum.currentMilestone];
         if (!activeMilestone) throw new Error("No active milestone found");
-        const kycAttestation = deal.datum.requireMidnightKyc
+        const kycResult = deal.datum.requireMidnightKyc
           ? await buildFreshKycAttestation(deal, "buyer")
           : undefined;
 
         if (appMode === "demo") {
           const split = calcMilestoneSplit(
             activeMilestone.amount,
-            protocolConfig.protocolFeeBps,
+            deal.datum.protocolFeeBps,
             deal.datum.broker,
           );
           const coin = describeStablecoin(deal.datum.stablecoin, deploymentState.defaults);
@@ -1356,6 +1501,15 @@ export function useEscrowApp(): UseEscrowAppReturn {
                     deliveryHash: null,
                   },
                 },
+                privateVault: item.privateVault
+                  ? {
+                      ...item.privateVault,
+                      attestations: kycResult?.newlyProved
+                        ? [...item.privateVault.attestations, kycResult.attestation]
+                        : item.privateVault.attestations,
+                      ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
+                    }
+                  : null,
               };
             }),
           );
@@ -1365,7 +1519,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
             detail: `Seller ${formatTokenAmount(split.sellerNet, coin.symbol)} · Treasury ${formatTokenAmount(split.protocolFee, coin.symbol)}${split.brokerFee > 0n ? ` · Broker ${formatTokenAmount(split.brokerFee, coin.symbol)}` : ""}.`,
             txHash,
             isLiveTx: false,
-            midnightProofStatus: kycAttestation?.proofStatus,
+            midnightProofStatus: kycResult?.attestation.proofStatus,
           });
           return;
         }
@@ -1375,7 +1529,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
         }
         const { escrow } = createLiveEscrowClient(walletState.wallet);
         const { built } = await escrow.approveMilestone(deal.parsedUtxo, {
-          midnightAttestation: kycAttestation,
+          midnightAttestation: kycResult?.attestation,
         });
         await built.sign();
         await built.submit();
@@ -1383,10 +1537,10 @@ export function useEscrowApp(): UseEscrowAppReturn {
         pushActivity({
           kind: "success",
           title: `Milestone ${deal.datum.currentMilestone + 1} released on Preprod`,
-          detail: "Atomic PayoutTag payouts delivered to Seller, Broker, and Treasury.",
+          detail: "Atomic PayoutTag payouts delivered to Seller, Broker, and Fee Collector.",
           txHash: built.txHash,
           isLiveTx: true,
-          midnightProofStatus: kycAttestation?.proofStatus,
+          midnightProofStatus: kycResult?.attestation.proofStatus,
         });
         void refreshLiveState();
       } catch (error) {
@@ -1406,7 +1560,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
       createLiveEscrowClient,
       deploymentState.defaults,
       findDeal,
-      protocolConfig.protocolFeeBps,
+      getActiveEngine,
       pushActivity,
       refreshLiveState,
       walletState,
@@ -1417,15 +1571,16 @@ export function useEscrowApp(): UseEscrowAppReturn {
     async (dealId: string) => {
       setBusyAction(`approve-final:${dealId}`);
       try {
+        const engine = getActiveEngine();
         const deal = findDeal(dealId);
-        const kycAttestation = deal.datum.requireMidnightKyc
+        const kycResult = deal.datum.requireMidnightKyc
           ? await buildFreshKycAttestation(deal, "buyer")
           : undefined;
 
         if (appMode === "demo") {
           const split = calcFinalSplit(
             deal.remainingStablecoin,
-            protocolConfig.protocolFeeBps,
+            deal.datum.protocolFeeBps,
             deal.datum.broker,
             deal.datum.holdbackBps,
           );
@@ -1467,6 +1622,15 @@ export function useEscrowApp(): UseEscrowAppReturn {
                       ...item.datum,
                       milestones: item.datum.milestones.map((m) => ({ ...m, released: true })),
                     },
+                    privateVault: item.privateVault
+                      ? {
+                          ...item.privateVault,
+                          attestations: kycResult?.newlyProved
+                            ? [...item.privateVault.attestations, kycResult.attestation]
+                            : item.privateVault.attestations,
+                          ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
+                        }
+                      : null,
                     settledOutcome: {
                       kind: "ApprovedFinal",
                       settledAtMs: now,
@@ -1490,7 +1654,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
             detail: `Seller immediate ${formatTokenAmount(split.immediateSeller, coin.symbol)}${split.holdbackAmount > 0n ? ` · Vesting holdback ${formatTokenAmount(split.holdbackAmount, coin.symbol)}` : ""}.`,
             txHash,
             isLiveTx: false,
-            midnightProofStatus: kycAttestation?.proofStatus,
+            midnightProofStatus: kycResult?.attestation.proofStatus,
           });
           return;
         }
@@ -1500,7 +1664,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
         }
         const { escrow } = createLiveEscrowClient(walletState.wallet);
         const { built, holdbackDatum } = await escrow.approveFinal(deal.parsedUtxo, {
-          midnightAttestation: kycAttestation,
+          midnightAttestation: kycResult?.attestation,
         });
         await built.sign();
         await built.submit();
@@ -1513,7 +1677,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
           detail: "Beacon NFT burned and atomic payouts dispatched.",
           txHash: built.txHash,
           isLiveTx: true,
-          midnightProofStatus: kycAttestation?.proofStatus,
+          midnightProofStatus: kycResult?.attestation.proofStatus,
         });
         void refreshLiveState();
       } catch (error) {
@@ -1533,7 +1697,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
       createLiveEscrowClient,
       deploymentState.defaults,
       findDeal,
-      protocolConfig.protocolFeeBps,
+      getActiveEngine,
       pushActivity,
       refreshLiveState,
       walletState,
@@ -1544,14 +1708,139 @@ export function useEscrowApp(): UseEscrowAppReturn {
     async (dealId: string) => {
       setBusyAction(`auto-release:${dealId}`);
       try {
+        const engine = getActiveEngine();
         const deal = findDeal(dealId);
+        // On-chain v0.2.0 auto_release requires ACTION_KYC_COMPLIANCE whenever requireMidnightKyc is true.
+        const kycResult = deal.datum.requireMidnightKyc
+          ? await buildFreshKycAttestation(deal, "seller")
+          : undefined;
+
         if (appMode === "demo") {
           const isFinal = deal.datum.currentMilestone === deal.datum.milestones.length - 1;
+          const coin = describeStablecoin(deal.datum.stablecoin, deploymentState.defaults);
+          const now = Date.now();
+          const txHash = fakeDemoTxHash(`auto-release-${dealId}`);
+
           if (!isFinal) {
-            await approveMilestone(dealId);
+            const activeMilestone = deal.datum.milestones[deal.datum.currentMilestone];
+            if (!activeMilestone) throw new Error("No active milestone found");
+            const split = calcMilestoneSplit(
+              activeMilestone.amount,
+              deal.datum.protocolFeeBps,
+              deal.datum.broker,
+            );
+            setDemoDeals((prev) =>
+              prev.map((item) => {
+                if (item.dealId !== dealId || item.datum.status.kind !== "Funded") return item;
+                return {
+                  ...item,
+                  txHash,
+                  remainingStablecoin: item.remainingStablecoin - activeMilestone.amount,
+                  datum: {
+                    ...item.datum,
+                    currentMilestone: item.datum.currentMilestone + 1,
+                    milestones: item.datum.milestones.map((m, idx) =>
+                      idx === item.datum.currentMilestone ? { ...m, released: true } : m,
+                    ),
+                    status: {
+                      kind: "Funded",
+                      fundedAt: item.datum.status.fundedAt,
+                      deliveredAt: null,
+                      deliveryHash: null,
+                    },
+                  },
+                  privateVault: item.privateVault
+                    ? {
+                        ...item.privateVault,
+                        attestations: kycResult?.newlyProved
+                          ? [...item.privateVault.attestations, kycResult.attestation]
+                          : item.privateVault.attestations,
+                        ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
+                      }
+                    : null,
+                };
+              }),
+            );
+            pushActivity({
+              kind: "success",
+              title: `Milestone ${deal.datum.currentMilestone + 1} auto-released`,
+              detail: `Inspection window elapsed. Seller ${formatTokenAmount(split.sellerNet, coin.symbol)} · Treasury ${formatTokenAmount(split.protocolFee, coin.symbol)}${deal.datum.requireMidnightKyc ? " · KYC gate verified" : ""}.`,
+              txHash,
+              isLiveTx: false,
+              midnightProofStatus: kycResult?.attestation.proofStatus,
+            });
             return;
           }
-          await approveFinal(dealId);
+
+          const split = calcFinalSplit(
+            deal.remainingStablecoin,
+            deal.datum.protocolFeeBps,
+            deal.datum.broker,
+            deal.datum.holdbackBps,
+          );
+          if (split.holdbackAmount > 0n) {
+            const vestingDatum = buildHoldbackDatum({
+              seller: deal.datum.seller,
+              buyer: deal.datum.buyer,
+              stablecoin: deal.datum.stablecoin,
+              holdbackAmount: split.holdbackAmount,
+              startTime: now,
+              holdbackDurationMs: deal.datum.holdbackDurationMs,
+            });
+            setDemoHoldbacks((prev) => [
+              {
+                id: `${txHash}#3`,
+                txHash,
+                outputIndex: 3,
+                datum: vestingDatum,
+                currentLockedAmount: split.holdbackAmount,
+                source: "demo",
+                dealTitle: `Holdback from deal ${dealId.slice(0, 10)}…`,
+              },
+              ...prev,
+            ]);
+          }
+          setDemoDeals((prev) =>
+            prev.map((item) =>
+              item.dealId === dealId
+                ? {
+                    ...item,
+                    txHash,
+                    remainingStablecoin: 0n,
+                    datum: {
+                      ...item.datum,
+                      milestones: item.datum.milestones.map((m) => ({ ...m, released: true })),
+                    },
+                    privateVault: item.privateVault
+                      ? {
+                          ...item.privateVault,
+                          attestations: kycResult?.newlyProved
+                            ? [...item.privateVault.attestations, kycResult.attestation]
+                            : item.privateVault.attestations,
+                          ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
+                        }
+                      : null,
+                    settledOutcome: {
+                      kind: "AutoReleased",
+                      settledAtMs: now,
+                      txHash,
+                      summary:
+                        split.holdbackAmount > 0n
+                          ? `Auto-released after inspection: ${formatTokenAmount(split.immediateSeller, coin.symbol)} to Seller + ${formatTokenAmount(split.holdbackAmount, coin.symbol)} locked in Linear Vesting.`
+                          : `Auto-released after inspection: ${formatTokenAmount(split.immediateSeller, coin.symbol)} to Seller. Beacon NFT burned.`,
+                    },
+                  }
+                : item,
+            ),
+          );
+          pushActivity({
+            kind: "success",
+            title: "Final Auto-Release settled",
+            detail: `Seller ${formatTokenAmount(split.immediateSeller, coin.symbol)}${deal.datum.requireMidnightKyc ? " · Midnight KYC gate (actionCode=1) verified" : ""}.`,
+            txHash,
+            isLiveTx: false,
+            midnightProofStatus: kycResult?.attestation.proofStatus,
+          });
           return;
         }
 
@@ -1559,16 +1848,29 @@ export function useEscrowApp(): UseEscrowAppReturn {
           throw new Error("Connect the Seller Preprod wallet to trigger Auto-Release.");
         }
         const { escrow } = createLiveEscrowClient(walletState.wallet);
-        const { built } = await escrow.autoRelease(deal.parsedUtxo);
+        const { built } = await escrow.autoRelease(deal.parsedUtxo, {
+          midnightAttestation: kycResult?.attestation,
+        });
         await built.sign();
         await built.submit();
+
+        if (deal.privateVault && kycResult?.newlyProved) {
+          persistVault(dealId, {
+            ...deal.privateVault,
+            attestations: [...deal.privateVault.attestations, kycResult.attestation],
+            ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
+          });
+        }
 
         pushActivity({
           kind: "success",
           title: "Auto-Release submitted on Preprod",
-          detail: "Inspection window expired; funds released to Seller.",
+          detail: deal.datum.requireMidnightKyc
+            ? "Inspection window expired; funds released with Midnight KYC attestation (actionCode=1)."
+            : "Inspection window expired; funds released to Seller.",
           txHash: built.txHash,
           isLiveTx: true,
+          midnightProofStatus: kycResult?.attestation.proofStatus,
         });
         void refreshLiveState();
       } catch (error) {
@@ -1582,16 +1884,37 @@ export function useEscrowApp(): UseEscrowAppReturn {
         setBusyAction(null);
       }
     },
-    [appMode, approveFinal, approveMilestone, createLiveEscrowClient, findDeal, pushActivity, refreshLiveState, walletState],
+    [
+      appMode,
+      buildFreshKycAttestation,
+      createLiveEscrowClient,
+      deploymentState.defaults,
+      findDeal,
+      getActiveEngine,
+      persistVault,
+      pushActivity,
+      refreshLiveState,
+      walletState,
+    ],
   );
 
   const encryptAndCommitEvidence = useCallback(
     async (
       deal: UnifiedDeal,
       submittedBy: "buyer" | "seller",
-      payload: { readonly summary: string; readonly narrative: string; readonly attachmentName?: string },
+      payload: {
+        readonly summary: string;
+        readonly narrative: string;
+        readonly attachmentName?: string;
+      },
     ) => {
+      const engine = getActiveEngine();
       const keys = deal.privateVault?.viewingKeys ?? deriveDealViewingKeys(deal.dealId).record;
+      const partySecrets =
+        deal.privateVault?.partySecrets ?? deriveDealPartySecrets(deal.dealId);
+      const partySecretHex =
+        submittedBy === "seller" ? partySecrets.sellerSecretHex : partySecrets.buyerSecretHex;
+
       const evidence: DisputeEvidencePayload = {
         dealId: deal.dealId,
         submittedBy,
@@ -1611,24 +1934,30 @@ export function useEscrowApp(): UseEscrowAppReturn {
         submittedAtIso: new Date().toISOString(),
       };
 
-      // Seal strictly to the Arbiter viewing key to prove selective disclosure!
-      return engineRef.current.submitDisputeEvidence({
+      // Seal strictly to the Arbiter viewing key and authenticate via the submitting party's secret.
+      return engine.submitDisputeEvidence({
         dealId: deal.dealId,
         evidence,
         viewingKeys: [{ role: "arbiter", viewingKeyHex: keys.arbiter }],
+        partySecretHex,
         createdAtIso: evidence.submittedAtIso,
       });
     },
-    [],
+    [getActiveEngine],
   );
 
   const raiseDispute = useCallback(
     async (
       dealId: string,
-      payload: { readonly summary: string; readonly narrative: string; readonly attachmentName?: string },
+      payload: {
+        readonly summary: string;
+        readonly narrative: string;
+        readonly attachmentName?: string;
+      },
     ) => {
       setBusyAction(`dispute:${dealId}`);
       try {
+        const engine = getActiveEngine();
         const deal = findDeal(dealId);
         const submittedBy: "buyer" | "seller" =
           appMode === "demo"
@@ -1639,6 +1968,9 @@ export function useEscrowApp(): UseEscrowAppReturn {
                 credentialsEqual(walletState.credential, deal.datum.seller)
               ? "seller"
               : "buyer";
+
+        const wasDelivered =
+          deal.datum.status.kind === "Funded" && deal.datum.status.deliveredAt !== null;
 
         let evidenceRootHex = blake2b256Hex(
           utf8ToBytes(`evidence:${dealId}:${payload.summary}:${payload.narrative}`),
@@ -1666,6 +1998,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
                     kind: "Disputed",
                     disputedAt: now,
                     raisedByBuyer: submittedBy === "buyer",
+                    wasDelivered,
                     evidenceRoot: evidenceRootHex,
                   },
                 },
@@ -1675,7 +2008,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
                       evidenceEnvelopes: evidenceResult
                         ? [...item.privateVault.evidenceEnvelopes, evidenceResult.envelope]
                         : item.privateVault.evidenceEnvelopes,
-                      ledgerSnapshot: engineRef.current.getDealLedgerSnapshot(dealId),
+                      ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
                     }
                   : null,
               };
@@ -1685,8 +2018,10 @@ export function useEscrowApp(): UseEscrowAppReturn {
           setActiveTab("dispute");
           pushActivity({
             kind: "info",
-            title: "Dispute raised — encrypted evidence sealed for Arbiter",
-            detail: "32-byte evidence_root anchored on Cardano; narrative encrypted via AES-256-GCM.",
+            title: "Dispute raised and evidence sealed for Arbiter",
+            detail: wasDelivered
+              ? "Post-delivery dispute (wasDelivered=true): arbiter-timeout fallback is a 50/50 split."
+              : "Pre-delivery dispute (wasDelivered=false): arbiter-timeout fallback refunds 100% to Buyer.",
             txHash,
             isLiveTx: false,
             midnightProofStatus: evidenceResult?.proofStatus,
@@ -1708,7 +2043,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
           persistVault(dealId, {
             ...deal.privateVault,
             evidenceEnvelopes: [...deal.privateVault.evidenceEnvelopes, evidenceResult.envelope],
-            ledgerSnapshot: engineRef.current.getDealLedgerSnapshot(dealId),
+            ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
           });
         }
         pushActivity({
@@ -1737,6 +2072,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
       demoRole,
       encryptAndCommitEvidence,
       findDeal,
+      getActiveEngine,
       persistVault,
       pushActivity,
       refreshLiveState,
@@ -1747,12 +2083,26 @@ export function useEscrowApp(): UseEscrowAppReturn {
   const submitEvidence = useCallback(
     async (
       dealId: string,
-      payload: { readonly summary: string; readonly narrative: string; readonly attachmentName?: string },
+      payload: {
+        readonly summary: string;
+        readonly narrative: string;
+        readonly attachmentName?: string;
+      },
     ) => {
       setBusyAction(`evidence:${dealId}`);
       try {
+        const engine = getActiveEngine();
         const deal = findDeal(dealId);
-        const submittedBy: "buyer" | "seller" = demoRole === "seller" ? "seller" : "buyer";
+        const submittedBy: "buyer" | "seller" =
+          appMode === "demo"
+            ? demoRole === "seller"
+              ? "seller"
+              : "buyer"
+            : walletState.status === "connected" &&
+                credentialsEqual(walletState.credential, deal.datum.seller)
+              ? "seller"
+              : "buyer";
+
         const evidenceResult = await encryptAndCommitEvidence(deal, submittedBy, payload);
 
         if (appMode === "demo") {
@@ -1773,7 +2123,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
                         ...item.privateVault.evidenceEnvelopes,
                         evidenceResult.envelope,
                       ],
-                      ledgerSnapshot: engineRef.current.getDealLedgerSnapshot(dealId),
+                      ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
                     }
                   : null,
               };
@@ -1783,14 +2133,14 @@ export function useEscrowApp(): UseEscrowAppReturn {
           persistVault(dealId, {
             ...deal.privateVault,
             evidenceEnvelopes: [...deal.privateVault.evidenceEnvelopes, evidenceResult.envelope],
-            ledgerSnapshot: engineRef.current.getDealLedgerSnapshot(dealId),
+            ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
           });
         }
 
         pushActivity({
           kind: "success",
           title: "Encrypted evidence attached via Midnight",
-          detail: `Sealed with AES-256-GCM strictly for Arbiter viewing key (root ${evidenceResult.evidenceRootHex.slice(0, 12)}…).`,
+          detail: `Party secret authenticated; sealed with AES-256-GCM for Arbiter (root ${evidenceResult.evidenceRootHex.slice(0, 12)}…).`,
           isLiveTx: false,
           midnightProofStatus: evidenceResult.proofStatus,
         });
@@ -1805,7 +2155,16 @@ export function useEscrowApp(): UseEscrowAppReturn {
         setBusyAction(null);
       }
     },
-    [appMode, demoRole, encryptAndCommitEvidence, findDeal, persistVault, pushActivity],
+    [
+      appMode,
+      demoRole,
+      encryptAndCommitEvidence,
+      findDeal,
+      getActiveEngine,
+      persistVault,
+      pushActivity,
+      walletState,
+    ],
   );
 
   const resolveDispute = useCallback(
@@ -1815,6 +2174,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
     ) => {
       setBusyAction(`resolve:${dealId}`);
       try {
+        const engine = getActiveEngine();
         const deal = findDeal(dealId);
         if (deal.datum.status.kind !== "Disputed") {
           throw new Error("Deal must be in Disputed status to commit a verdict.");
@@ -1824,7 +2184,8 @@ export function useEscrowApp(): UseEscrowAppReturn {
           dealId,
           buyerBps: params.buyerBps,
           sellerBps: params.sellerBps,
-          rationale: params.rationale.trim() || "Arbitrator ruling based on sealed Midnight evidence.",
+          rationale:
+            params.rationale.trim() || "Arbitrator ruling based on sealed Midnight evidence.",
           evidenceRootHex: deal.datum.status.evidenceRoot,
           ruledAtIso: new Date().toISOString(),
         };
@@ -1838,7 +2199,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
 
         const split = calcDisputeSplit(
           deal.remainingStablecoin,
-          protocolConfig.protocolFeeBps,
+          deal.datum.protocolFeeBps,
           deal.datum.broker,
           params.buyerBps,
         );
@@ -1858,7 +2219,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
                           ...item.privateVault,
                           verdictRuling: ruling,
                           attestations: [...item.privateVault.attestations, attestation],
-                          ledgerSnapshot: engineRef.current.getDealLedgerSnapshot(dealId),
+                          ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
                         }
                       : null,
                     settledOutcome: {
@@ -1874,7 +2235,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
           pushActivity({
             kind: "success",
             title: "Dispute resolved with Midnight Verdict Attestation",
-            detail: `Action code 3 verified (2-of-3 Ed25519) · Buyer ${formatTokenAmount(split.buyerShare, coin.symbol)} / Seller ${formatTokenAmount(split.sellerNet, coin.symbol)}.`,
+            detail: `Arbiter commitment authenticated; actionCode=3 verified (2-of-3 Ed25519) · Buyer ${formatTokenAmount(split.buyerShare, coin.symbol)} / Seller ${formatTokenAmount(split.sellerNet, coin.symbol)}.`,
             txHash,
             isLiveTx: false,
             midnightProofStatus: attestation.proofStatus,
@@ -1900,14 +2261,14 @@ export function useEscrowApp(): UseEscrowAppReturn {
             ...deal.privateVault,
             verdictRuling: ruling,
             attestations: [...deal.privateVault.attestations, attestation],
-            ledgerSnapshot: engineRef.current.getDealLedgerSnapshot(dealId),
+            ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
           });
         }
 
         pushActivity({
           kind: "success",
           title: "Dispute verdict executed on Preprod",
-          detail: `Midnight Gate withdraw-0 verified actionCode=3 · split settled atomically.`,
+          detail: "Midnight Gate withdraw-0 verified actionCode=3; split settled atomically.",
           txHash: built.txHash,
           isLiveTx: true,
           midnightProofStatus: attestation.proofStatus,
@@ -1930,8 +2291,8 @@ export function useEscrowApp(): UseEscrowAppReturn {
       createLiveEscrowClient,
       deploymentState.defaults,
       findDeal,
+      getActiveEngine,
       persistVault,
-      protocolConfig.protocolFeeBps,
       pushActivity,
       refreshLiveState,
       walletState,
@@ -1948,7 +2309,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
         const deal = findDeal(dealId);
         const split = calcMutualSplit(
           deal.remainingStablecoin,
-          protocolConfig.protocolFeeBps,
+          deal.datum.protocolFeeBps,
           deal.datum.broker,
           params.buyerBps,
         );
@@ -2021,7 +2382,15 @@ export function useEscrowApp(): UseEscrowAppReturn {
         setBusyAction(null);
       }
     },
-    [appMode, createLiveEscrowClient, deploymentState.defaults, findDeal, protocolConfig.protocolFeeBps, pushActivity, refreshLiveState, walletState],
+    [
+      appMode,
+      createLiveEscrowClient,
+      deploymentState.defaults,
+      findDeal,
+      pushActivity,
+      refreshLiveState,
+      walletState,
+    ],
   );
 
   const timeoutRefund = useCallback(
@@ -2043,7 +2412,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
                       kind: "TimeoutRefunded",
                       settledAtMs: Date.now(),
                       txHash,
-                      summary: `Seller missed delivery deadline. Full ${formatTokenAmount(item.remainingStablecoin, coin.symbol)} refunded to Buyer with 0% fee.`,
+                      summary: `Seller missed milestone ${item.datum.currentMilestone + 1} deadline. Full ${formatTokenAmount(item.remainingStablecoin, coin.symbol)} refunded to Buyer with 0% fee.`,
                     },
                   }
                 : item,
@@ -2085,7 +2454,15 @@ export function useEscrowApp(): UseEscrowAppReturn {
         setBusyAction(null);
       }
     },
-    [appMode, createLiveEscrowClient, deploymentState.defaults, findDeal, pushActivity, refreshLiveState, walletState],
+    [
+      appMode,
+      createLiveEscrowClient,
+      deploymentState.defaults,
+      findDeal,
+      pushActivity,
+      refreshLiveState,
+      walletState,
+    ],
   );
 
   const arbiterTimeoutFallback = useCallback(
@@ -2093,9 +2470,26 @@ export function useEscrowApp(): UseEscrowAppReturn {
       setBusyAction(`arbiter-timeout:${dealId}`);
       try {
         const deal = findDeal(dealId);
+        if (deal.datum.status.kind !== "Disputed") {
+          throw new Error("Deal must be in Disputed status to execute Arbiter Timeout Fallback.");
+        }
+
+        const wasDelivered = deal.datum.status.wasDelivered;
+        const buyerBps = wasDelivered ? 5_000 : BPS_DENOMINATOR;
+        const split = calcMutualSplit(
+          deal.remainingStablecoin,
+          deal.datum.protocolFeeBps,
+          deal.datum.broker,
+          buyerBps,
+        );
         const coin = describeStablecoin(deal.datum.stablecoin, deploymentState.defaults);
+
         if (appMode === "demo") {
           const txHash = fakeDemoTxHash(`arbiter-timeout-${dealId}`);
+          const summary = wasDelivered
+            ? `Arbiter liveness timeout elapsed (post-delivery dispute, wasDelivered=true). Fair 50/50 fallback settled: Buyer ${formatTokenAmount(split.buyerShare, coin.symbol)}, Seller ${formatTokenAmount(split.sellerNet, coin.symbol)}, Treasury ${formatTokenAmount(split.protocolFee, coin.symbol)}.`
+            : `Arbiter liveness timeout elapsed (pre-delivery dispute, wasDelivered=false). Full 100% refund of ${formatTokenAmount(split.buyerShare, coin.symbol)} returned to Buyer with 0% fees.`;
+
           setDemoDeals((prev) =>
             prev.map((item) =>
               item.dealId === dealId
@@ -2104,10 +2498,10 @@ export function useEscrowApp(): UseEscrowAppReturn {
                     txHash,
                     remainingStablecoin: 0n,
                     settledOutcome: {
-                      kind: "ArbiterTimeoutRefunded",
+                      kind: "ArbiterTimeoutFallback",
                       settledAtMs: Date.now(),
                       txHash,
-                      summary: `Arbiter liveness timeout elapsed. Safe refund of ${formatTokenAmount(item.remainingStablecoin, coin.symbol)} returned to Buyer.`,
+                      summary,
                     },
                   }
                 : item,
@@ -2115,8 +2509,12 @@ export function useEscrowApp(): UseEscrowAppReturn {
           );
           pushActivity({
             kind: "success",
-            title: "Arbiter Timeout Fallback executed",
-            detail: `Buyer recovered ${formatTokenAmount(deal.remainingStablecoin, coin.symbol)} after dispute timeout.`,
+            title: wasDelivered
+              ? "Arbiter Timeout Fallback (50/50 split)"
+              : "Arbiter Timeout Fallback (100% buyer refund)",
+            detail: wasDelivered
+              ? `Buyer ${formatTokenAmount(split.buyerShare, coin.symbol)} · Seller ${formatTokenAmount(split.sellerNet, coin.symbol)} (post-delivery rule).`
+              : `Buyer recovered 100% (${formatTokenAmount(split.buyerShare, coin.symbol)}) with 0% fees.`,
             txHash,
             isLiveTx: false,
           });
@@ -2124,16 +2522,26 @@ export function useEscrowApp(): UseEscrowAppReturn {
         }
 
         if (walletState.status !== "connected" || !deal.parsedUtxo) {
-          throw new Error("Connect the Buyer Preprod wallet to execute Arbiter Timeout Fallback.");
+          throw new Error(
+            "Connect the Buyer or Seller Preprod wallet to execute Arbiter Timeout Fallback.",
+          );
         }
+        const actor: "buyer" | "seller" = credentialsEqual(
+          walletState.credential,
+          deal.datum.seller,
+        )
+          ? "seller"
+          : "buyer";
         const { escrow } = createLiveEscrowClient(walletState.wallet);
-        const built = await escrow.arbiterTimeoutFallback(deal.parsedUtxo);
+        const built = await escrow.arbiterTimeoutFallback(deal.parsedUtxo, { actor });
         await built.sign();
         await built.submit();
         pushActivity({
           kind: "success",
           title: "Arbiter Timeout Fallback submitted on Preprod",
-          detail: "Liveness safety refund dispatched to Buyer.",
+          detail: wasDelivered
+            ? "Post-delivery 50/50 liveness fallback dispatched."
+            : "Pre-delivery 100% buyer liveness refund dispatched.",
           txHash: built.txHash,
           isLiveTx: true,
         });
@@ -2149,7 +2557,15 @@ export function useEscrowApp(): UseEscrowAppReturn {
         setBusyAction(null);
       }
     },
-    [appMode, createLiveEscrowClient, deploymentState.defaults, findDeal, pushActivity, refreshLiveState, walletState],
+    [
+      appMode,
+      createLiveEscrowClient,
+      deploymentState.defaults,
+      findDeal,
+      pushActivity,
+      refreshLiveState,
+      walletState,
+    ],
   );
 
   const claimHoldback = useCallback(
@@ -2236,7 +2652,15 @@ export function useEscrowApp(): UseEscrowAppReturn {
         setBusyAction(null);
       }
     },
-    [appMode, deploymentState.defaults, holdbacks, pushActivity, refreshLiveState, runtimeSettings.cardano, walletState],
+    [
+      appMode,
+      deploymentState.defaults,
+      holdbacks,
+      pushActivity,
+      refreshLiveState,
+      runtimeSettings.cardano,
+      walletState,
+    ],
   );
 
   const cancelHoldback = useCallback(
@@ -2293,7 +2717,14 @@ export function useEscrowApp(): UseEscrowAppReturn {
         setBusyAction(null);
       }
     },
-    [appMode, holdbacks, pushActivity, refreshLiveState, runtimeSettings.cardano, walletState],
+    [
+      appMode,
+      holdbacks,
+      pushActivity,
+      refreshLiveState,
+      runtimeSettings.cardano,
+      walletState,
+    ],
   );
 
   return {

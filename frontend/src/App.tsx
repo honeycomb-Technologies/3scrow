@@ -15,6 +15,7 @@ import { Header } from "./components/Header.js";
 import { ObserverCompare } from "./components/ObserverCompare.js";
 import { ProviderModal } from "./components/ProviderModal.js";
 import { cardanoscanTxUrl, shortenHex } from "./lib/fees.js";
+import { PROOF_STATUS_METADATA } from "./lib/midnight-store.js";
 import { useEscrowApp } from "./lib/useEscrowApp.js";
 
 export function App() {
@@ -186,8 +187,11 @@ export function App() {
                           </span>
                         ))}
                       {entry.midnightProofStatus && (
-                        <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 text-indigo-200">
-                          {entry.midnightProofStatus}
+                        <span
+                          title={PROOF_STATUS_METADATA[entry.midnightProofStatus].description}
+                          className={`rounded border px-1.5 py-0.5 ${PROOF_STATUS_METADATA[entry.midnightProofStatus].badgeClasses}`}
+                        >
+                          {PROOF_STATUS_METADATA[entry.midnightProofStatus].label}
                         </span>
                       )}
                     </div>
@@ -210,7 +214,7 @@ export function App() {
       <footer className="border-t border-slate-800/70 bg-[#0b1017] py-4">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-4 text-[11px] text-slate-500 sm:px-6">
           <div>
-            3scrow Protocol · Plutus V3 + ContractsLibrary v0.2.0 + Midnight Selective Disclosure
+            3scrow Protocol v0.2.0 · Plutus V3 + ContractsLibrary v0.2.0 + Midnight Depth-4 Merkle Selective Disclosure
           </div>
           <div className="font-mono">
             0.40% On-Chain Fee · CIP-33 Reference Scripts · Zero-PII ZK-KYC

@@ -52,6 +52,92 @@ export function FaucetBar(props: FaucetBarProps) {
   const isMinting = props.busyAction === "faucet";
   const isLiveDeployed = props.deploymentState.status === "loaded";
 
+  const registryRows = [
+    {
+      key: "tusdcx",
+      label: "tUSDCx Faucet Policy (6 dec)",
+      value: props.deploymentState.defaults.testUsdcx.policyId,
+      href: cardanoscanPolicyUrl(props.deploymentState.defaults.testUsdcx.policyId),
+    },
+    {
+      key: "usdcx",
+      label: "Official Preprod USDCx Policy (6 dec)",
+      value: props.deploymentState.defaults.officialUsdcx.policyId,
+      href: cardanoscanPolicyUrl(props.deploymentState.defaults.officialUsdcx.policyId),
+    },
+    {
+      key: "vesting",
+      label: "ContractsLibrary Linear Vesting Address",
+      value:
+        props.deploymentState.status === "loaded"
+          ? props.deploymentState.deployment.vesting.address
+          : props.deploymentState.defaults.vesting.address,
+      href: cardanoscanAddressUrl(
+        props.deploymentState.status === "loaded"
+          ? props.deploymentState.deployment.vesting.address
+          : props.deploymentState.defaults.vesting.address,
+      ),
+    },
+    ...(props.deploymentState.status === "loaded"
+      ? [
+          {
+            key: "vault",
+            label: "Escrow Vault Plutus V3 Address",
+            value: props.deploymentState.deployment.escrowVault.address,
+            href: cardanoscanAddressUrl(props.deploymentState.deployment.escrowVault.address),
+          },
+          {
+            key: "settings",
+            label: "ProtocolSettings Reference UTxO Address",
+            value: props.deploymentState.deployment.settings.address,
+            href: cardanoscanAddressUrl(props.deploymentState.deployment.settings.address),
+          },
+          {
+            key: "gate",
+            label: "Midnight Gate Withdraw-0 Reward Address",
+            value: props.deploymentState.deployment.midnightGate.rewardAddress,
+            href: cardanoscanAddressUrl(
+              props.deploymentState.deployment.midnightGate.rewardAddress,
+            ),
+          },
+          ...(props.deploymentState.deployment.multisigArbiter
+            ? [
+                {
+                  key: "multisig-arbiter",
+                  label: `Multisig Arbiter Script Hash (${props.deploymentState.deployment.multisigArbiter.threshold}-of-${props.deploymentState.deployment.multisigArbiter.members.length})`,
+                  value: props.deploymentState.deployment.multisigArbiter.scriptHash,
+                  href: cardanoscanAddressUrl(
+                    props.deploymentState.deployment.multisigArbiter.rewardAddress,
+                  ),
+                },
+              ]
+            : []),
+          {
+            key: "fee-collector",
+            label: "Spendable Fee Collector Address",
+            value: props.deploymentState.deployment.feeCollectorAddress,
+            href: cardanoscanAddressUrl(props.deploymentState.deployment.feeCollectorAddress),
+          },
+          {
+            key: "treasury-wallet",
+            label: `SmartWallet Treasury (${props.deploymentState.deployment.treasuryWallet.threshold}-of-${props.deploymentState.deployment.treasuryWallet.members.length})`,
+            value: props.deploymentState.deployment.treasuryWallet.walletAddress,
+            href: cardanoscanAddressUrl(
+              props.deploymentState.deployment.treasuryWallet.walletAddress,
+            ),
+          },
+          {
+            key: "ref-holder",
+            label: "CIP-33 Reference Script Holder Address",
+            value: props.deploymentState.deployment.refScriptHolderAddress,
+            href: cardanoscanAddressUrl(
+              props.deploymentState.deployment.refScriptHolderAddress,
+            ),
+          },
+        ]
+      : []),
+  ];
+
   return (
     <section className="border-b border-slate-800/80 bg-[#0c1118]">
       <div className="mx-auto max-w-7xl px-4 py-3 sm:px-6">
@@ -132,8 +218,7 @@ export function FaucetBar(props: FaucetBarProps) {
               </span>
               <span className="text-slate-700">·</span>
               <span>
-                Allowlist:{" "}
-                <strong className="text-emerald-300">tUSDCx, USDCx</strong>
+                Allowlist: <strong className="text-emerald-300">tUSDCx, USDCx</strong>
               </span>
             </div>
 
@@ -171,7 +256,7 @@ export function FaucetBar(props: FaucetBarProps) {
                 Cardano Preprod Script &amp; Stablecoin Registry
               </div>
               {props.deploymentState.status === "loaded" ? (
-                <div className="flex items-center gap-2 text-[11px] text-emerald-300">
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-emerald-300">
                   <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                   Synced from <code>{props.deploymentState.sourceUrl}</code>
                   {props.deploymentState.deployment.escrowVault.referenceScriptUtxo && (
@@ -188,71 +273,13 @@ export function FaucetBar(props: FaucetBarProps) {
             </div>
 
             <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-              {[
-                {
-                  key: "tusdcx",
-                  label: "tUSDCx Faucet Policy (6 dec)",
-                  value: props.deploymentState.defaults.testUsdcx.policyId,
-                  href: cardanoscanPolicyUrl(props.deploymentState.defaults.testUsdcx.policyId),
-                },
-                {
-                  key: "usdcx",
-                  label: "Official Preprod USDCx Policy (6 dec)",
-                  value: props.deploymentState.defaults.officialUsdcx.policyId,
-                  href: cardanoscanPolicyUrl(
-                    props.deploymentState.defaults.officialUsdcx.policyId,
-                  ),
-                },
-                {
-                  key: "vesting",
-                  label: "ContractsLibrary Linear Vesting Address",
-                  value:
-                    props.deploymentState.status === "loaded"
-                      ? props.deploymentState.deployment.vesting.address
-                      : props.deploymentState.defaults.vesting.address,
-                  href: cardanoscanAddressUrl(
-                    props.deploymentState.status === "loaded"
-                      ? props.deploymentState.deployment.vesting.address
-                      : props.deploymentState.defaults.vesting.address,
-                  ),
-                },
-                ...(props.deploymentState.status === "loaded"
-                  ? [
-                      {
-                        key: "vault",
-                        label: "Escrow Vault Plutus V3 Address",
-                        value: props.deploymentState.deployment.escrowVault.address,
-                        href: cardanoscanAddressUrl(
-                          props.deploymentState.deployment.escrowVault.address,
-                        ),
-                      },
-                      {
-                        key: "settings",
-                        label: "ProtocolSettings Reference UTxO Address",
-                        value: props.deploymentState.deployment.settings.address,
-                        href: cardanoscanAddressUrl(
-                          props.deploymentState.deployment.settings.address,
-                        ),
-                      },
-                      {
-                        key: "gate",
-                        label: "Midnight Gate Withdraw-0 Reward Address",
-                        value: props.deploymentState.deployment.midnightGate.rewardAddress,
-                        href: cardanoscanAddressUrl(
-                          props.deploymentState.deployment.midnightGate.rewardAddress,
-                        ),
-                      },
-                    ]
-                  : []),
-              ].map((row) => (
+              {registryRows.map((row) => (
                 <div
                   key={row.key}
                   className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-[#0f151e] px-3 py-2"
                 >
                   <div className="min-w-0">
-                    <div className="text-[11px] font-medium text-slate-400">
-                      {row.label}
-                    </div>
+                    <div className="text-[11px] font-medium text-slate-400">{row.label}</div>
                     <div className="truncate font-mono text-xs text-slate-200">
                       {shortenHex(row.value, 18, 12)}
                     </div>

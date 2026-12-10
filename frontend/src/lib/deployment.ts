@@ -5,6 +5,7 @@ import {
   getTestStablecoinInfo,
   getVestingScriptInfo,
   hasBundledBlueprint,
+  type MultisigArbiterDeploymentRecord,
   OFFICIAL_MAINNET_USDCX,
   OFFICIAL_MAINNET_USDM,
   OFFICIAL_PREPROD_USDCX,
@@ -83,7 +84,11 @@ function isNonEmptyString(value: unknown): value is string {
 function parseSeedUtxo(raw: unknown): SeedUtxo | null {
   if (!isRecord(raw)) return null;
   if (!isNonEmptyString(raw.txHash)) return null;
-  if (typeof raw.outputIndex !== "number" || !Number.isInteger(raw.outputIndex) || raw.outputIndex < 0) {
+  if (
+    typeof raw.outputIndex !== "number" ||
+    !Number.isInteger(raw.outputIndex) ||
+    raw.outputIndex < 0
+  ) {
     return null;
   }
   return { txHash: raw.txHash, outputIndex: raw.outputIndex };
@@ -141,8 +146,43 @@ function parseSmartWalletRecord(raw: unknown): SmartWalletDeploymentRecord | nul
   };
 }
 
+function parseMultisigArbiterRecord(raw: unknown): MultisigArbiterDeploymentRecord | null {
+  if (!isRecord(raw)) return null;
+  if (
+    !Array.isArray(raw.members) ||
+    raw.members.length === 0 ||
+    !raw.members.every(isNonEmptyString) ||
+    typeof raw.threshold !== "number" ||
+    !Number.isInteger(raw.threshold) ||
+    raw.threshold < 1 ||
+    raw.threshold > raw.members.length ||
+    (raw.networkId !== 0 && raw.networkId !== 1) ||
+    !isNonEmptyString(raw.scriptHash) ||
+    !isNonEmptyString(raw.rewardAddress) ||
+    typeof raw.registered !== "boolean"
+  ) {
+    return null;
+  }
+  const referenceScriptUtxo =
+    raw.referenceScriptUtxo !== undefined
+      ? parseSeedUtxo(raw.referenceScriptUtxo)
+      : undefined;
+  if (raw.referenceScriptUtxo !== undefined && referenceScriptUtxo === null) {
+    return null;
+  }
+  return {
+    members: [...raw.members],
+    threshold: raw.threshold,
+    networkId: raw.networkId,
+    scriptHash: raw.scriptHash,
+    rewardAddress: raw.rewardAddress,
+    registered: raw.registered,
+    ...(referenceScriptUtxo ? { referenceScriptUtxo } : {}),
+  };
+}
+
 /**
- * Validate a raw JSON payload against the canonical `EscrowDeployment` manifest schema.
+ * Validate a raw JSON payload against the canonical v0.2.0 `EscrowDeployment` schema.
  * Returns `null` for placeholder manifests (`{ deployed: false }`) or incomplete deployments.
  */
 export function parseEscrowDeployment(raw: unknown): EscrowDeployment | null {
@@ -220,7 +260,22 @@ export function parseEscrowDeployment(raw: unknown): EscrowDeployment | null {
     return null;
   }
 
+  const multisigArbiter =
+    raw.multisigArbiter !== undefined
+      ? parseMultisigArbiterRecord(raw.multisigArbiter)
+      : undefined;
+  if (raw.multisigArbiter !== undefined && multisigArbiter === null) {
+    return null;
+  }
+
   if (!isNonEmptyString(raw.vesting.scriptHash) || !isNonEmptyString(raw.vesting.address)) {
+    return null;
+  }
+
+  if (
+    !isNonEmptyString(raw.feeCollectorAddress) ||
+    !isNonEmptyString(raw.refScriptHolderAddress)
+  ) {
     return null;
   }
 
@@ -249,11 +304,17 @@ export function parseEscrowDeployment(raw: unknown): EscrowDeployment | null {
     ...(isNonEmptyString(rawTxHashes.midnightGateRegister)
       ? { midnightGateRegister: rawTxHashes.midnightGateRegister }
       : {}),
+    ...(isNonEmptyString(rawTxHashes.multisigArbiterRegister)
+      ? { multisigArbiterRegister: rawTxHashes.multisigArbiterRegister }
+      : {}),
     ...(isNonEmptyString(rawTxHashes.escrowRefScriptDeploy)
       ? { escrowRefScriptDeploy: rawTxHashes.escrowRefScriptDeploy }
       : {}),
     ...(isNonEmptyString(rawTxHashes.midnightGateRefScriptDeploy)
       ? { midnightGateRefScriptDeploy: rawTxHashes.midnightGateRefScriptDeploy }
+      : {}),
+    ...(isNonEmptyString(rawTxHashes.multisigArbiterRefScriptDeploy)
+      ? { multisigArbiterRefScriptDeploy: rawTxHashes.multisigArbiterRefScriptDeploy }
       : {}),
     ...(isNonEmptyString(rawTxHashes.testStablecoinMint)
       ? { testStablecoinMint: rawTxHashes.testStablecoinMint }
@@ -287,10 +348,13 @@ export function parseEscrowDeployment(raw: unknown): EscrowDeployment | null {
       registered: raw.midnightGate.registered,
       ...(gateRef ? { referenceScriptUtxo: gateRef } : {}),
     },
+    ...(multisigArbiter ? { multisigArbiter } : {}),
     vesting: {
       scriptHash: raw.vesting.scriptHash,
       address: raw.vesting.address,
     },
+    feeCollectorAddress: raw.feeCollectorAddress,
+    refScriptHolderAddress: raw.refScriptHolderAddress,
     treasuryWallet,
     ...(arbiterPanel ? { arbiterPanel } : {}),
     stablecoins: {
@@ -324,7 +388,8 @@ export async function loadDeploymentManifest(
     if (deployment === null) {
       return {
         status: "pre-deploy",
-        reason: "Awaiting Preprod deployment sync (copy deployments/preprod.json to frontend/public/preprod.deployment.json)",
+        reason:
+          "Awaiting Preprod deployment sync (copy deployments/preprod.json to frontend/public/preprod.deployment.json)",
         sourceUrl: url,
         defaults,
       };

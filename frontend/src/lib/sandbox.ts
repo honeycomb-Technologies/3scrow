@@ -22,8 +22,9 @@ import type {
   WalletBalances,
 } from "./domain.js";
 import {
-  createDemoKycCredential,
-  DEMO_KYC_ISSUER_ROOT_HEX,
+  buildDealKycRegistry,
+  computeDealPartyCommitments,
+  deriveDealPartySecrets,
   deriveDealViewingKeys,
   hashMilestoneSpec,
 } from "./midnight-store.js";
@@ -49,11 +50,26 @@ export interface DemoParties {
 
 export function getDemoParties(): DemoParties {
   return {
-    buyer: { ...demoPreprodAddress("meridian-acquisitions-buyer"), label: "Meridian Acquisitions LLC" },
-    seller: { ...demoPreprodAddress("apexcloud-labs-seller"), label: "ApexCloud Systems GmbH" },
-    arbiter: { ...demoPreprodAddress("cardano-commercial-panel-arbiter"), label: "3scrow 2-of-3 Arbiter Panel" },
-    broker: { ...demoPreprodAddress("nordic-mna-advisory-broker"), label: "Nordic M&A Advisory" },
-    treasury: { ...demoPreprodAddress("3scrow-protocol-treasury"), label: "3scrow Treasury SmartWallet" },
+    buyer: {
+      ...demoPreprodAddress("meridian-acquisitions-buyer"),
+      label: "Meridian Acquisitions LLC",
+    },
+    seller: {
+      ...demoPreprodAddress("apexcloud-labs-seller"),
+      label: "ApexCloud Systems GmbH",
+    },
+    arbiter: {
+      ...demoPreprodAddress("cardano-commercial-panel-arbiter"),
+      label: "3scrow 2-of-3 Arbiter Panel",
+    },
+    broker: {
+      ...demoPreprodAddress("nordic-mna-advisory-broker"),
+      label: "Nordic M&A Advisory",
+    },
+    treasury: {
+      ...demoPreprodAddress("3scrow-protocol-treasury"),
+      label: "3scrow Fee Collector / Treasury",
+    },
   };
 }
 
@@ -96,30 +112,47 @@ export async function createSeededSandbox(
   defaults: PreDeployDefaults,
 ): Promise<SeededSandboxState> {
   const parties = getDemoParties();
+  const protocolConfig = buildDemoProtocolConfig(defaults, parties);
   const now = Date.now();
   const dayMs = 86_400_000;
 
-  // Deal 1: Enterprise IP & Domain Acquisition — Funded, Milestone 1 released, Milestone 2 Delivered & Inspecting
-  const deal1Id = blake2b256Hex(utf8ToBytes("3scrow-seed-deal-apexcloud-domain-v1"));
+  // Deal 1: Funded, Milestone 1 released, Milestone 2 delivered and in buyer inspection.
+  const deal1Id = blake2b256Hex(utf8ToBytes("3scrow-seed-deal-apexcloud-domain-v2"));
   const deal1Keys = deriveDealViewingKeys(deal1Id);
+  const deal1Secrets = deriveDealPartySecrets(deal1Id);
+  const deal1Commitments = computeDealPartyCommitments(deal1Secrets);
+  const deal1Kyc = buildDealKycRegistry({
+    dealIdHex: deal1Id,
+    partySecrets: deal1Secrets,
+    buyerLabel: parties.buyer.label,
+    sellerLabel: parties.seller.label,
+  });
+
   const deal1Milestones = [
     {
       title: "IP Assignment & Source Code Audit",
-      deliverables: "Signed IP assignment deed, clean SPDX license audit, and private repo snapshot.",
+      deliverables:
+        "Signed IP assignment deed, clean SPDX license audit, and private repo snapshot.",
       acceptanceCriteria: "Zero GPL copyleft conflicts verified by buyer outside counsel.",
       amount: 25_000_000_000n,
+      deadline: now + 7 * dayMs,
     },
     {
       title: "Registrar Transfer (apexcloud.ai) & DNS Cutover",
-      deliverables: "EPP auth transfer confirmation for apexcloud.ai and AWS Route53 zone handover.",
-      acceptanceCriteria: "WHOIS registrant reflects Meridian Acquisitions LLC with zero downtime.",
+      deliverables:
+        "EPP auth transfer confirmation for apexcloud.ai and AWS Route53 zone handover.",
+      acceptanceCriteria:
+        "WHOIS registrant reflects Meridian Acquisitions LLC with zero downtime.",
       amount: 35_000_000_000n,
+      deadline: now + 14 * dayMs,
     },
     {
       title: "30-Day Transition Engineering & Customer Handover",
-      deliverables: "Production runbooks, SOC2 artifacts, and enterprise customer migration sign-off.",
+      deliverables:
+        "Production runbooks, SOC2 artifacts, and enterprise customer migration sign-off.",
       acceptanceCriteria: "All 14 enterprise tenants operating cleanly post-cutover.",
       amount: 25_000_000_000n,
+      deadline: now + 21 * dayMs,
     },
   ];
 
@@ -141,8 +174,10 @@ export async function createSeededSandbox(
       amountBaseUnits: m.amount.toString(),
     })),
     customClauses: {
-      indemnityHoldback: "15% of Milestone 3 settles into ContractsLibrary Linear Vesting over 30 days.",
-      compliancePolicy: "Both parties verified via Midnight ZK-KYC/OFAC nullifiers without disclosing PII on Cardano.",
+      indemnityHoldback:
+        "15% of Milestone 3 settles into ContractsLibrary Linear Vesting over 30 days.",
+      compliancePolicy:
+        "Both parties verified via depth-4 Merkle Midnight ZK-KYC/OFAC nullifiers without disclosing PII on Cardano.",
     },
     createdAtIso: new Date(now - 5 * dayMs).toISOString(),
   };
@@ -151,20 +186,23 @@ export async function createSeededSandbox(
     dealId: deal1Id,
     terms: deal1Terms,
     viewingKeys: deal1Keys.list,
+    buyerCommitHex: deal1Commitments.buyerCommitHex,
+    sellerCommitHex: deal1Commitments.sellerCommitHex,
+    arbiterCommitHex: deal1Commitments.arbiterCommitHex,
     createdAtIso: deal1Terms.createdAtIso,
   });
 
   const deal1BuyerKyc = await engine.proveCompliance({
     dealId: deal1Id,
     role: "buyer",
-    issuerRootHex: DEMO_KYC_ISSUER_ROOT_HEX,
-    credential: createDemoKycCredential("buyer", parties.buyer.label),
+    issuerRootHex: deal1Kyc.tree.issuerRootHex,
+    credential: deal1Kyc.buyerCredential,
   });
   const deal1SellerKyc = await engine.proveCompliance({
     dealId: deal1Id,
     role: "seller",
-    issuerRootHex: DEMO_KYC_ISSUER_ROOT_HEX,
-    credential: createDemoKycCredential("seller", parties.seller.label),
+    issuerRootHex: deal1Kyc.tree.issuerRootHex,
+    credential: deal1Kyc.sellerCredential,
   });
 
   const deliveryArtifactDigest = blake2b256Hex(
@@ -174,6 +212,7 @@ export async function createSeededSandbox(
     dealId: deal1Id,
     milestoneIdx: 1,
     artifactDigestHex: deliveryArtifactDigest,
+    sellerSecretHex: deal1Secrets.sellerSecretHex,
   });
 
   const deal1Datum: EscrowDatum = {
@@ -192,16 +231,21 @@ export async function createSeededSandbox(
     milestones: deal1Milestones.map((m, idx) => ({
       amount: m.amount,
       specHash: hashMilestoneSpec(m),
+      deadline: m.deadline,
       released: idx === 0,
     })),
     currentMilestone: 1,
-    deliveryDeadline: now + 10 * dayMs,
     inspectionPeriodMs: 48 * 3_600_000,
     holdbackBps: 1500,
     holdbackDurationMs: 30 * dayMs,
     requireMidnightKyc: true,
     termsHash: deal1Committed.termsCommitmentHex,
     minAdaLovelace: DEFAULT_ESCROW_MIN_ADA,
+    protocolFeeBps: protocolConfig.protocolFeeBps,
+    feeTreasury: protocolConfig.feeTreasury,
+    midnightGate: protocolConfig.midnightGate,
+    disputeTimeoutMs: protocolConfig.disputeTimeoutMs,
+    vestingScriptHash: protocolConfig.vestingScriptHash,
     status: {
       kind: "Funded",
       fundedAt: now - 4 * dayMs,
@@ -214,6 +258,9 @@ export async function createSeededSandbox(
     dealId: deal1Id,
     bundle: deal1Committed.bundle,
     viewingKeys: deal1Keys.record,
+    partySecrets: deal1Secrets,
+    partyCommitments: deal1Commitments,
+    kycMerkle: deal1Kyc.audit,
     evidenceEnvelopes: [],
     verdictRuling: null,
     attestations: [
@@ -224,27 +271,39 @@ export async function createSeededSandbox(
     ledgerSnapshot: engine.getDealLedgerSnapshot(deal1Id),
   };
 
-  // Deal 2: Hardware Manufacturing Batch #402 — Disputed with Arbiter-only AES-256-GCM encrypted evidence
-  const deal2Id = blake2b256Hex(utf8ToBytes("3scrow-seed-deal-hardware-batch-402-v1"));
+  // Deal 2: Post-delivery QA dispute (wasDelivered = true) with Arbiter-only AES-256-GCM evidence.
+  const deal2Id = blake2b256Hex(utf8ToBytes("3scrow-seed-deal-hardware-batch-402-v2"));
   const deal2Keys = deriveDealViewingKeys(deal2Id);
+  const deal2Secrets = deriveDealPartySecrets(deal2Id);
+  const deal2Commitments = computeDealPartyCommitments(deal2Secrets);
+  const deal2Kyc = buildDealKycRegistry({
+    dealIdHex: deal2Id,
+    partySecrets: deal2Secrets,
+    buyerLabel: "Meridian Industrial IoT AG",
+    sellerLabel: "Shenzhen Precision Assemblies Ltd.",
+  });
+
   const deal2Milestones = [
     {
       title: "CNC Enclosure Tooling & Pre-Production Sign-Off",
       deliverables: "ISO-9001 dimensional report and 5 golden engineering samples.",
       acceptanceCriteria: "Tolerance <= 0.05mm across anodized aluminum chassis.",
       amount: 18_000_000_000n,
+      deadline: now + 7 * dayMs,
     },
     {
       title: "Batch #402 Shipment & Bill of Lading (500 Units)",
-      deliverables: "Air freight bill of lading, QA burn-in logs, and customs commercial invoice.",
+      deliverables:
+        "Air freight bill of lading, QA burn-in logs, and customs commercial invoice.",
       acceptanceCriteria: "Defect rate below 1.0% on AQL Level II incoming inspection.",
       amount: 24_000_000_000n,
+      deadline: now + 14 * dayMs,
     },
   ];
 
   const deal2Terms: PrivateDealTerms = {
     dealId: deal2Id,
-    title: "Industrial Sensor Manufacturing — Batch #402 (500 Units)",
+    title: "Industrial Sensor Manufacturing Batch #402 (500 Units)",
     description:
       "Contract manufacturing escrow for 500 ruggedized telemetry gateways with staged tooling and bill-of-lading inspection milestones.",
     ndaText:
@@ -266,20 +325,23 @@ export async function createSeededSandbox(
     dealId: deal2Id,
     terms: deal2Terms,
     viewingKeys: deal2Keys.list,
+    buyerCommitHex: deal2Commitments.buyerCommitHex,
+    sellerCommitHex: deal2Commitments.sellerCommitHex,
+    arbiterCommitHex: deal2Commitments.arbiterCommitHex,
     createdAtIso: deal2Terms.createdAtIso,
   });
 
   const deal2BuyerKyc = await engine.proveCompliance({
     dealId: deal2Id,
     role: "buyer",
-    issuerRootHex: DEMO_KYC_ISSUER_ROOT_HEX,
-    credential: createDemoKycCredential("buyer", "Meridian Industrial IoT AG"),
+    issuerRootHex: deal2Kyc.tree.issuerRootHex,
+    credential: deal2Kyc.buyerCredential,
   });
 
   const deal2EvidencePayload: DisputeEvidencePayload = {
     dealId: deal2Id,
     submittedBy: "buyer",
-    summary: "Incoming AQL QA Inspection Report — 38/500 units failed IP67 seal pressure test",
+    summary: "Incoming AQL QA Inspection Report: 38/500 units failed IP67 seal pressure test",
     narrative:
       "Independent lab SGS conducted AQL Level II inspection upon customs clearance in Rotterdam. 38 of 500 enclosures failed IP67 pressure sealing due to gasket seating variance (7.6% defect rate vs 1.0% contract cap). Buyer requests a 25% purchase price reduction ($6,000 refund) to fund local rework while releasing 75% to Seller.",
     attachmentDigests: [
@@ -297,11 +359,12 @@ export async function createSeededSandbox(
     submittedAtIso: new Date(now - 14 * 3_600_000).toISOString(),
   };
 
-  // Wrap dispute evidence ONLY for Arbiter so Buyer/Seller/Public cannot decrypt another party's sealed evidence envelope.
+  // Wrap dispute evidence strictly for the Arbiter viewing key and authenticate via Buyer party secret.
   const deal2Evidence = await engine.submitDisputeEvidence({
     dealId: deal2Id,
     evidence: deal2EvidencePayload,
     viewingKeys: [{ role: "arbiter", viewingKeyHex: deal2Keys.record.arbiter }],
+    partySecretHex: deal2Secrets.buyerSecretHex,
     createdAtIso: deal2EvidencePayload.submittedAtIso,
   });
 
@@ -321,20 +384,26 @@ export async function createSeededSandbox(
     milestones: deal2Milestones.map((m, idx) => ({
       amount: m.amount,
       specHash: hashMilestoneSpec(m),
+      deadline: m.deadline,
       released: idx === 0,
     })),
     currentMilestone: 1,
-    deliveryDeadline: now + 5 * dayMs,
     inspectionPeriodMs: 72 * 3_600_000,
     holdbackBps: 1000,
     holdbackDurationMs: 14 * dayMs,
     requireMidnightKyc: true,
     termsHash: deal2Committed.termsCommitmentHex,
     minAdaLovelace: DEFAULT_ESCROW_MIN_ADA,
+    protocolFeeBps: protocolConfig.protocolFeeBps,
+    feeTreasury: protocolConfig.feeTreasury,
+    midnightGate: protocolConfig.midnightGate,
+    disputeTimeoutMs: protocolConfig.disputeTimeoutMs,
+    vestingScriptHash: protocolConfig.vestingScriptHash,
     status: {
       kind: "Disputed",
       disputedAt: now - 14 * 3_600_000,
       raisedByBuyer: true,
+      wasDelivered: true,
       evidenceRoot: deal2Evidence.evidenceRootHex,
     },
   };
@@ -343,13 +412,15 @@ export async function createSeededSandbox(
     dealId: deal2Id,
     bundle: deal2Committed.bundle,
     viewingKeys: deal2Keys.record,
+    partySecrets: deal2Secrets,
+    partyCommitments: deal2Commitments,
+    kycMerkle: deal2Kyc.audit,
     evidenceEnvelopes: [deal2Evidence.envelope],
     verdictRuling: null,
     attestations: [deal2BuyerKyc.attestation],
     ledgerSnapshot: engine.getDealLedgerSnapshot(deal2Id),
   };
 
-  // Seed one active ContractsLibrary Linear Vesting Holdback (55% already vested)
   const holdbackDatum = buildHoldbackDatum({
     seller: parties.seller.credential,
     buyer: parties.buyer.credential,

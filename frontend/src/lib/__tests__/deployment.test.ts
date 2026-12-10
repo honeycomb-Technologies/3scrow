@@ -36,10 +36,21 @@ const SAMPLE_LIVE_DEPLOYMENT: EscrowDeployment = {
     registered: true,
     referenceScriptUtxo: { txHash: "9".repeat(64), outputIndex: 0 },
   },
+  multisigArbiter: {
+    members: ["a".repeat(56), "b".repeat(56), "c".repeat(56)],
+    threshold: 2,
+    networkId: 0,
+    scriptHash: "5".repeat(56),
+    rewardAddress: "stake_test17arbiterplaceholder",
+    registered: true,
+    referenceScriptUtxo: { txHash: "4".repeat(64), outputIndex: 0 },
+  },
   vesting: {
     scriptHash: "8".repeat(56),
     address: "addr_test1wvestingplaceholder",
   },
+  feeCollectorAddress: "addr_test1qfeecollectorplaceholder",
+  refScriptHolderAddress: "addr_test1qrefholderplaceholder",
   treasuryWallet: {
     walletSettingsSeedUtxo: { txHash: "7".repeat(64), outputIndex: 0 },
     walletSettingsPolicyId: "6".repeat(56),
@@ -66,6 +77,8 @@ const SAMPLE_LIVE_DEPLOYMENT: EscrowDeployment = {
     protocolSettingsLaunch: "a".repeat(64),
     escrowRefScriptDeploy: "e".repeat(64),
     midnightGateRefScriptDeploy: "9".repeat(64),
+    multisigArbiterRegister: "2".repeat(64),
+    multisigArbiterRefScriptDeploy: "4".repeat(64),
   },
   deployedAtIso: "2026-12-10T15:00:00.000Z",
 };
@@ -77,9 +90,17 @@ describe("Deployment manifest parsing and loading", () => {
     expect(parseEscrowDeployment({ network: "preprod" })).toBeNull();
   });
 
-  it("parses a full Preprod EscrowDeployment including CIP-33 reference scripts", () => {
+  it("parses a full v0.2.0 Preprod EscrowDeployment including feeCollectorAddress, refScriptHolderAddress, and multisigArbiter", () => {
     const parsed = parseEscrowDeployment(SAMPLE_LIVE_DEPLOYMENT);
     expect(parsed).not.toBeNull();
+    expect(parsed?.feeCollectorAddress).toBe("addr_test1qfeecollectorplaceholder");
+    expect(parsed?.refScriptHolderAddress).toBe("addr_test1qrefholderplaceholder");
+    expect(parsed?.multisigArbiter?.scriptHash).toBe("5".repeat(56));
+    expect(parsed?.multisigArbiter?.threshold).toBe(2);
+    expect(parsed?.multisigArbiter?.referenceScriptUtxo).toEqual({
+      txHash: "4".repeat(64),
+      outputIndex: 0,
+    });
     expect(parsed?.escrowVault.referenceScriptUtxo).toEqual({
       txHash: "e".repeat(64),
       outputIndex: 0,
@@ -88,7 +109,31 @@ describe("Deployment manifest parsing and loading", () => {
       txHash: "9".repeat(64),
       outputIndex: 0,
     });
-    expect(parsed?.midnightGate.threshold).toBe(2);
+    expect(parsed?.txHashes.multisigArbiterRegister).toBe("2".repeat(64));
+    expect(parsed?.txHashes.multisigArbiterRefScriptDeploy).toBe("4".repeat(64));
+  });
+
+  it("rejects manifests missing v0.2.0 required addresses or containing malformed multisigArbiter", () => {
+    const withoutFeeCollector = { ...SAMPLE_LIVE_DEPLOYMENT, feeCollectorAddress: "" };
+    expect(parseEscrowDeployment(withoutFeeCollector)).toBeNull();
+
+    const withoutRefHolder = { ...SAMPLE_LIVE_DEPLOYMENT, refScriptHolderAddress: undefined };
+    expect(parseEscrowDeployment(withoutRefHolder)).toBeNull();
+
+    const invalidArbiterThreshold = {
+      ...SAMPLE_LIVE_DEPLOYMENT,
+      multisigArbiter: {
+        ...SAMPLE_LIVE_DEPLOYMENT.multisigArbiter!,
+        threshold: 5,
+      },
+    };
+    expect(parseEscrowDeployment(invalidArbiterThreshold)).toBeNull();
+
+    const withoutOptionalArbiter = { ...SAMPLE_LIVE_DEPLOYMENT };
+    delete withoutOptionalArbiter.multisigArbiter;
+    const parsedWithoutArbiter = parseEscrowDeployment(withoutOptionalArbiter);
+    expect(parsedWithoutArbiter).not.toBeNull();
+    expect(parsedWithoutArbiter?.multisigArbiter).toBeUndefined();
   });
 
   it("loads live manifests and degrades cleanly to pre-deploy on 404 or placeholder JSON", async () => {
@@ -102,6 +147,7 @@ describe("Deployment manifest parsing and loading", () => {
     expect(loaded.status).toBe("loaded");
     if (loaded.status === "loaded") {
       expect(loaded.deployment.escrowVault.address).toBe("addr_test1wvaultplaceholder");
+      expect(loaded.deployment.feeCollectorAddress).toBe("addr_test1qfeecollectorplaceholder");
     }
 
     const placeholderFetch = (async () =>

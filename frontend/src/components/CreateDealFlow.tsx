@@ -1,6 +1,8 @@
 import { useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Calculator,
+  Calendar,
   CheckCircle2,
   EyeOff,
   Handshake,
@@ -22,6 +24,7 @@ import {
   calcFinalSplit,
   compareEscrowComFees,
   formatBps,
+  formatDuration,
   formatTokenAmount,
   formatUsd,
   parseStablecoinUnits,
@@ -37,20 +40,35 @@ export interface CreateDealFlowProps {
   readonly onSubmitDeal: (form: CreateDealFormInput) => Promise<string>;
 }
 
+const DAY_MS = 86_400_000;
+
 const DEFAULT_MILESTONES: readonly MilestoneDraft[] = [
   {
     title: "Escrow Deposit & Asset Audit",
-    deliverables: "Signed asset purchase schedule, clean title certificate, and repository escrow snapshot.",
+    deliverables:
+      "Signed asset purchase schedule, clean title certificate, and repository escrow snapshot.",
     acceptanceCriteria: "Buyer legal counsel confirms clean IP chain-of-title.",
     amountUsd: "15000",
+    deadlineDays: 7,
   },
   {
     title: "Registrar Transfer & Production Cutover",
-    deliverables: "Domain EPP auth transfer confirmation, DNS control, and production credentials.",
+    deliverables:
+      "Domain EPP auth transfer confirmation, DNS control, and production credentials.",
     acceptanceCriteria: "Full administrative control verified by Buyer DevOps.",
     amountUsd: "35000",
+    deadlineDays: 14,
   },
 ];
+
+function formatFutureDate(daysFromNow: number): string {
+  const safeDays = Math.max(1, Math.round(daysFromNow));
+  return new Date(Date.now() + safeDays * DAY_MS).toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+  });
+}
 
 export function CreateDealFlow(props: CreateDealFlowProps) {
   const demoParties = useMemo(() => getDemoParties(), []);
@@ -81,7 +99,6 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
   const [stablecoinSymbol, setStablecoinSymbol] = useState<"tUSDCx" | "USDCx">("tUSDCx");
   const [milestones, setMilestones] = useState<MilestoneDraft[]>([...DEFAULT_MILESTONES]);
 
-  const [deliveryDeadlineDays, setDeliveryDeadlineDays] = useState(14);
   const [inspectionPeriodHours, setInspectionPeriodHours] = useState(48);
   const [enableHoldback, setEnableHoldback] = useState(true);
   const [holdbackBps, setHoldbackBps] = useState(1500);
@@ -105,6 +122,22 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
   );
 
   const finalMilestoneUnits = parsedAmounts[parsedAmounts.length - 1] ?? 0n;
+
+  const deadlineViolation = useMemo((): string | null => {
+    for (let i = 0; i < milestones.length; i += 1) {
+      const current = milestones[i]!;
+      if (!Number.isFinite(current.deadlineDays) || current.deadlineDays < 1) {
+        return `Milestone ${i + 1} deadline must be at least +1 day from now.`;
+      }
+      if (i > 0) {
+        const previous = milestones[i - 1]!;
+        if (current.deadlineDays < previous.deadlineDays) {
+          return `Milestone ${i + 1} deadline (+${current.deadlineDays}d) must be >= Milestone ${i} deadline (+${previous.deadlineDays}d).`;
+        }
+      }
+    }
+    return null;
+  }, [milestones]);
 
   const feeComparison = useMemo(
     () => compareEscrowComFees(totalUnits, props.protocolConfig.protocolFeeBps),
@@ -153,15 +186,19 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
 
   const addMilestone = () => {
     if (milestones.length >= 10) return;
-    setMilestones((prev) => [
-      ...prev,
-      {
-        title: `Milestone ${prev.length + 1}`,
-        deliverables: "Post-delivery verification & production sign-off.",
-        acceptanceCriteria: "Buyer acceptance within inspection window.",
-        amountUsd: "10000",
-      },
-    ]);
+    setMilestones((prev) => {
+      const lastDays = prev[prev.length - 1]?.deadlineDays ?? 0;
+      return [
+        ...prev,
+        {
+          title: `Milestone ${prev.length + 1}`,
+          deliverables: "Post-delivery verification & production sign-off.",
+          acceptanceCriteria: "Buyer acceptance within inspection window.",
+          amountUsd: "10000",
+          deadlineDays: lastDays + 7,
+        },
+      ];
+    });
   };
 
   const removeMilestone = (index: number) => {
@@ -185,6 +222,10 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
     }
     if (totalUnits <= 0n) {
       setFormError("Enter a positive stablecoin amount for each milestone.");
+      return;
+    }
+    if (deadlineViolation) {
+      setFormError(deadlineViolation);
       return;
     }
     if (props.appMode === "live" && (!sellerAddress.trim() || !arbiterAddress.trim())) {
@@ -211,7 +252,6 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
         brokerFeeBps,
         stablecoinSymbol,
         milestones,
-        deliveryDeadlineDays,
         inspectionPeriodHours,
         enableHoldback,
         holdbackBps,
@@ -227,14 +267,13 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
 
   return (
     <form onSubmit={handleSubmit} className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-      {/* Left 7 Columns: Deal Configuration Wizard */}
       <div className="space-y-5 lg:col-span-7">
         <div>
           <h1 className="text-lg font-semibold tracking-tight text-slate-50">
             Create Non-Custodial Escrow Deal
           </h1>
           <p className="text-xs text-slate-400">
-            Confidential NDA &amp; terms encrypt client-side via Midnight AES-256-GCM; Cardano receives only a 32-byte Blake2b commitment.
+            Confidential NDA &amp; terms encrypt client-side via Midnight AES-256-GCM; Cardano receives only 32-byte commitments and per-milestone deadlines.
           </p>
         </div>
 
@@ -364,7 +403,7 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
 
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-300">
-                Arbiter / SmartWallet Panel Address
+                Arbiter / Multisig Panel Address
               </label>
               <input
                 type="text"
@@ -428,12 +467,17 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
           </div>
         </section>
 
-        {/* Section 3: Stablecoin & Milestones */}
+        {/* Section 3: Stablecoin & Per-Milestone Deadlines */}
         <section className="space-y-4 rounded-2xl border border-slate-800/90 bg-[#0f151e] p-5">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-              3. Stablecoin &amp; Milestone Schedule
-            </h2>
+            <div>
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+                3. Stablecoin &amp; Milestone Schedule (Per-Milestone Deadlines)
+              </h2>
+              <p className="mt-0.5 text-[11px] text-slate-400">
+                Each milestone carries its own monotonic delivery deadline on-chain (m[i] &gt;= m[i-1]).
+              </p>
+            </div>
             <div className="inline-flex rounded-lg border border-slate-800 bg-[#090d12] p-0.5 text-xs">
               {(["tUSDCx", "USDCx"] as const).map((symbol) => (
                 <button
@@ -455,12 +499,16 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
           <div className="space-y-3">
             {milestones.map((m, idx) => {
               const specHash = hashMilestoneSpec(m);
+              const prevDays = idx > 0 ? milestones[idx - 1]!.deadlineDays : 1;
+              const isNonMonotonic = idx > 0 && m.deadlineDays < prevDays;
               return (
                 <div
                   key={`draft-m-${idx}`}
-                  className="space-y-2.5 rounded-xl border border-slate-800 bg-[#0b1017] p-3.5"
+                  className={`space-y-2.5 rounded-xl border bg-[#0b1017] p-3.5 ${
+                    isNonMonotonic ? "border-amber-500/50" : "border-slate-800"
+                  }`}
                 >
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-slate-200">
                       Milestone {idx + 1}
                       {idx === milestones.length - 1 && (
@@ -486,15 +534,15 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
                     <input
                       type="text"
                       value={m.title}
                       onChange={(e) => updateMilestone(idx, { title: e.target.value })}
                       placeholder="Milestone title"
-                      className="rounded-lg border border-slate-700 bg-[#090d12] px-3 py-1.5 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none sm:col-span-2"
+                      className="rounded-lg border border-slate-700 bg-[#090d12] px-3 py-1.5 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none sm:col-span-6"
                     />
-                    <div className="relative">
+                    <div className="relative sm:col-span-3">
                       <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 font-mono text-xs text-slate-500">
                         $
                       </span>
@@ -504,9 +552,44 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
                         value={m.amountUsd}
                         onChange={(e) => updateMilestone(idx, { amountUsd: e.target.value })}
                         placeholder="10000"
+                        aria-label={`Milestone ${idx + 1} amount USD`}
                         className="w-full rounded-lg border border-slate-700 bg-[#090d12] py-1.5 pl-6 pr-3 font-mono text-xs tabular-nums text-emerald-200 focus:border-emerald-500 focus:outline-none"
                       />
                     </div>
+                    <div className="relative sm:col-span-3">
+                      <Calendar className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+                      <input
+                        type="number"
+                        min={idx > 0 ? prevDays : 1}
+                        max={365}
+                        value={m.deadlineDays}
+                        onChange={(e) =>
+                          updateMilestone(idx, {
+                            deadlineDays: Math.max(1, Number(e.target.value) || 1),
+                          })
+                        }
+                        aria-label={`Milestone ${idx + 1} deadline in days`}
+                        className="w-full rounded-lg border border-slate-700 bg-[#090d12] py-1.5 pl-8 pr-8 font-mono text-xs tabular-nums text-slate-100 focus:border-emerald-500 focus:outline-none"
+                      />
+                      <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 font-mono text-[10px] text-slate-500">
+                        days
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <span className="text-slate-500">
+                      Delivery due{" "}
+                      <span className="font-mono text-slate-300">
+                        +{m.deadlineDays}d ({formatFutureDate(m.deadlineDays)})
+                      </span>
+                    </span>
+                    {isNonMonotonic && (
+                      <span className="inline-flex items-center gap-1 text-amber-300">
+                        <AlertTriangle className="h-3 w-3" />
+                        Must be &gt;= +{prevDays}d
+                      </span>
+                    )}
                   </div>
 
                   <input
@@ -536,23 +619,10 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
         {/* Section 4: Timing, Linear Vesting Holdback & Midnight ZK-KYC */}
         <section className="space-y-4 rounded-2xl border border-slate-800/90 bg-[#0f151e] p-5">
           <h2 className="border-b border-slate-800 pb-3 text-xs font-semibold uppercase tracking-wider text-slate-200">
-            4. Settlement Timing, Holdback &amp; Compliance Gate
+            4. Inspection Window, Holdback &amp; Compliance Gate
           </h2>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-300">
-                Delivery Deadline (days from now)
-              </label>
-              <input
-                type="number"
-                min={1}
-                max={365}
-                value={deliveryDeadlineDays}
-                onChange={(e) => setDeliveryDeadlineDays(Math.max(1, Number(e.target.value) || 1))}
-                className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-2 font-mono text-xs tabular-nums text-slate-100 focus:border-emerald-500 focus:outline-none"
-              />
-            </div>
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-300">
                 Buyer Inspection Window (hours)
@@ -562,9 +632,24 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
                 min={1}
                 max={720}
                 value={inspectionPeriodHours}
-                onChange={(e) => setInspectionPeriodHours(Math.max(1, Number(e.target.value) || 1))}
+                onChange={(e) =>
+                  setInspectionPeriodHours(Math.max(1, Number(e.target.value) || 1))
+                }
                 className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-2 font-mono text-xs tabular-nums text-slate-100 focus:border-emerald-500 focus:outline-none"
               />
+            </div>
+
+            <div className="rounded-lg border border-slate-800 bg-[#090d12] px-3 py-2 text-[11px]">
+              <div className="font-semibold text-slate-300">
+                Snapshotted On-Chain Deal Terms
+              </div>
+              <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[10px] text-slate-400">
+                <span>Fee: {formatBps(props.protocolConfig.protocolFeeBps)}</span>
+                <span>
+                  Dispute Timeout: {formatDuration(props.protocolConfig.disputeTimeoutMs)}
+                </span>
+                <span>Treasury: {shortenHex(props.protocolConfig.feeTreasury, 10, 6)}</span>
+              </div>
             </div>
           </div>
 
@@ -625,10 +710,10 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
             <div>
               <div className="flex items-center gap-1.5 text-xs font-semibold text-indigo-100">
                 <ShieldCheck className="h-4 w-4 text-indigo-400" />
-                Enforce Midnight ZK-KYC / OFAC Compliance Gate
+                Enforce Midnight Depth-4 Merkle ZK-KYC / OFAC Gate
               </div>
               <div className="mt-0.5 text-[11px] text-indigo-200/80">
-                Requires 2-of-3 Midnight withdraw-0 attestations on Fund &amp; Release without exposing counterparty identity on Cardano.
+                Requires 2-of-3 Midnight withdraw-0 attestations on Fund, Approve, and Auto-Release without exposing counterparty PII on Cardano.
               </div>
             </div>
             <input
@@ -644,7 +729,6 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
       {/* Right 5 Columns: Sticky Receipt & Escrow.com Fee Savings Calculator */}
       <div className="space-y-4 lg:col-span-5">
         <div className="sticky top-32 space-y-4">
-          {/* Escrow.com vs 3scrow Fee Savings Calculator */}
           <section className="rounded-2xl border border-emerald-500/30 bg-[#0f151e] p-5">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -706,7 +790,6 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
             </div>
           </section>
 
-          {/* Exact Settlement Breakdown */}
           <section className="rounded-2xl border border-slate-800/90 bg-[#0f151e] p-5">
             <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
               Atomic Settlement Summary
@@ -752,20 +835,21 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
               </div>
               <p className="leading-relaxed">
                 Cardano stores only <code className="text-slate-200">deal_id</code>,{" "}
-                <code className="text-slate-200">terms_hash</code>, and per-milestone{" "}
-                <code className="text-slate-200">spec_hash</code>. NDA prose, legal names, and deliverables remain encrypted under per-party AES-256-GCM viewing keys.
+                <code className="text-slate-200">terms_hash</code>, per-milestone{" "}
+                <code className="text-slate-200">spec_hash</code>, and{" "}
+                <code className="text-slate-200">deadline</code>. NDA prose, legal names, and deliverables remain encrypted under per-party AES-256-GCM viewing keys alongside committed party hashes.
               </p>
             </div>
 
-            {formError && (
+            {(formError || deadlineViolation) && (
               <div className="mt-3 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-200">
-                {formError}
+                {formError ?? deadlineViolation}
               </div>
             )}
 
             <button
               type="submit"
-              disabled={isSubmitting}
+              disabled={isSubmitting || deadlineViolation !== null}
               className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-60"
             >
               {isSubmitting ? (

@@ -3,11 +3,14 @@ import {
   CheckCircle2,
   FileKey2,
   FileLock2,
+  Fingerprint,
+  GitBranch,
   KeyRound,
   Loader2,
   Lock,
   Paperclip,
   Scale,
+  Shield,
   ShieldAlert,
   ShieldCheck,
   Unlock,
@@ -24,10 +27,17 @@ import type { UnifiedDeal } from "../lib/domain.js";
 import {
   BPS_DENOMINATOR,
   calcDisputeSplit,
+  calcMutualSplit,
   formatBps,
+  formatDuration,
+  formatRelativeCountdown,
   formatTokenAmount,
   shortenHex,
 } from "../lib/fees.js";
+import {
+  PROOF_STATUS_METADATA,
+  verifyDealPartyAuthenticity,
+} from "../lib/midnight-store.js";
 
 export interface DisputeRoomProps {
   readonly deals: readonly UnifiedDeal[];
@@ -38,11 +48,19 @@ export interface DisputeRoomProps {
   readonly busyAction: string | null;
   readonly onRaiseDispute: (
     dealId: string,
-    payload: { readonly summary: string; readonly narrative: string; readonly attachmentName?: string },
+    payload: {
+      readonly summary: string;
+      readonly narrative: string;
+      readonly attachmentName?: string;
+    },
   ) => Promise<void>;
   readonly onSubmitEvidence: (
     dealId: string,
-    payload: { readonly summary: string; readonly narrative: string; readonly attachmentName?: string },
+    payload: {
+      readonly summary: string;
+      readonly narrative: string;
+      readonly attachmentName?: string;
+    },
   ) => Promise<void>;
   readonly onResolveDispute: (
     dealId: string,
@@ -94,7 +112,6 @@ export function DisputeRoom(props: DisputeRoomProps) {
 
   const sellerBps = BPS_DENOMINATOR - buyerBps;
 
-  // Execute REAL AES-256-GCM decryption whenever the deal, evidence list, or active viewing key changes.
   useEffect(() => {
     let active = true;
     const run = async () => {
@@ -145,12 +162,34 @@ export function DisputeRoom(props: DisputeRoomProps) {
   const isDisputed = activeDeal.datum.status.kind === "Disputed" && !activeDeal.settledOutcome;
   const split = calcDisputeSplit(
     activeDeal.remainingStablecoin,
-    props.protocolConfig.protocolFeeBps,
+    activeDeal.datum.protocolFeeBps,
     activeDeal.datum.broker,
     buyerBps,
   );
 
+  const disputeFallback =
+    activeDeal.datum.status.kind === "Disputed"
+      ? {
+          wasDelivered: activeDeal.datum.status.wasDelivered,
+          timeoutAt: activeDeal.datum.status.disputedAt + activeDeal.datum.disputeTimeoutMs,
+          split: calcMutualSplit(
+            activeDeal.remainingStablecoin,
+            activeDeal.datum.protocolFeeBps,
+            activeDeal.datum.broker,
+            activeDeal.datum.status.wasDelivered ? 5_000 : BPS_DENOMINATOR,
+          ),
+        }
+      : null;
+
+  const partyAuth = activeDeal.privateVault
+    ? verifyDealPartyAuthenticity(
+        activeDeal.privateVault.partySecrets,
+        activeDeal.privateVault.partyCommitments,
+      )
+    : null;
+
   const envelopes = activeDeal.privateVault?.evidenceEnvelopes ?? [];
+  const attestations = activeDeal.privateVault?.attestations ?? [];
   const busyEvidence =
     props.busyAction === `evidence:${activeDeal.dealId}` ||
     props.busyAction === `dispute:${activeDeal.dealId}`;
@@ -165,7 +204,7 @@ export function DisputeRoom(props: DisputeRoomProps) {
             Midnight Selective-Disclosure Dispute Room
           </h1>
           <p className="text-xs text-slate-400">
-            Evidence encrypts via AES-256-GCM to the Arbiter viewing key only. Verdicts commit via Midnight (actionCode=3) and settle atomically on Cardano.
+            Evidence encrypts via AES-256-GCM to the Arbiter viewing key and authenticates against Midnight party commitments. Verdicts commit via actionCode=3.
           </p>
         </div>
 
@@ -182,17 +221,107 @@ export function DisputeRoom(props: DisputeRoomProps) {
                 : deal.datum.status.kind === "Disputed"
                   ? "[DISPUTED]"
                   : `[${deal.datum.status.kind.toUpperCase()}]`}{" "}
-              {shortenHex(deal.dealId, 10, 6)} · {formatTokenAmount(deal.datum.totalAmount, describeStablecoin(deal.datum.stablecoin, props.deploymentState.defaults).symbol)}
+              {shortenHex(deal.dealId, 10, 6)} ·{" "}
+              {formatTokenAmount(
+                deal.datum.totalAmount,
+                describeStablecoin(deal.datum.stablecoin, props.deploymentState.defaults).symbol,
+              )}
             </option>
           ))}
         </select>
       </div>
 
+      {/* Cryptographic Authenticity & Depth-4 Merkle KYC Verification Strip */}
+      {activeDeal.privateVault && (
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+          <div className="rounded-xl border border-indigo-500/30 bg-[#0f151e] p-3.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-indigo-100">
+                <GitBranch className="h-3.5 w-3.5 text-indigo-400" />
+                Depth-{activeDeal.privateVault.kycMerkle.depth} Merkle KYC Root Verified
+              </span>
+              <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
+                {activeDeal.privateVault.kycMerkle.leafCount}/
+                {activeDeal.privateVault.kycMerkle.capacity} leaves
+              </span>
+            </div>
+            <div className="mt-2 space-y-1 font-mono text-[10px] text-slate-400">
+              <div className="truncate">
+                issuer_root:{" "}
+                <span className="text-indigo-200">
+                  {shortenHex(activeDeal.privateVault.kycMerkle.issuerRootHex, 14, 10)}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <span
+                  className={
+                    activeDeal.privateVault.ledgerSnapshot.buyerCompliant
+                      ? "text-emerald-300"
+                      : "text-slate-500"
+                  }
+                >
+                  Buyer Leaf #{activeDeal.privateVault.kycMerkle.buyerLeafIndex}:{" "}
+                  {activeDeal.privateVault.ledgerSnapshot.buyerCompliant ? "ZK-OK" : "Pending"}
+                </span>
+                <span>·</span>
+                <span
+                  className={
+                    activeDeal.privateVault.ledgerSnapshot.sellerCompliant
+                      ? "text-emerald-300"
+                      : "text-slate-500"
+                  }
+                >
+                  Seller Leaf #{activeDeal.privateVault.kycMerkle.sellerLeafIndex}:{" "}
+                  {activeDeal.privateVault.ledgerSnapshot.sellerCompliant ? "ZK-OK" : "Pending"}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-emerald-500/30 bg-[#0f151e] p-3.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-100">
+                <Fingerprint className="h-3.5 w-3.5 text-emerald-400" />
+                Party Commitment Authenticity
+              </span>
+              <span
+                className={`rounded-full border px-2 py-0.5 font-mono text-[10px] ${
+                  partyAuth?.allValid
+                    ? "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                    : "border-red-500/35 bg-red-500/15 text-red-300"
+                }`}
+              >
+                {partyAuth?.allValid ? "3/3 Secrets Match Ledger" : "Commitment Mismatch"}
+              </span>
+            </div>
+            <div className="mt-2 grid grid-cols-1 gap-1 font-mono text-[10px] text-slate-400 sm:grid-cols-3">
+              <div className="truncate">
+                Buyer:{" "}
+                <span className="text-slate-200">
+                  {shortenHex(activeDeal.privateVault.partyCommitments.buyerCommitHex, 6, 4)}
+                </span>
+              </div>
+              <div className="truncate">
+                Seller:{" "}
+                <span className="text-slate-200">
+                  {shortenHex(activeDeal.privateVault.partyCommitments.sellerCommitHex, 6, 4)}
+                </span>
+              </div>
+              <div className="truncate">
+                Arbiter:{" "}
+                <span className="text-emerald-300">
+                  {shortenHex(activeDeal.privateVault.partyCommitments.arbiterCommitHex, 6, 4)}
+                </span>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Main Two-Column Dispute Workspace */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Left 7 Columns: Selective-Disclosure Evidence Vault + Viewing Key Proof */}
         <div className="space-y-4 lg:col-span-7">
-          {/* Interactive Viewing Key Switcher */}
           <section className="rounded-2xl border border-indigo-500/30 bg-[#0f151e] p-5">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3.5">
               <div className="flex items-center gap-2">
@@ -247,7 +376,7 @@ export function DisputeRoom(props: DisputeRoomProps) {
 
             {/* Sealed Evidence Envelopes */}
             <div className="mt-4 space-y-3">
-              <div className="flex items-center justify-between text-[11px] font-medium text-slate-400">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-slate-400">
                 <span>Sealed Evidence Envelopes ({envelopes.length})</span>
                 {activeDeal.datum.status.kind === "Disputed" && (
                   <span className="font-mono text-indigo-300">
@@ -286,7 +415,7 @@ export function DisputeRoom(props: DisputeRoomProps) {
                             <>
                               <FileLock2 className="h-4 w-4 text-red-400" />
                               <span className="text-red-300">
-                                Access Denied — Ciphertext Locked ({inspectorRole.toUpperCase()})
+                                Access Denied: Ciphertext Locked ({inspectorRole.toUpperCase()})
                               </span>
                             </>
                           )}
@@ -331,7 +460,8 @@ export function DisputeRoom(props: DisputeRoomProps) {
                       ) : (
                         <div className="mt-3 space-y-2">
                           <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-3 py-2 font-mono text-[11px] text-red-200">
-                            SelectiveDisclosureError: {dec?.errorReason ?? "UNAUTHORIZED_VIEWING_KEY"}
+                            SelectiveDisclosureError:{" "}
+                            {dec?.errorReason ?? "UNAUTHORIZED_VIEWING_KEY"}
                           </div>
                           <div className="break-all rounded-lg border border-slate-800 bg-[#0b1017] p-2.5 font-mono text-[10px] text-slate-500">
                             ciphertext_hex: {env.envelope.ciphertextHex.slice(0, 140)}…
@@ -418,6 +548,47 @@ export function DisputeRoom(props: DisputeRoomProps) {
               </div>
             </section>
           )}
+
+          {/* Recorded Midnight Proof Provenance Log */}
+          {attestations.length > 0 && (
+            <section className="space-y-2.5 rounded-2xl border border-slate-800/90 bg-[#0f151e] p-5">
+              <div className="flex items-center justify-between">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
+                  Midnight Gate Attestations ({attestations.length})
+                </h2>
+                <span className="font-mono text-[10px] text-slate-500">
+                  Truthful Proof Provenance
+                </span>
+              </div>
+              <div className="space-y-2">
+                {attestations.map((att, idx) => {
+                  const statusMeta = PROOF_STATUS_METADATA[att.proofStatus];
+                  return (
+                    <div
+                      key={`${att.messageHashHex}-${idx}`}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#090d12] px-3 py-2 font-mono text-[11px]"
+                    >
+                      <div className="min-w-0">
+                        <span className="text-slate-200">{att.circuitName}</span>
+                        <span className="mx-1.5 text-slate-600">·</span>
+                        <span className="text-slate-400">action={att.actionCode}</span>
+                        <span className="mx-1.5 text-slate-600">·</span>
+                        <span className="text-slate-400">
+                          {att.signatures.length} Ed25519 sigs
+                        </span>
+                      </div>
+                      <span
+                        title={statusMeta.description}
+                        className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${statusMeta.badgeClasses}`}
+                      >
+                        {statusMeta.label}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
         </div>
 
         {/* Right 5 Columns: Arbiter Verdict Terminal (Midnight actionCode=3 -> Cardano ResolveDispute) */}
@@ -434,6 +605,29 @@ export function DisputeRoom(props: DisputeRoomProps) {
                 action_code = 3
               </span>
             </div>
+
+            {disputeFallback && !activeDeal.settledOutcome && (
+              <div className="space-y-1.5 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-[11px] text-amber-100">
+                <div className="flex items-center justify-between gap-2 font-semibold">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Shield className="h-3.5 w-3.5 text-amber-300" />
+                    Arbiter-Timeout Fallback Rule
+                  </span>
+                  <span className="font-mono text-[10px] text-amber-200">
+                    {formatRelativeCountdown(disputeFallback.timeoutAt)}
+                  </span>
+                </div>
+                <div className="font-mono text-[10px] text-amber-200/90">
+                  wasDelivered = {String(disputeFallback.wasDelivered)} · timeout ={" "}
+                  {formatDuration(activeDeal.datum.disputeTimeoutMs)}
+                </div>
+                <p className="leading-relaxed text-amber-100/85">
+                  {disputeFallback.wasDelivered
+                    ? `Post-delivery dispute: if no arbiter verdict lands before timeout, fallback splits remaining vault 50/50 (Buyer ${formatTokenAmount(disputeFallback.split.buyerShare, coin.symbol)}, Seller net ${formatTokenAmount(disputeFallback.split.sellerNet, coin.symbol)}).`
+                    : `Pre-delivery dispute: if no arbiter verdict lands before timeout, fallback returns 100% (${formatTokenAmount(disputeFallback.split.buyerShare, coin.symbol)}) to Buyer with 0% fees.`}
+                </p>
+              </div>
+            )}
 
             {activeDeal.settledOutcome ? (
               <div className="space-y-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-xs">
@@ -453,7 +647,8 @@ export function DisputeRoom(props: DisputeRoomProps) {
               </div>
             ) : !isDisputed ? (
               <div className="rounded-xl border border-slate-800 bg-[#090d12] p-4 text-xs text-slate-400">
-                This deal is currently <strong className="text-slate-200">{activeDeal.datum.status.kind}</strong>. Open a dispute using the panel on the left (or select a disputed deal in the dropdown above) to issue a binding Midnight verdict attestation.
+                This deal is currently{" "}
+                <strong className="text-slate-200">{activeDeal.datum.status.kind}</strong>. Open a dispute using the panel on the left (or select a disputed deal in the dropdown above) to issue a binding Midnight verdict attestation.
               </div>
             ) : (
               <>
@@ -479,15 +674,10 @@ export function DisputeRoom(props: DisputeRoomProps) {
                   />
 
                   <div className="flex justify-between font-mono text-[11px] tabular-nums">
-                    <span className="text-cyan-300">
-                      Buyer: {formatBps(buyerBps)}
-                    </span>
-                    <span className="text-emerald-300">
-                      Seller: {formatBps(sellerBps)}
-                    </span>
+                    <span className="text-cyan-300">Buyer: {formatBps(buyerBps)}</span>
+                    <span className="text-emerald-300">Seller: {formatBps(sellerBps)}</span>
                   </div>
 
-                  {/* Quick split presets */}
                   <div className="grid grid-cols-5 gap-1.5 font-mono text-[11px]">
                     {[0, 2500, 5000, 7500, 10000].map((preset) => (
                       <button
@@ -506,7 +696,7 @@ export function DisputeRoom(props: DisputeRoomProps) {
                   </div>
                 </div>
 
-                {/* Live Exact calcDisputeSplit Payout Breakdown */}
+                {/* Live Exact calcDisputeSplit Payout Breakdown using snapshotted protocolFeeBps */}
                 <div className="space-y-2 rounded-xl border border-slate-800 bg-[#090d12] p-3.5 font-mono text-xs tabular-nums">
                   <div className="font-sans text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                     Exact On-Chain Payout Breakdown
@@ -518,7 +708,9 @@ export function DisputeRoom(props: DisputeRoomProps) {
                     </span>
                   </div>
                   <div className="flex justify-between text-slate-400">
-                    <span>Protocol Treasury ({formatBps(props.protocolConfig.protocolFeeBps)})</span>
+                    <span>
+                      Protocol Treasury ({formatBps(activeDeal.datum.protocolFeeBps)})
+                    </span>
                     <span>{formatTokenAmount(split.protocolFee, coin.symbol)}</span>
                   </div>
                   <div className="flex justify-between text-cyan-300">
@@ -529,7 +721,9 @@ export function DisputeRoom(props: DisputeRoomProps) {
                   </div>
                   {activeDeal.datum.broker && (
                     <div className="flex justify-between text-slate-400">
-                      <span>Broker Fee ({formatBps(activeDeal.datum.broker.feeBps)} of seller share)</span>
+                      <span>
+                        Broker Fee ({formatBps(activeDeal.datum.broker.feeBps)} of seller share)
+                      </span>
                       <span>{formatTokenAmount(split.brokerFee, coin.symbol)}</span>
                     </div>
                   )}

@@ -8,8 +8,8 @@ import {
   Eye,
   FileCheck2,
   Handshake,
-  Lock,
   Loader2,
+  Lock,
   Plus,
   RotateCcw,
   Scale,
@@ -23,8 +23,10 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  BPS_DENOMINATOR,
   calcFinalSplit,
   calcMilestoneSplit,
+  calcMutualSplit,
   credentialsEqual,
   type EscrowConfig,
   requiredRemainder,
@@ -73,7 +75,11 @@ export interface DealDashboardProps {
   readonly onAutoRelease: (dealId: string) => Promise<void>;
   readonly onRaiseDispute: (
     dealId: string,
-    payload: { readonly summary: string; readonly narrative: string; readonly attachmentName?: string },
+    payload: {
+      readonly summary: string;
+      readonly narrative: string;
+      readonly attachmentName?: string;
+    },
   ) => Promise<void>;
   readonly onMutualOverride: (
     dealId: string,
@@ -127,7 +133,9 @@ function getStatusBadge(deal: UnifiedDeal): {
           };
     case "Disputed":
       return {
-        label: "Disputed · Arbitration",
+        label: deal.datum.status.wasDelivered
+          ? "Disputed · Post-Delivery"
+          : "Disputed · Pre-Delivery",
         classes: "border-red-500/40 bg-red-500/15 text-red-300",
       };
     default: {
@@ -152,7 +160,6 @@ export function DealDashboard(props: DealDashboardProps) {
   const [mutualBuyerBps, setMutualBuyerBps] = useState(5000);
   const [decryptedTitles, setDecryptedTitles] = useState<Record<string, string>>({});
 
-  // Decrypt titles locally for deals whose viewing key is held in the browser vault.
   useEffect(() => {
     let active = true;
     const run = async () => {
@@ -211,7 +218,7 @@ export function DealDashboard(props: DealDashboardProps) {
             Escrow Settlement Ledger
           </h1>
           <p className="text-xs text-slate-400">
-            Non-custodial Cardano Plutus V3 state machine paired with Midnight ZK privacy proofs.
+            Non-custodial Cardano Plutus V3 state machine paired with Midnight depth-4 Merkle ZK privacy proofs.
           </p>
         </div>
 
@@ -363,13 +370,13 @@ export function DealDashboard(props: DealDashboardProps) {
                     deal.remainingStablecoin > 0n
                       ? deal.remainingStablecoin
                       : activeMilestone.amount,
-                    props.protocolConfig.protocolFeeBps,
+                    deal.datum.protocolFeeBps,
                     deal.datum.broker,
                     deal.datum.holdbackBps,
                   )
                 : calcMilestoneSplit(
                     activeMilestone.amount,
-                    props.protocolConfig.protocolFeeBps,
+                    deal.datum.protocolFeeBps,
                     deal.datum.broker,
                   )
               : null;
@@ -388,6 +395,20 @@ export function DealDashboard(props: DealDashboardProps) {
             const inspectionEndsAt =
               deal.datum.status.kind === "Funded" && deal.datum.status.deliveredAt !== null
                 ? deal.datum.status.deliveredAt + deal.datum.inspectionPeriodMs
+                : null;
+
+            const disputeFallback =
+              deal.datum.status.kind === "Disputed"
+                ? {
+                    wasDelivered: deal.datum.status.wasDelivered,
+                    timeoutAt: deal.datum.status.disputedAt + deal.datum.disputeTimeoutMs,
+                    split: calcMutualSplit(
+                      deal.remainingStablecoin,
+                      deal.datum.protocolFeeBps,
+                      deal.datum.broker,
+                      deal.datum.status.wasDelivered ? 5_000 : BPS_DENOMINATOR,
+                    ),
+                  }
                 : null;
 
             const busyThis =
@@ -431,13 +452,17 @@ export function DealDashboard(props: DealDashboardProps) {
                       {title}
                     </h2>
 
-                    <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-slate-400">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-slate-400">
                       <span>
-                        Deal ID: <span className="text-slate-200">{shortenHex(deal.dealId, 10, 6)}</span>
+                        Deal ID:{" "}
+                        <span className="text-slate-200">{shortenHex(deal.dealId, 10, 6)}</span>
                       </span>
                       <span className="text-slate-700">·</span>
                       <span>
-                        terms_hash: <span className="text-indigo-300">{shortenHex(deal.datum.termsHash, 10, 6)}</span>
+                        terms_hash:{" "}
+                        <span className="text-indigo-300">
+                          {shortenHex(deal.datum.termsHash, 10, 6)}
+                        </span>
                       </span>
                       {deal.source === "live" && (
                         <>
@@ -539,14 +564,19 @@ export function DealDashboard(props: DealDashboardProps) {
                 <div className="grid grid-cols-1 gap-5 p-5 lg:grid-cols-12">
                   {/* Milestones Breakdown */}
                   <div className="space-y-2.5 lg:col-span-7">
-                    <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                       <span>
                         Milestones ({deal.datum.milestones.filter((m) => m.released).length}/
                         {deal.datum.milestones.length} released)
                       </span>
-                      <span className="font-mono font-normal normal-case text-slate-500">
-                        Deadline: {new Date(deal.datum.deliveryDeadline).toLocaleDateString()} · Inspect:{" "}
-                        {formatDuration(deal.datum.inspectionPeriodMs)}
+                      <span className="font-mono font-normal normal-case text-slate-400">
+                        Active M{deal.datum.currentMilestone + 1} Deadline:{" "}
+                        <span className="text-slate-200">
+                          {activeMilestone
+                            ? new Date(activeMilestone.deadline).toLocaleDateString()
+                            : "N/A"}
+                        </span>{" "}
+                        · Inspect: {formatDuration(deal.datum.inspectionPeriodMs)}
                       </span>
                     </div>
 
@@ -567,7 +597,7 @@ export function DealDashboard(props: DealDashboardProps) {
                                   : "border-slate-800/70 bg-[#0b1017]"
                             }`}
                           >
-                            <div className="flex items-center gap-2.5 min-w-0">
+                            <div className="flex min-w-0 items-center gap-2.5">
                               {milestone.released ? (
                                 <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
                               ) : isActive ? (
@@ -576,7 +606,7 @@ export function DealDashboard(props: DealDashboardProps) {
                                 <Clock className="h-4 w-4 shrink-0 text-slate-600" />
                               )}
                               <div className="min-w-0">
-                                <div className="flex items-center gap-2 text-xs font-medium text-slate-100">
+                                <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-100">
                                   <span>Milestone {idx + 1}</span>
                                   {idx === deal.datum.milestones.length - 1 && (
                                     <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
@@ -588,6 +618,9 @@ export function DealDashboard(props: DealDashboardProps) {
                                       Inspection active
                                     </span>
                                   )}
+                                  <span className="font-mono text-[10px] font-normal text-slate-400">
+                                    Due {new Date(milestone.deadline).toLocaleDateString()}
+                                  </span>
                                 </div>
                                 <div className="truncate font-mono text-[10px] text-slate-500">
                                   spec_hash: {shortenHex(milestone.specHash, 12, 8)}
@@ -603,7 +636,7 @@ export function DealDashboard(props: DealDashboardProps) {
                     </div>
 
                     {inspectionEndsAt && !deal.settledOutcome && (
-                      <div className="flex items-center justify-between rounded-lg border border-cyan-500/25 bg-cyan-500/10 px-3 py-2 text-[11px] text-cyan-200">
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-cyan-500/25 bg-cyan-500/10 px-3 py-2 text-[11px] text-cyan-200">
                         <span className="flex items-center gap-1.5">
                           <Clock className="h-3.5 w-3.5 text-cyan-400" />
                           Delivery Hash anchored:{" "}
@@ -622,10 +655,34 @@ export function DealDashboard(props: DealDashboardProps) {
                         </span>
                       </div>
                     )}
+
+                    {/* Fair Arbiter-Timeout Fallback Rule (wasDelivered-aware) */}
+                    {disputeFallback && !deal.settledOutcome && (
+                      <div className="space-y-1.5 rounded-lg border border-red-500/30 bg-red-500/10 px-3.5 py-2.5 text-[11px] text-red-100">
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+                          <span className="flex items-center gap-1.5">
+                            <Shield className="h-3.5 w-3.5 text-red-300" />
+                            Arbiter Timeout Fallback (
+                            {disputeFallback.wasDelivered
+                              ? "wasDelivered = true -> 50/50 Split"
+                              : "wasDelivered = false -> 100% Buyer Refund"}
+                            )
+                          </span>
+                          <span className="font-mono text-[10px] font-normal text-red-200/90">
+                            {formatRelativeCountdown(disputeFallback.timeoutAt)}
+                          </span>
+                        </div>
+                        <p className="text-red-200/85">
+                          {disputeFallback.wasDelivered
+                            ? `Post-delivery dispute: if Arbiter does not rule within ${formatDuration(deal.datum.disputeTimeoutMs)}, either party can trigger a fair 50/50 fallback (Buyer ${formatTokenAmount(disputeFallback.split.buyerShare, coin.symbol)}, Seller net ${formatTokenAmount(disputeFallback.split.sellerNet, coin.symbol)}).`
+                            : `Pre-delivery dispute: if Arbiter does not rule within ${formatDuration(deal.datum.disputeTimeoutMs)}, either party can trigger a 100% Buyer refund (${formatTokenAmount(disputeFallback.split.buyerShare, coin.symbol)}, 0% fees).`}
+                        </p>
+                      </div>
+                    )}
                   </div>
 
-                  {/* Exact Split / Payout Preview */}
-                  <div className="flex flex-col justify-between rounded-xl border border-slate-800/80 bg-[#0b1017] p-4 lg:col-span-5">
+                  {/* Exact Split / Payout Preview + Snapshotted Deal Terms */}
+                  <div className="flex flex-col justify-between gap-3 rounded-xl border border-slate-800/80 bg-[#0b1017] p-4 lg:col-span-5">
                     {deal.settledOutcome ? (
                       <div className="space-y-2">
                         <div className="flex items-center gap-2 text-xs font-semibold text-emerald-300">
@@ -650,29 +707,41 @@ export function DealDashboard(props: DealDashboardProps) {
                         {milestonePreview && (
                           <div className="space-y-1.5 font-mono text-xs tabular-nums">
                             <div className="flex justify-between text-slate-300">
-                              <span>Protocol Fee ({formatBps(props.protocolConfig.protocolFeeBps)})</span>
-                              <span>{formatTokenAmount(milestonePreview.protocolFee, coin.symbol)}</span>
+                              <span>Protocol Fee ({formatBps(deal.datum.protocolFeeBps)})</span>
+                              <span>
+                                {formatTokenAmount(milestonePreview.protocolFee, coin.symbol)}
+                              </span>
                             </div>
                             {deal.datum.broker && (
                               <div className="flex justify-between text-slate-300">
                                 <span>Broker Split ({formatBps(deal.datum.broker.feeBps)})</span>
-                                <span>{formatTokenAmount(milestonePreview.brokerFee, coin.symbol)}</span>
+                                <span>
+                                  {formatTokenAmount(milestonePreview.brokerFee, coin.symbol)}
+                                </span>
                               </div>
                             )}
                             {"holdbackAmount" in milestonePreview ? (
                               <>
                                 {milestonePreview.holdbackAmount > 0n && (
                                   <div className="flex justify-between text-indigo-300">
-                                    <span>Linear Vesting Holdback ({formatBps(deal.datum.holdbackBps)})</span>
                                     <span>
-                                      {formatTokenAmount(milestonePreview.holdbackAmount, coin.symbol)}
+                                      Linear Vesting Holdback ({formatBps(deal.datum.holdbackBps)})
+                                    </span>
+                                    <span>
+                                      {formatTokenAmount(
+                                        milestonePreview.holdbackAmount,
+                                        coin.symbol,
+                                      )}
                                     </span>
                                   </div>
                                 )}
                                 <div className="flex justify-between border-t border-slate-800 pt-1.5 font-semibold text-emerald-300">
                                   <span>Seller Immediate Net</span>
                                   <span>
-                                    {formatTokenAmount(milestonePreview.immediateSeller, coin.symbol)}
+                                    {formatTokenAmount(
+                                      milestonePreview.immediateSeller,
+                                      coin.symbol,
+                                    )}
                                   </span>
                                 </div>
                               </>
@@ -686,12 +755,38 @@ export function DealDashboard(props: DealDashboardProps) {
                             )}
                           </div>
                         )}
-
-                        <div className="border-t border-slate-800/80 pt-2 text-[11px] text-slate-500">
-                          Every payout carries a Plutus V3 <code className="text-slate-300">PayoutTag</code> inline datum defeating double-satisfaction.
-                        </div>
                       </div>
                     )}
+
+                    {/* Immutable Snapshotted Deal Terms */}
+                    <div className="space-y-1.5 border-t border-slate-800/80 pt-2.5 text-[11px]">
+                      <div className="font-semibold uppercase tracking-wider text-slate-400">
+                        Snapshotted Datum Terms
+                      </div>
+                      <div className="grid grid-cols-2 gap-x-2 gap-y-1 font-mono text-[10px] text-slate-400">
+                        <span>
+                          Fee:{" "}
+                          <strong className="text-slate-200">
+                            {formatBps(deal.datum.protocolFeeBps)}
+                          </strong>
+                        </span>
+                        <span>
+                          Dispute Timeout:{" "}
+                          <strong className="text-slate-200">
+                            {formatDuration(deal.datum.disputeTimeoutMs)}
+                          </strong>
+                        </span>
+                        <span className="col-span-2 truncate">
+                          Fee Treasury:{" "}
+                          <strong className="text-slate-300">
+                            {shortenHex(deal.datum.feeTreasury, 14, 8)}
+                          </strong>
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        Every payout carries a Plutus V3 <code className="text-slate-300">PayoutTag</code> inline datum defeating double-satisfaction.
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -700,14 +795,17 @@ export function DealDashboard(props: DealDashboardProps) {
                   <div className="border-t border-slate-800/80 bg-[#0b1017] px-5 py-3.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-2">
-                        {/* AwaitingFunding actions */}
                         {deal.datum.status.kind === "AwaitingFunding" && (
                           <>
                             <button
                               type="button"
                               onClick={() => void props.onFundDeal(deal.dealId)}
                               disabled={busyThis || !isBuyer}
-                              title={!isBuyer ? "Switch acting role to Buyer (or connect Buyer wallet)" : undefined}
+                              title={
+                                !isBuyer
+                                  ? "Switch acting role to Buyer (or connect Buyer wallet)"
+                                  : undefined
+                              }
                               className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40"
                             >
                               {busyThis ? (
@@ -732,7 +830,6 @@ export function DealDashboard(props: DealDashboardProps) {
                           </>
                         )}
 
-                        {/* Funded actions */}
                         {deal.datum.status.kind === "Funded" && (
                           <>
                             {!isDelivered && (
@@ -746,7 +843,11 @@ export function DealDashboard(props: DealDashboardProps) {
                                   )
                                 }
                                 disabled={busyThis || !isSeller}
-                                title={!isSeller ? "Switch acting role to Seller (or connect Seller wallet)" : undefined}
+                                title={
+                                  !isSeller
+                                    ? "Switch acting role to Seller (or connect Seller wallet)"
+                                    : undefined
+                                }
                                 className="inline-flex items-center gap-1.5 rounded-lg bg-cyan-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-cyan-500 disabled:cursor-not-allowed disabled:opacity-40"
                               >
                                 <Send className="h-3.5 w-3.5" />
@@ -847,7 +948,6 @@ export function DealDashboard(props: DealDashboardProps) {
                           </>
                         )}
 
-                        {/* Disputed actions */}
                         {deal.datum.status.kind === "Disputed" && (
                           <>
                             <button
@@ -880,11 +980,18 @@ export function DealDashboard(props: DealDashboardProps) {
                             <button
                               type="button"
                               onClick={() => void props.onArbiterTimeoutFallback(deal.dealId)}
-                              disabled={busyThis || !isBuyer}
+                              disabled={busyThis || (!isBuyer && !isSeller)}
+                              title={
+                                !isBuyer && !isSeller
+                                  ? "Switch acting role to Buyer or Seller"
+                                  : undefined
+                              }
                               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/40 px-3 py-1.5 text-xs font-medium text-slate-300 transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
                             >
                               <Shield className="h-3.5 w-3.5" />
-                              Arbiter Timeout Refund
+                              {deal.datum.status.wasDelivered
+                                ? "Arbiter Timeout 50/50 Split"
+                                : "Arbiter Timeout Refund (100%)"}
                             </button>
                           </>
                         )}
@@ -908,7 +1015,7 @@ export function DealDashboard(props: DealDashboardProps) {
                       <div className="mt-3 flex flex-col gap-2.5 rounded-xl border border-cyan-500/30 bg-[#090d12] p-3.5 sm:flex-row sm:items-end">
                         <div className="flex-1 space-y-1">
                           <label className="text-[11px] font-medium text-cyan-200">
-                            Private Delivery Artifact / Receipt Note (hashed to 32-byte Midnight commitment)
+                            Private Delivery Artifact / Receipt Note (authenticated with Seller secret)
                           </label>
                           <input
                             type="text"
@@ -1076,8 +1183,7 @@ export function DealDashboard(props: DealDashboardProps) {
                 holdback.currentLockedAmount > remainder
                   ? holdback.currentLockedAmount - remainder
                   : 0n;
-              const pct =
-                asset.total > 0n ? Number((vested * 100n) / asset.total) : 0;
+              const pct = asset.total > 0n ? Number((vested * 100n) / asset.total) : 0;
               const busyHoldback =
                 props.busyAction === `vesting-claim:${holdback.id}` ||
                 props.busyAction === `vesting-cancel:${holdback.id}`;
@@ -1090,7 +1196,8 @@ export function DealDashboard(props: DealDashboardProps) {
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
                       <div className="text-xs font-semibold text-slate-100">
-                        {holdback.dealTitle ?? `Linear Vesting Lock ${shortenHex(holdback.txHash, 10, 6)}`}
+                        {holdback.dealTitle ??
+                          `Linear Vesting Lock ${shortenHex(holdback.txHash, 10, 6)}`}
                       </div>
                       <div className="mt-1 flex flex-wrap items-center gap-3 font-mono text-[11px] text-slate-400">
                         <span>Total: {formatTokenAmount(asset.total, coin.symbol)}</span>
@@ -1136,7 +1243,6 @@ export function DealDashboard(props: DealDashboardProps) {
                     </div>
                   </div>
 
-                  {/* Linear Vesting Progress Bar */}
                   <div className="mt-3 space-y-1.5">
                     <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
                       <div

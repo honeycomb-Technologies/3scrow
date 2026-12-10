@@ -3,6 +3,8 @@ import {
   CheckCircle2,
   Eye,
   EyeOff,
+  Fingerprint,
+  GitBranch,
   Globe,
   KeyRound,
   Lock,
@@ -21,7 +23,11 @@ import {
 
 import { describeStablecoin, type DeploymentLoadState } from "../lib/deployment.js";
 import type { UnifiedDeal } from "../lib/domain.js";
-import { formatBps, formatTokenAmount, shortenHex } from "../lib/fees.js";
+import { formatBps, formatDuration, formatTokenAmount, shortenHex } from "../lib/fees.js";
+import {
+  PROOF_STATUS_METADATA,
+  verifyDealPartyAuthenticity,
+} from "../lib/midnight-store.js";
 
 export interface ObserverCompareProps {
   readonly deals: readonly UnifiedDeal[];
@@ -105,6 +111,12 @@ export function ObserverCompare(props: ObserverCompareProps) {
         activeDeal.privateVault.ledgerSnapshot,
       )
     : null;
+  const partyAuth = activeDeal.privateVault
+    ? verifyDealPartyAuthenticity(
+        activeDeal.privateVault.partySecrets,
+        activeDeal.privateVault.partyCommitments,
+      )
+    : null;
 
   return (
     <div className="space-y-6">
@@ -127,7 +139,12 @@ export function ObserverCompare(props: ObserverCompareProps) {
         >
           {props.deals.map((deal) => (
             <option key={deal.dealId} value={deal.dealId}>
-              {shortenHex(deal.dealId, 10, 6)} · {formatTokenAmount(deal.datum.totalAmount, describeStablecoin(deal.datum.stablecoin, props.deploymentState.defaults).symbol)} ({deal.datum.status.kind})
+              {shortenHex(deal.dealId, 10, 6)} ·{" "}
+              {formatTokenAmount(
+                deal.datum.totalAmount,
+                describeStablecoin(deal.datum.stablecoin, props.deploymentState.defaults).symbol,
+              )}{" "}
+              ({deal.datum.status.kind})
             </option>
           ))}
         </select>
@@ -159,7 +176,7 @@ export function ObserverCompare(props: ObserverCompareProps) {
             {/* On-Chain Plutus V3 EscrowDatum JSON */}
             <div className="space-y-2">
               <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                Inline Plutus V3 EscrowDatum (32-byte Commitments Only)
+                Inline Plutus V3 EscrowDatum (32-byte Commitments &amp; Snapshotted Terms)
               </div>
               <div className="space-y-2 rounded-xl border border-slate-800 bg-[#090d12] p-3.5 font-mono text-[11px]">
                 {[
@@ -182,6 +199,7 @@ export function ObserverCompare(props: ObserverCompareProps) {
                     "ciphertext_hash",
                     publicObserverView?.ciphertextHashHex ?? "Off-chain encrypted",
                   ],
+                  ["fee_treasury (snapshotted)", activeDeal.datum.feeTreasury],
                 ].map(([label, val]) => (
                   <div key={label} className="space-y-0.5">
                     <div className="text-[10px] text-slate-500">{label}</div>
@@ -201,6 +219,16 @@ export function ObserverCompare(props: ObserverCompareProps) {
                     </span>
                   </div>
                   <div>
+                    <span className="text-slate-500">protocol_fee_bps: </span>
+                    <span className="text-slate-200">{activeDeal.datum.protocolFeeBps}</span>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">dispute_timeout: </span>
+                    <span className="text-slate-200">
+                      {formatDuration(activeDeal.datum.disputeTimeoutMs)}
+                    </span>
+                  </div>
+                  <div>
                     <span className="text-slate-500">holdback_bps: </span>
                     <span className="text-slate-200">{activeDeal.datum.holdbackBps}</span>
                   </div>
@@ -210,14 +238,26 @@ export function ObserverCompare(props: ObserverCompareProps) {
                       {String(activeDeal.datum.requireMidnightKyc)}
                     </span>
                   </div>
+                  {activeDeal.datum.status.kind === "Disputed" && (
+                    <div className="col-span-2">
+                      <span className="text-slate-500">was_delivered: </span>
+                      <span className="text-amber-300">
+                        {String(activeDeal.datum.status.wasDelivered)} (
+                        {activeDeal.datum.status.wasDelivered
+                          ? "50/50 arbiter-timeout split"
+                          : "100% buyer arbiter-timeout refund"}
+                        )
+                      </span>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
 
-            {/* Public Milestone Hashes Only */}
+            {/* Public Milestone Hashes & Per-Milestone Deadlines */}
             <div className="space-y-2">
               <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                Milestones on Cardano (Opaque Spec Hashes)
+                Milestones on Cardano (Opaque Spec Hashes &amp; Deadlines)
               </div>
               <div className="space-y-1.5">
                 {activeDeal.datum.milestones.map((m, idx) => (
@@ -225,10 +265,15 @@ export function ObserverCompare(props: ObserverCompareProps) {
                     key={`pub-m-${idx}`}
                     className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-[#090d12] px-3 py-2 font-mono text-[11px]"
                   >
-                    <span className="truncate text-slate-400">
-                      #{idx} · spec_hash:{" "}
-                      <span className="text-slate-300">{shortenHex(m.specHash, 12, 8)}</span>
-                    </span>
+                    <div className="min-w-0">
+                      <div className="truncate text-slate-400">
+                        #{idx} · spec_hash:{" "}
+                        <span className="text-slate-300">{shortenHex(m.specHash, 12, 8)}</span>
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        deadline: {new Date(m.deadline).toLocaleDateString()}
+                      </div>
+                    </div>
                     <span className="shrink-0 text-slate-200">
                       {formatTokenAmount(m.amount, coin.symbol)}
                     </span>
@@ -329,40 +374,92 @@ export function ObserverCompare(props: ObserverCompareProps) {
                   )}
                 </div>
 
-                {/* ZK-KYC Compliance Badge without PII */}
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-500/30 bg-[#0b1017] px-3.5 py-2.5 text-xs">
-                  <div className="flex items-center gap-2">
-                    <ShieldCheck className="h-4 w-4 text-indigo-400" />
-                    <div>
-                      <div className="font-semibold text-slate-100">
-                        Midnight ZK-KYC / OFAC Compliance Status
+                {/* Depth-4 Merkle KYC Root Verification Card */}
+                {activeDeal.privateVault && (
+                  <div className="space-y-2.5 rounded-xl border border-indigo-500/30 bg-[#0b1017] p-3.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <GitBranch className="h-4 w-4 text-indigo-400" />
+                        <div>
+                          <div className="font-semibold text-slate-100">
+                            Depth-{activeDeal.privateVault.kycMerkle.depth} Merkle KYC Root Verification
+                          </div>
+                          <div className="text-[11px] text-slate-400">
+                            Compact Merkle inclusion proof ({activeDeal.privateVault.kycMerkle.leafCount}/
+                            {activeDeal.privateVault.kycMerkle.capacity} leaves) with zero PII on-chain.
+                          </div>
+                        </div>
                       </div>
-                      <div className="text-[11px] text-slate-400">
-                        Verified via zero-knowledge nullifiers — zero passport or personal data stored on-chain.
+                      <div className="flex gap-1.5 font-mono text-[10px]">
+                        <span
+                          className={`rounded-full px-2 py-0.5 ${
+                            publicObserverView?.buyerKycVerified
+                              ? "bg-emerald-500/15 text-emerald-300"
+                              : "bg-slate-800 text-slate-400"
+                          }`}
+                        >
+                          Buyer #{activeDeal.privateVault.kycMerkle.buyerLeafIndex}:{" "}
+                          {publicObserverView?.buyerKycVerified ? "ZK-OK" : "Pending"}
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 ${
+                            publicObserverView?.sellerKycVerified
+                              ? "bg-emerald-500/15 text-emerald-300"
+                              : "bg-slate-800 text-slate-400"
+                          }`}
+                        >
+                          Seller #{activeDeal.privateVault.kycMerkle.sellerLeafIndex}:{" "}
+                          {publicObserverView?.sellerKycVerified ? "ZK-OK" : "Pending"}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg border border-slate-800 bg-[#090d12] px-2.5 py-2 font-mono text-[10px] text-slate-400">
+                      <div className="truncate">
+                        issuer_root:{" "}
+                        <span className="text-indigo-200">
+                          {activeDeal.privateVault.kycMerkle.issuerRootHex}
+                        </span>
                       </div>
                     </div>
                   </div>
-                  <div className="flex gap-1.5 font-mono text-[10px]">
-                    <span
-                      className={`rounded-full px-2 py-0.5 ${
-                        publicObserverView?.buyerKycVerified
-                          ? "bg-emerald-500/15 text-emerald-300"
-                          : "bg-slate-800 text-slate-400"
-                      }`}
-                    >
-                      Buyer: {publicObserverView?.buyerKycVerified ? "ZK-OK" : "Pending"}
-                    </span>
-                    <span
-                      className={`rounded-full px-2 py-0.5 ${
-                        publicObserverView?.sellerKycVerified
-                          ? "bg-emerald-500/15 text-emerald-300"
-                          : "bg-slate-800 text-slate-400"
-                      }`}
-                    >
-                      Seller: {publicObserverView?.sellerKycVerified ? "ZK-OK" : "Pending"}
-                    </span>
+                )}
+
+                {/* Party Commitment Authenticity Card */}
+                {activeDeal.privateVault && partyAuth && (
+                  <div className="space-y-2 rounded-xl border border-emerald-500/25 bg-[#0b1017] p-3.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-slate-100">
+                        <Fingerprint className="h-4 w-4 text-emerald-400" />
+                        Party Commitment Authenticity
+                      </span>
+                      <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
+                        <ShieldCheck className="h-3 w-3" />
+                        {partyAuth.allValid ? "Buyer/Seller/Arbiter Verified" : "Mismatch"}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 gap-1.5 font-mono text-[10px] text-slate-400">
+                      <div className="flex items-center justify-between gap-2">
+                        <span>buyer_commit:</span>
+                        <span className="truncate text-slate-200">
+                          {shortenHex(activeDeal.privateVault.partyCommitments.buyerCommitHex, 12, 8)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span>seller_commit:</span>
+                        <span className="truncate text-slate-200">
+                          {shortenHex(activeDeal.privateVault.partyCommitments.sellerCommitHex, 12, 8)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span>arbiter_commit:</span>
+                        <span className="truncate text-emerald-300">
+                          {shortenHex(activeDeal.privateVault.partyCommitments.arbiterCommitHex, 12, 8)}
+                        </span>
+                      </div>
+                    </div>
                   </div>
-                </div>
+                )}
 
                 {/* Decrypted Commercial Deal Details */}
                 <div className="space-y-3 rounded-xl border border-slate-800 bg-[#090d12] p-4">
@@ -439,6 +536,31 @@ export function ObserverCompare(props: ObserverCompareProps) {
                   </div>
                 </div>
 
+                {/* Truthful Proof Status Badges on Recorded Attestations */}
+                {activeDeal.privateVault && activeDeal.privateVault.attestations.length > 0 && (
+                  <div className="space-y-1.5 rounded-lg border border-slate-800/80 bg-[#0b1017] p-3">
+                    <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      Midnight Circuit Proof Provenance
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {activeDeal.privateVault.attestations.map((att, idx) => {
+                        const statusMeta = PROOF_STATUS_METADATA[att.proofStatus];
+                        return (
+                          <span
+                            key={`${att.messageHashHex}-${idx}`}
+                            title={statusMeta.description}
+                            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[10px] ${statusMeta.badgeClasses}`}
+                          >
+                            <span>{att.circuitName}</span>
+                            <span className="opacity-60">·</span>
+                            <span>{statusMeta.label}</span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 {/* Key Fingerprint Footer */}
                 {activeDeal.privateVault && (
                   <div className="flex items-center justify-between rounded-lg border border-slate-800/80 bg-[#0b1017] px-3 py-2 font-mono text-[10px] text-slate-400">
@@ -453,9 +575,7 @@ export function ObserverCompare(props: ObserverCompareProps) {
                         8,
                       )}
                     </span>
-                    <span>
-                      Holdback: {formatBps(activeDeal.datum.holdbackBps)}
-                    </span>
+                    <span>Holdback: {formatBps(activeDeal.datum.holdbackBps)}</span>
                   </div>
                 )}
               </>
