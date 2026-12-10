@@ -55,6 +55,7 @@ export const MIN_ESCROW_ADA = 2_000_000n;
 export const DEFAULT_ESCROW_MIN_ADA = 5_000_000n;
 export const DEFAULT_PAYOUT_MIN_ADA = 2_000_000n;
 export const MAX_MILESTONES = 10 as const;
+export const MAX_TX_WINDOW_MS = 1_800_000 as const;
 export const HOLDBACK_RECOVERY_BUFFER_MS = 2_592_000_000 as const;
 
 export type Blueprint = {
@@ -65,6 +66,7 @@ export type Blueprint = {
 export type EscrowValidators = {
   escrowVault: string;
   midnightGate: string;
+  multisigArbiter: string;
   testStablecoin: string;
 };
 
@@ -113,12 +115,14 @@ export type EscrowStatus =
       kind: "Disputed";
       disputedAt: number;
       raisedByBuyer: boolean;
+      wasDelivered: boolean;
       evidenceRoot: string;
     };
 
 export type Milestone = {
   amount: bigint;
   specHash: string;
+  deadline: number;
   released: boolean;
 };
 
@@ -139,13 +143,17 @@ export type EscrowDatum = {
   totalAmount: bigint;
   milestones: Milestone[];
   currentMilestone: number;
-  deliveryDeadline: number;
   inspectionPeriodMs: number;
   holdbackBps: number;
   holdbackDurationMs: number;
   requireMidnightKyc: boolean;
   termsHash: string;
   minAdaLovelace: bigint;
+  protocolFeeBps: number;
+  feeTreasury: string;
+  midnightGate: Credential;
+  disputeTimeoutMs: number;
+  vestingScriptHash: string;
   status: EscrowStatus;
 };
 
@@ -206,6 +214,16 @@ export type MidnightGateDeploymentRecord = {
   referenceScriptUtxo?: SeedUtxo;
 };
 
+export type MultisigArbiterDeploymentRecord = {
+  members: string[];
+  threshold: number;
+  networkId: CardanoNetworkId;
+  scriptHash: string;
+  rewardAddress: string;
+  registered: boolean;
+  referenceScriptUtxo?: SeedUtxo;
+};
+
 export type EscrowDeployment = {
   network: "preprod" | "preview" | "mainnet" | "devnet";
   networkId: CardanoNetworkId;
@@ -224,10 +242,15 @@ export type EscrowDeployment = {
     referenceScriptUtxo?: SeedUtxo;
   };
   midnightGate: MidnightGateDeploymentRecord;
+  multisigArbiter?: MultisigArbiterDeploymentRecord;
   vesting: {
     scriptHash: string;
     address: string;
   };
+  /** Spendable key address receiving protocol fee payouts before SmartWallet treasury sweeps. */
+  feeCollectorAddress: string;
+  /** Spendable key address holding CIP-33 reference script UTxOs. */
+  refScriptHolderAddress: string;
   treasuryWallet: SmartWalletDeploymentRecord;
   arbiterPanel?: SmartWalletDeploymentRecord;
   stablecoins: {
@@ -239,8 +262,10 @@ export type EscrowDeployment = {
     treasuryWalletMint?: string;
     protocolSettingsLaunch?: string;
     midnightGateRegister?: string;
+    multisigArbiterRegister?: string;
     escrowRefScriptDeploy?: string;
     midnightGateRefScriptDeploy?: string;
+    multisigArbiterRefScriptDeploy?: string;
     testStablecoinMint?: string;
   };
   deployedAtIso: string;
@@ -296,6 +321,7 @@ export function getEscrowValidators(blueprint: Blueprint): EscrowValidators {
   return {
     escrowVault: findValidator(blueprint, "escrow_vault.mint"),
     midnightGate: findValidator(blueprint, "midnight_gate.withdraw"),
+    multisigArbiter: findValidator(blueprint, "multisig_arbiter.withdraw"),
     testStablecoin: findValidator(blueprint, "test_stablecoin.mint"),
   };
 }
@@ -355,6 +381,92 @@ export async function chainTime(fetcher: IFetcher): Promise<number> {
   }
   const block = await fetcher.get("blocks/latest");
   return Number(block.time) * 1000;
+}
+
+/**
+ * Check whether a withdraw-0 script stake credential is registered on-chain across
+ * Blockfrost/Demeter, Yaci Store, Koios, and mock fetchers.
+ */
+export async function isStakeCredentialRegistered(
+  fetcher: IFetcher,
+  rewardAddress: string,
+): Promise<boolean> {
+  if (typeof fetcher.get === "function") {
+    try {
+      const regs = await fetcher.get(`accounts/${rewardAddress}/registrations`);
+      if (Array.isArray(regs)) {
+        if (regs.length === 0) return false;
+        const last = regs[regs.length - 1] as
+          | { action?: string; type?: string }
+          | undefined;
+        if (typeof last?.action === "string") {
+          return last.action.toLowerCase() === "registered";
+        }
+        if (typeof last?.type === "string") {
+          const upper = last.type.toUpperCase();
+          return !upper.includes("DEREG") && !upper.includes("UNREG");
+        }
+        return true;
+      }
+    } catch {
+      // Endpoint absent or 404 (unregistered on Blockfrost/Demeter).
+    }
+
+    try {
+      const regs = await fetcher.get("stake/registrations?count=100");
+      if (Array.isArray(regs)) {
+        type YaciStakeCert = { address?: string; slot?: number; cert_index?: number };
+        const regMatches = (regs as YaciStakeCert[]).filter(
+          (r) => r.address === rewardAddress,
+        );
+        if (regMatches.length === 0) return false;
+        let deregs: YaciStakeCert[] = [];
+        try {
+          const rawDeregs = await fetcher.get("stake/deregistrations?count=100");
+          if (Array.isArray(rawDeregs)) {
+            deregs = (rawDeregs as YaciStakeCert[]).filter(
+              (d) => d.address === rewardAddress,
+            );
+          }
+        } catch {
+          // Ignore if deregistrations endpoint is unavailable.
+        }
+        if (deregs.length === 0) return true;
+        const orderKey = (c: YaciStakeCert) =>
+          Number(c.slot ?? 0) * 1_000_000 + Number(c.cert_index ?? 0);
+        return (
+          Math.max(...regMatches.map(orderKey)) > Math.max(...deregs.map(orderKey))
+        );
+      }
+    } catch {
+      // Not a Yaci Store provider.
+    }
+
+    try {
+      const data = (await fetcher.get(`accounts/${rewardAddress}`)) as
+        | { active?: boolean; active_epoch?: number | null; status?: string }
+        | undefined;
+      if (data && typeof data === "object") {
+        if (typeof data.active === "boolean") {
+          return data.active || typeof data.active_epoch === "number";
+        }
+        if (typeof data.active_epoch === "number") return true;
+        if (typeof data.status === "string") {
+          return data.status.toLowerCase() === "registered";
+        }
+        return false;
+      }
+    } catch {
+      // Fall through to native fetchAccountInfo (e.g. Koios POST account_info).
+    }
+  }
+
+  try {
+    const account = await fetcher.fetchAccountInfo(rewardAddress);
+    return Boolean(account?.active);
+  } catch {
+    return false;
+  }
 }
 
 export function calcProtocolFee(gross: bigint, bps: number): bigint {
@@ -486,6 +598,7 @@ export function escrowStatusToData(status: EscrowStatus): Data {
       return mConStr2([
         status.disputedAt,
         boolToData(status.raisedByBuyer),
+        boolToData(status.wasDelivered),
         status.evidenceRoot,
       ]);
     default: {
@@ -499,6 +612,7 @@ export function milestoneToData(milestone: Milestone): Data {
   return mConStr0([
     milestone.amount,
     milestone.specHash,
+    milestone.deadline,
     boolToData(milestone.released),
   ]);
 }
@@ -520,13 +634,17 @@ export function escrowDatumToData(datum: EscrowDatum): Data {
     datum.totalAmount,
     datum.milestones.map(milestoneToData),
     datum.currentMilestone,
-    datum.deliveryDeadline,
     datum.inspectionPeriodMs,
     datum.holdbackBps,
     datum.holdbackDurationMs,
     boolToData(datum.requireMidnightKyc),
     datum.termsHash,
     datum.minAdaLovelace,
+    datum.protocolFeeBps,
+    addressToData(datum.feeTreasury),
+    credentialToData(datum.midnightGate),
+    datum.disputeTimeoutMs,
+    datum.vestingScriptHash,
     escrowStatusToData(datum.status),
   ]);
 }
@@ -660,6 +778,37 @@ export function decodeList(value: PlutusJson | undefined, label: string): Plutus
     throw new Error(`${label} is not a Plutus List`);
   }
   return value.list;
+}
+
+export function plutusJsonToData(value: PlutusJson | undefined, label = "Data"): Data {
+  if (value === undefined) {
+    throw new Error(`${label} is undefined`);
+  }
+  if (typeof value.bytes === "string") {
+    return value.bytes;
+  }
+  if (typeof value.int === "bigint" || typeof value.int === "number") {
+    return value.int;
+  }
+  if (Array.isArray(value.list)) {
+    return value.list.map((item, idx) => plutusJsonToData(item, `${label}[${idx}]`));
+  }
+  if (Array.isArray(value.map)) {
+    return new Map<Data, Data>(
+      value.map.map((entry, idx) => [
+        plutusJsonToData(entry.k, `${label}.map[${idx}].k`),
+        plutusJsonToData(entry.v, `${label}.map[${idx}].v`),
+      ]),
+    );
+  }
+  const index = constrIndex(value);
+  if (index !== null && Array.isArray(value.fields)) {
+    return mConStr(
+      index,
+      value.fields.map((field, idx) => plutusJsonToData(field, `${label}.fields[${idx}]`)),
+    );
+  }
+  throw new Error(`${label} is not a recognized PlutusJson variant`);
 }
 
 export function decodeBool(value: PlutusJson | undefined, label = "Bool"): boolean {
@@ -809,12 +958,13 @@ export function decodeEscrowStatus(
     };
   }
   if (index === 2) {
-    const { fields } = expectConstr(value, 2, 3, `${label}.Disputed`);
+    const { fields } = expectConstr(value, 2, 4, `${label}.Disputed`);
     return {
       kind: "Disputed",
       disputedAt: decodeNumber(fields[0], `${label}.Disputed.disputedAt`),
       raisedByBuyer: decodeBool(fields[1], `${label}.Disputed.raisedByBuyer`),
-      evidenceRoot: decodeBytes(fields[2], `${label}.Disputed.evidenceRoot`),
+      wasDelivered: decodeBool(fields[2], `${label}.Disputed.wasDelivered`),
+      evidenceRoot: decodeBytes(fields[3], `${label}.Disputed.evidenceRoot`),
     };
   }
   throw new Error(`${label} expected Constr 0, 1, or 2, got ${String(index)}`);
@@ -824,11 +974,12 @@ export function decodeMilestone(
   value: PlutusJson | undefined,
   label = "Milestone",
 ): Milestone {
-  const { fields } = expectConstr(value, 0, 3, label);
+  const { fields } = expectConstr(value, 0, 4, label);
   return {
     amount: decodeBigInt(fields[0], `${label}.amount`),
     specHash: decodeBytes(fields[1], `${label}.specHash`),
-    released: decodeBool(fields[2], `${label}.released`),
+    deadline: decodeNumber(fields[2], `${label}.deadline`),
+    released: decodeBool(fields[3], `${label}.released`),
   };
 }
 
@@ -848,7 +999,7 @@ export function decodeEscrowDatumJson(
   value: PlutusJson | undefined,
   networkId: CardanoNetworkId,
 ): EscrowDatum {
-  const { fields } = expectConstr(value, 0, 19, "EscrowDatum");
+  const { fields } = expectConstr(value, 0, 23, "EscrowDatum");
   return {
     dealId: decodeBytes(fields[0], "EscrowDatum.dealId"),
     buyer: decodeCredential(fields[1], "EscrowDatum.buyer"),
@@ -867,14 +1018,18 @@ export function decodeEscrowDatumJson(
       decodeMilestone(m, `EscrowDatum.milestones[${idx}]`),
     ),
     currentMilestone: decodeNumber(fields[10], "EscrowDatum.currentMilestone"),
-    deliveryDeadline: decodeNumber(fields[11], "EscrowDatum.deliveryDeadline"),
-    inspectionPeriodMs: decodeNumber(fields[12], "EscrowDatum.inspectionPeriodMs"),
-    holdbackBps: decodeNumber(fields[13], "EscrowDatum.holdbackBps"),
-    holdbackDurationMs: decodeNumber(fields[14], "EscrowDatum.holdbackDurationMs"),
-    requireMidnightKyc: decodeBool(fields[15], "EscrowDatum.requireMidnightKyc"),
-    termsHash: decodeBytes(fields[16], "EscrowDatum.termsHash"),
-    minAdaLovelace: decodeBigInt(fields[17], "EscrowDatum.minAdaLovelace"),
-    status: decodeEscrowStatus(fields[18], "EscrowDatum.status"),
+    inspectionPeriodMs: decodeNumber(fields[11], "EscrowDatum.inspectionPeriodMs"),
+    holdbackBps: decodeNumber(fields[12], "EscrowDatum.holdbackBps"),
+    holdbackDurationMs: decodeNumber(fields[13], "EscrowDatum.holdbackDurationMs"),
+    requireMidnightKyc: decodeBool(fields[14], "EscrowDatum.requireMidnightKyc"),
+    termsHash: decodeBytes(fields[15], "EscrowDatum.termsHash"),
+    minAdaLovelace: decodeBigInt(fields[16], "EscrowDatum.minAdaLovelace"),
+    protocolFeeBps: decodeNumber(fields[17], "EscrowDatum.protocolFeeBps"),
+    feeTreasury: decodeAddress(fields[18], networkId, "EscrowDatum.feeTreasury"),
+    midnightGate: decodeCredential(fields[19], "EscrowDatum.midnightGate"),
+    disputeTimeoutMs: decodeNumber(fields[20], "EscrowDatum.disputeTimeoutMs"),
+    vestingScriptHash: decodeBytes(fields[21], "EscrowDatum.vestingScriptHash"),
+    status: decodeEscrowStatus(fields[22], "EscrowDatum.status"),
   };
 }
 

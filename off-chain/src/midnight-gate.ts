@@ -13,7 +13,6 @@ import {
 } from "@meshsdk/core";
 import {
   authorizationParts,
-  deregisterWithdrawalScript,
   registerWithdrawalScript,
   type ScriptAuthorizer,
 } from "@contracts-library/meshjs";
@@ -26,6 +25,7 @@ import {
   type Credential,
   getBundledValidators,
   getEscrowValidators,
+  isStakeCredentialRegistered,
   LANGUAGE_VERSION,
   midnightGateRedeemerToData,
   normalizeHex,
@@ -61,6 +61,14 @@ export function deriveMidnightGate(
   const normalizedPks = params.attestorPks.map((pk, idx) =>
     normalizeHex(pk, 32, `attestorPks[${idx}]`),
   );
+  const seenPks = new Set<string>();
+  for (let i = 0; i < normalizedPks.length; i++) {
+    const pk = normalizedPks[i]!;
+    if (seenPks.has(pk)) {
+      throw new Error(`Duplicate Ed25519 attestor public key at attestorPks[${i}]`);
+    }
+    seenPks.add(pk);
+  }
   if (
     !Number.isInteger(params.threshold) ||
     params.threshold < 1 ||
@@ -69,6 +77,9 @@ export function deriveMidnightGate(
     throw new Error(
       `midnight_gate threshold must be in 1..=${normalizedPks.length}, got ${params.threshold}`,
     );
+  }
+  if (params.networkId !== 0 && params.networkId !== 1) {
+    throw new Error(`midnight_gate networkId must be 0 or 1, got ${String(params.networkId)}`);
   }
   const escrowHash = normalizeHex(params.escrowScriptHash, 28, "escrowScriptHash");
 
@@ -107,20 +118,11 @@ export async function isMidnightGateRegistered(
   fetcher: IFetcher,
   rewardAddress: string,
 ): Promise<boolean> {
-  try {
-    const account = await fetcher.fetchAccountInfo(rewardAddress);
-    return Boolean(account?.active);
-  } catch {
-    return false;
-  }
+  return isStakeCredentialRegistered(fetcher, rewardAddress);
 }
 
 export function registerMidnightGateParts(gateScript: PlutusScript): PartEntry[] {
   return [registerWithdrawalScript(gateScript)];
-}
-
-export function deregisterMidnightGateParts(gateScript: PlutusScript): PartEntry[] {
-  return [deregisterWithdrawalScript(gateScript)];
 }
 
 /**
@@ -139,18 +141,6 @@ export async function registerMidnightGate(params: {
   });
 }
 
-export async function deregisterMidnightGate(params: {
-  provider: CardanoProvider;
-  wallet: TxWallet;
-  network: NetworkInput;
-  gateScript: PlutusScript;
-}): Promise<BuiltTx> {
-  const builder = new TxBuilder({ network: params.network, provider: params.provider });
-  return builder.build(deregisterMidnightGateParts(params.gateScript), {
-    payer: params.wallet,
-  });
-}
-
 /**
  * Build a ContractsLibrary `ScriptAuthorizer` for `midnight_gate` withdraw-0 execution.
  * Uses CIP-33 `referenceUtxo` when provided to keep transactions well under Cardano's 16 KB limit.
@@ -163,15 +153,26 @@ export function buildMidnightGateAuthorizer(
   if (attestation.signatures.length === 0) {
     throw new Error("Midnight attestation must carry at least one attestor signature");
   }
+  const seenIndices = new Set<number>();
+  const signatures = attestation.signatures.map((sig, idx) => {
+    if (!Number.isInteger(sig.pkIndex) || sig.pkIndex < 0) {
+      throw new Error(`attestation.signatures[${idx}].pkIndex must be a non-negative integer`);
+    }
+    if (seenIndices.has(sig.pkIndex)) {
+      throw new Error(`Duplicate attestor pkIndex ${sig.pkIndex} in Midnight attestation`);
+    }
+    seenIndices.add(sig.pkIndex);
+    return {
+      pkIndex: sig.pkIndex,
+      signatureHex: normalizeHex(sig.signatureHex, 64, `attestation.signatures[${idx}]`),
+    };
+  });
   const redeemer = midnightGateRedeemerToData({
     dealId: normalizeHex(attestation.dealId, 32, "attestation.dealId"),
     actionCode: attestation.actionCode,
     termsHash: normalizeHex(attestation.termsHash, 32, "attestation.termsHash"),
     payloadHash: normalizeHex(attestation.payloadHash, 32, "attestation.payloadHash"),
-    signatures: attestation.signatures.map((sig, idx) => ({
-      pkIndex: sig.pkIndex,
-      signatureHex: normalizeHex(sig.signatureHex, 64, `attestation.signatures[${idx}]`),
-    })),
+    signatures,
   });
   const scriptHash = resolveScriptHash(gateScript.code, gateScript.version);
 

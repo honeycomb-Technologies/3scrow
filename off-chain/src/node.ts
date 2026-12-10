@@ -41,7 +41,10 @@ export type EscrowEnv = {
   networkId: CardanoNetworkId;
   provider: ProviderConfig;
   mnemonic: string[];
-  attestorSeed: string;
+  /** Explicit Midnight attestor seed from `MIDNIGHT_ATTESTOR_SEED` (never silently defaulted). */
+  attestorSeed?: string;
+  feeCollectorAddress?: string;
+  refScriptHolderAddress?: string;
 };
 
 export type EnvResult =
@@ -75,8 +78,10 @@ export function loadEnv(
   const blockfrostProjectId = (process.env.BLOCKFROST_PROJECT_ID ?? "").trim();
   const koiosApiKey = (process.env.KOIOS_API_KEY ?? "").trim();
   const koiosNetworkOverride = (process.env.KOIOS_NETWORK ?? "").trim();
-  const attestorSeed =
-    (process.env.MIDNIGHT_ATTESTOR_SEED ?? "").trim() || "3scrow-preprod-attestors-v1";
+  const attestorSeed = (process.env.MIDNIGHT_ATTESTOR_SEED ?? "").trim() || undefined;
+  const feeCollectorAddress = (process.env.FEE_COLLECTOR_ADDRESS ?? "").trim() || undefined;
+  const refScriptHolderAddress =
+    (process.env.REF_SCRIPT_HOLDER_ADDRESS ?? "").trim() || undefined;
 
   const missing: string[] = [];
   if (!(network in NETWORK_IDS)) {
@@ -119,7 +124,9 @@ export function loadEnv(
       networkId: NETWORK_IDS[validNetwork],
       provider,
       mnemonic: mnemonicRaw.trim().split(/\s+/),
-      attestorSeed,
+      ...(attestorSeed ? { attestorSeed } : {}),
+      ...(feeCollectorAddress ? { feeCollectorAddress } : {}),
+      ...(refScriptHolderAddress ? { refScriptHolderAddress } : {}),
     },
   };
 }
@@ -208,15 +215,20 @@ export function saveEscrowDeployment(
  * Create a mnemonic-backed MeshWallet sharing one provider instance so
  * submit clears the wallet's 10-second UTxO cache automatically.
  */
-export async function createWalletFromEnv(env: EscrowEnv): Promise<{
+export async function createWalletFromEnv(
+  env: EscrowEnv,
+  accountIndex = 0,
+  existingProvider?: ChainProvider,
+): Promise<{
   wallet: MeshWallet;
   provider: ChainProvider;
 }> {
-  const provider = createProvider(env.provider);
+  const provider = existingProvider ?? createProvider(env.provider);
   const wallet = new MeshWallet({
     networkId: env.networkId,
     fetcher: provider,
     submitter: provider,
+    accountIndex,
     key: { type: "mnemonic", words: env.mnemonic },
   });
   await wallet.init();
@@ -279,31 +291,131 @@ export async function signAndSubmit(built: BuiltTx): Promise<string> {
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+type YaciTxUtxosResponse = {
+  inputs?: Array<{ tx_hash?: string; output_index?: number }>;
+};
+
+async function findYaciIndexedTxByInputs(
+  provider: YaciProvider,
+  spentInputs: readonly { txHash: string; outputIndex: number }[],
+  watchAddresses: readonly string[],
+  ignoredHashes: Set<string>,
+): Promise<string | undefined> {
+  if (spentInputs.length === 0 || watchAddresses.length === 0) return undefined;
+  const expectedKeys = new Set(
+    spentInputs.map((i) => `${i.txHash.toLowerCase()}#${i.outputIndex}`),
+  );
+  const candidates = new Set<string>();
+  for (const addr of watchAddresses) {
+    try {
+      const utxos = await provider.fetchAddressUTxOs(addr);
+      for (const u of utxos) {
+        const hash = u.input.txHash.toLowerCase();
+        if (!ignoredHashes.has(hash)) candidates.add(hash);
+      }
+    } catch {
+      // Address UTxOs may not be indexed yet.
+    }
+  }
+  for (const candidateHash of candidates) {
+    try {
+      const raw = (await provider.get(
+        `txs/${candidateHash}/utxos`,
+      )) as YaciTxUtxosResponse;
+      if (!Array.isArray(raw?.inputs)) continue;
+      const spentKeys = new Set(
+        raw.inputs.map(
+          (i) => `${String(i.tx_hash ?? "").toLowerCase()}#${Number(i.output_index)}`,
+        ),
+      );
+      let allMatch = true;
+      for (const key of expectedKeys) {
+        if (!spentKeys.has(key)) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (allMatch) return candidateHash;
+      ignoredHashes.add(candidateHash);
+    } catch {
+      // Transaction may not be indexed yet.
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Wait until a submitted transaction is confirmed and indexed.
+ *
+ * Passing the `BuiltTx` enables exact spent-input resolution on Yaci DevKit,
+ * where Yano can re-serialize multi-entry CBOR maps (`withdrawals`, multi-asset)
+ * when forging a block and shift the indexed transaction hash.
+ *
+ * Returns the indexed on-chain transaction hash.
+ */
 export async function waitForTx(
   provider: ChainProvider,
-  txHash: string,
+  txOrBuilt: string | BuiltTx,
   address?: string,
   timeoutMs = 180_000,
-): Promise<void> {
+): Promise<string> {
+  const txHash = (
+    typeof txOrBuilt === "string" ? txOrBuilt : txOrBuilt.txHash
+  ).toLowerCase();
+  const spentInputs = typeof txOrBuilt === "string" ? undefined : txOrBuilt.inputs;
+  const watchAddresses =
+    typeof txOrBuilt === "string"
+      ? address !== undefined
+        ? [address]
+        : []
+      : [
+          ...new Set([
+            ...(address !== undefined ? [address] : []),
+            ...txOrBuilt.outputs.map((o) => o.address),
+          ]),
+        ];
+  const ignoredHashes = new Set<string>();
   const deadline = Date.now() + timeoutMs;
+  let lastState = "no response yet";
   while (Date.now() < deadline) {
     try {
       const outputs = await provider.fetchUTxOs(txHash);
-      if (
-        outputs.length > 0 &&
-        (address === undefined ||
-          (await provider.fetchAddressUTxOs(address)).some(
-            (u) => u.input.txHash === txHash,
-          ))
-      ) {
-        return;
+      if (outputs.length > 0) {
+        if (address === undefined) return txHash;
+        const addrUtxos = await provider.fetchAddressUTxOs(address);
+        if (addrUtxos.some((u) => u.input.txHash.toLowerCase() === txHash)) {
+          return txHash;
+        }
+        lastState = `tx has ${outputs.length} outputs, but ${addrUtxos.length} UTxOs at ${address} did not include ${txHash}`;
+      } else {
+        lastState = "fetchUTxOs returned 0 outputs";
       }
-    } catch {
-      // Transaction is not indexed yet.
+    } catch (error) {
+      lastState = error instanceof Error ? error.message : String(error);
+      if (provider instanceof YaciProvider && spentInputs && spentInputs.length > 0) {
+        const indexedHash = await findYaciIndexedTxByInputs(
+          provider,
+          spentInputs,
+          watchAddresses,
+          ignoredHashes,
+        );
+        if (indexedHash !== undefined) {
+          const outputs = await provider.fetchUTxOs(indexedHash);
+          if (outputs.length > 0) {
+            if (address === undefined) return indexedHash;
+            const addrUtxos = await provider.fetchAddressUTxOs(address);
+            if (addrUtxos.some((u) => u.input.txHash.toLowerCase() === indexedHash)) {
+              return indexedHash;
+            }
+          }
+        }
+      }
     }
     await wait(2000);
   }
-  throw new Error(`tx ${txHash} was not confirmed within ${timeoutMs}ms`);
+  throw new Error(
+    `tx ${txHash} was not confirmed within ${timeoutMs}ms (last state: ${lastState})`,
+  );
 }
 
 export async function waitUntil(

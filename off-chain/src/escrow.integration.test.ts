@@ -3,6 +3,8 @@ import { existsSync } from "node:fs";
 import { config as loadDotenv } from "dotenv";
 import { MeshWallet, toMeshUtxo, TxBuilder, YaciProvider } from "@meshsdk/core";
 import {
+  buildKycMerkleTree,
+  computePartyCommitment,
   deriveDeterministicAttestorKeyPairs,
   generateViewingKey,
   MidnightPrivacyEngine,
@@ -10,17 +12,25 @@ import {
 import { describe, expect, it } from "vitest";
 
 import {
+  buildMultisigArbiterAuthorizer,
   DEFAULT_TREASURY_TOKEN_NAME,
+  deriveMultisigArbiter,
+  isMultisigArbiterRegistered,
   launchSmartWalletConfig,
   ManagedSmartWallet,
   mintSmartWallet,
+  registerMultisigArbiter,
 } from "./arbiter-panel.js";
 import {
   deployReferenceScript,
   deriveEscrowScripts,
   EscrowContract,
 } from "./escrow.js";
-import { deriveMidnightGate, registerMidnightGate } from "./midnight-gate.js";
+import {
+  deriveMidnightGate,
+  isMidnightGateRegistered,
+  registerMidnightGate,
+} from "./midnight-gate.js";
 import {
   resolveNetwork,
   signAndSubmit,
@@ -70,7 +80,7 @@ const canRun = indexerUrl !== "" && hasBundledBlueprint();
 const requireDevnet = (process.env.CARDANO_INIT_REQUIRE_DEVNET ?? "").trim() !== "";
 
 if (requireDevnet && indexerUrl !== "" && !hasBundledBlueprint()) {
-  describe("3scrow Plutus V3 E2E on Yaci DevKit", () => {
+  describe("3scrow v0.2.0 Plutus V3 E2E on Yaci DevKit", () => {
     it("requires a bundled blueprint when devnet is live", () => {
       throw new Error("Devnet is live but no bundled blueprint was found.");
     });
@@ -118,9 +128,9 @@ async function createFundedWallet(
   return { wallet, address };
 }
 
-(canRun ? describe : describe.skip)("3scrow Plutus V3 E2E on Yaci DevKit", () => {
+(canRun ? describe : describe.skip)("3scrow v0.2.0 Plutus V3 E2E on Yaci DevKit", () => {
   it(
-    "executes SmartWallet Treasury, Settings, Midnight Gate, Happy Path with Vesting Holdback, Dispute Resolution, CancelUnfunded, MutualOverride, and Pause governance",
+    "executes spendable Fee Collector + SmartWallet sweep, 2-of-2 multisig_arbiter withdraw-0, Depth-4 Merkle KYC, Vesting Holdback, and Settings freeze isolation",
     async () => {
       const provider = new YaciProvider(indexerUrl, adminUrl);
       const network = await resolveNetwork(
@@ -133,17 +143,21 @@ async function createFundedWallet(
 
       const buyer = await createFundedWallet(provider, ["10", "10000", "10000"]);
       const seller = await createFundedWallet(provider, ["10", "5000"]);
-      const arbiter = await createFundedWallet(provider, ["10", "5000"]);
+      const arbiter1 = await createFundedWallet(provider, ["10", "5000"]);
+      const arbiter2 = await createFundedWallet(provider, ["10", "100"]);
       const broker = await createFundedWallet(provider, ["100"]);
+      const feeCollector = await createFundedWallet(provider, ["10", "500"]);
+      const refHolder = await createFundedWallet(provider, ["10"]);
 
       const buyerCred = credentialFromAddress(buyer.address);
       const sellerCred = credentialFromAddress(seller.address);
-      const arbiterCred = credentialFromAddress(arbiter.address);
+      const arbiter1Cred = credentialFromAddress(arbiter1.address);
+      const arbiter2Cred = credentialFromAddress(arbiter2.address);
       expect(buyerCred.kind).toBe("key");
       expect(sellerCred.kind).toBe("key");
-      expect(arbiterCred.kind).toBe("key");
+      expect(arbiter1Cred.kind).toBe("key");
+      expect(arbiter2Cred.kind).toBe("key");
 
-      // Deploy Protocol Fee Treasury via ContractsLibrary SmartWallet.
       const treasuryConfigTx = await launchSmartWalletConfig({
         provider,
         wallet: buyer.wallet,
@@ -152,11 +166,8 @@ async function createFundedWallet(
         threshold: 1,
         admin: buyerCred,
       });
-      await waitForTx(
-        provider,
-        await signAndSubmit(treasuryConfigTx.built),
-        buyer.address,
-      );
+      await signAndSubmit(treasuryConfigTx.built);
+      await waitForTx(provider, treasuryConfigTx.built, buyer.address);
 
       const treasuryMint = await mintSmartWallet({
         provider,
@@ -169,23 +180,41 @@ async function createFundedWallet(
         walletTokenName: DEFAULT_TREASURY_TOKEN_NAME,
         lovelaceSpendingLimit: 500_000_000,
       });
-      await waitForTx(
-        provider,
-        await signAndSubmit(treasuryMint.built),
-        buyer.address,
-      );
+      await signAndSubmit(treasuryMint.built);
+      await waitForTx(provider, treasuryMint.built, buyer.address);
       const treasuryWallet = new ManagedSmartWallet({
         provider,
-        wallet: buyer.wallet,
+        wallet: feeCollector.wallet,
         network,
         deployment: treasuryMint.deployment,
       });
       expect(
         await treasuryWallet.fetchWalletUtxo(),
-        "SmartWallet Fee Treasury UTxO exists on-chain",
+        "governed SmartWallet treasury UTxO exists on-chain",
       ).toBeDefined();
 
-      // Precompute deterministic Settings -> escrow_vault -> midnight_gate binding.
+      const multisigArbiter = deriveMultisigArbiter(
+        [arbiter1Cred.hash, arbiter2Cred.hash],
+        2,
+        0,
+      );
+      expect(
+        await isMultisigArbiterRegistered(provider, multisigArbiter.rewardAddress),
+        "multisig_arbiter starts unregistered",
+      ).toBe(false);
+      const regArbiterTx = await registerMultisigArbiter({
+        provider,
+        wallet: buyer.wallet,
+        network,
+        arbiterScript: multisigArbiter.script,
+      });
+      await signAndSubmit(regArbiterTx);
+      await waitForTx(provider, regArbiterTx, buyer.address);
+      expect(
+        await isMultisigArbiterRegistered(provider, multisigArbiter.rewardAddress),
+        "multisig_arbiter 2-of-2 withdraw-0 credential registered on-chain",
+      ).toBe(true);
+
       const testStablecoin = getTestStablecoinInfo();
       const stablecoin = {
         policyId: testStablecoin.descriptor.policyId,
@@ -194,13 +223,36 @@ async function createFundedWallet(
       const stableUnit = assetClassUnit(stablecoin);
       const vestingInfo = getVestingScriptInfo(0);
 
-      const attestors = deriveDeterministicAttestorKeyPairs(3, "3scrow-yaci-e2e");
+      const attestors = deriveDeterministicAttestorKeyPairs(3, "3scrow-yaci-e2e-v2");
       const midnight = new MidnightPrivacyEngine({
         mode: "local-sim",
         networkId: 0,
-        attestors,
+        attestorKeyPairs: attestors,
         threshold: 2,
       });
+
+      const buyerSecret = "51".repeat(32);
+      const sellerSecret = "52".repeat(32);
+      const arbiterSecret = "53".repeat(32);
+      const buyerCommitHex = computePartyCommitment(buyerSecret);
+      const sellerCommitHex = computePartyCommitment(sellerSecret);
+      const arbiterCommitHex = computePartyCommitment(arbiterSecret);
+      const kycTree = buildKycMerkleTree([
+        {
+          subjectSecretHex: buyerSecret,
+          isActive: true,
+          isSanctioned: false,
+          jurisdictionCode: 840,
+          leafSaltHex: "61".repeat(32),
+        },
+        {
+          subjectSecretHex: sellerSecret,
+          isActive: true,
+          isSanctioned: false,
+          jurisdictionCode: 826,
+          leafSaltHex: "62".repeat(32),
+        },
+      ]);
 
       const seedBuilder = new TxBuilder({ network, provider });
       const { utxos: buyerUtxos } = await seedBuilder.readPayer(buyer.wallet);
@@ -230,7 +282,7 @@ async function createFundedWallet(
       const initialConfig: EscrowConfig = {
         paused: false,
         protocolFeeBps: 40,
-        feeTreasury: treasuryWallet.address,
+        feeTreasury: feeCollector.address,
         allowedStablecoins: [
           {
             policyId: OFFICIAL_PREPROD_USDCX.policyId,
@@ -253,11 +305,8 @@ async function createFundedWallet(
         authCredential: buyerCred,
         seedUtxo: settingsSeed,
       });
-      await waitForTx(
-        provider,
-        await signAndSubmit(settingsLaunch.built),
-        buyer.address,
-      );
+      await signAndSubmit(settingsLaunch.built);
+      await waitForTx(provider, settingsLaunch.built, buyer.address);
       expect(settingsLaunch.ref.policyId).toBe(predictedSettingsRef.policyId);
 
       const settingsClient = new ProtocolSettingsClient({
@@ -269,19 +318,21 @@ async function createFundedWallet(
       });
       const settingsState = await settingsClient.read();
       expect(settingsState.current.paused).toBe(false);
-      expect(settingsState.current.protocolFeeBps).toBe(40);
+      expect(settingsState.current.feeTreasury).toBe(feeCollector.address);
 
-      // Register midnight_gate stake credential on-chain (Conway RegisterCredential).
       const regGateTx = await registerMidnightGate({
         provider,
         wallet: buyer.wallet,
         network,
         gateScript: gateInfo.script,
       });
-      await waitForTx(provider, await signAndSubmit(regGateTx), buyer.address);
+      await signAndSubmit(regGateTx);
+      await waitForTx(provider, regGateTx, buyer.address);
+      expect(
+        await isMidnightGateRegistered(provider, gateInfo.rewardAddress),
+        "midnight_gate stake credential registered on-chain",
+      ).toBe(true);
 
-      // Deploy CIP-33 reference script UTxOs (keeps combined escrow + midnight_gate txs ~2 KB).
-      const refHolder = await createFundedWallet(provider, ["10"]);
       const escrowRefDeploy = await deployReferenceScript({
         provider,
         wallet: buyer.wallet,
@@ -289,8 +340,12 @@ async function createFundedWallet(
         script: escrowScripts.script,
         holderAddress: refHolder.address,
       });
-      const escrowRefTxHash = await signAndSubmit(escrowRefDeploy.built);
-      await waitForTx(provider, escrowRefTxHash, refHolder.address);
+      await signAndSubmit(escrowRefDeploy.built);
+      const escrowRefTxHash = await waitForTx(
+        provider,
+        escrowRefDeploy.built,
+        refHolder.address,
+      );
       const escrowRefScript = {
         txHash: escrowRefTxHash,
         outputIndex: escrowRefDeploy.outputIndex,
@@ -303,21 +358,46 @@ async function createFundedWallet(
         script: gateInfo.script,
         holderAddress: refHolder.address,
       });
-      const gateRefTxHash = await signAndSubmit(gateRefDeploy.built);
-      await waitForTx(provider, gateRefTxHash, refHolder.address);
+      await signAndSubmit(gateRefDeploy.built);
+      const gateRefTxHash = await waitForTx(
+        provider,
+        gateRefDeploy.built,
+        refHolder.address,
+      );
       const gateRefScript = {
         txHash: gateRefTxHash,
         outputIndex: gateRefDeploy.outputIndex,
       };
 
-      // Mint 50,000 tUSDCx to Buyer via test_stablecoin faucet validator.
+      const arbiterRefDeploy = await deployReferenceScript({
+        provider,
+        wallet: buyer.wallet,
+        network,
+        script: multisigArbiter.script,
+        holderAddress: refHolder.address,
+      });
+      await signAndSubmit(arbiterRefDeploy.built);
+      const arbiterRefTxHash = await waitForTx(
+        provider,
+        arbiterRefDeploy.built,
+        refHolder.address,
+      );
+      const arbiterRefUtxos = await provider.fetchUTxOs(
+        arbiterRefTxHash,
+        arbiterRefDeploy.outputIndex,
+      );
+      const arbiterRefUtxo =
+        arbiterRefUtxos.find((u) => u.input.outputIndex === arbiterRefDeploy.outputIndex) ??
+        arbiterRefUtxos[0]!;
+
       const faucetTx = await mintTestStablecoin({
         provider,
         wallet: buyer.wallet,
         network,
         amount: 50_000_000_000n,
       });
-      await waitForTx(provider, await signAndSubmit(faucetTx.built), buyer.address);
+      await signAndSubmit(faucetTx.built);
+      await waitForTx(provider, faucetTx.built, buyer.address);
 
       const buyerEscrow = new EscrowContract({
         provider,
@@ -339,10 +419,10 @@ async function createFundedWallet(
         midnightGateReferenceScript: gateRefScript,
         defaultTtlMs: 60_000,
       });
-      const arbiterEscrow = new EscrowContract({
+      const arbiter1Escrow = new EscrowContract({
         provider,
         network,
-        wallet: arbiter.wallet,
+        wallet: arbiter1.wallet,
         settings: settingsClient.ref,
         midnightGateScript: gateInfo.script,
         escrowReferenceScript: escrowRefScript,
@@ -350,17 +430,17 @@ async function createFundedWallet(
         defaultTtlMs: 60_000,
       });
 
-      // ---------------------------------------------------------------------
-      // Path 1: Happy Path (2 milestones + Broker + 20% Vesting Holdback + Midnight ZK-KYC)
-      // ---------------------------------------------------------------------
       const now = await chainTime(provider);
       const spec1 = "11".repeat(32);
       const spec2 = "22".repeat(32);
-      const termsSalt1 = "33".repeat(32);
-      const kycIssuerRoot = "44".repeat(32);
+      const viewingKeys = [
+        { role: "buyer" as const, viewingKeyHex: generateViewingKey() },
+        { role: "seller" as const, viewingKeyHex: generateViewingKey() },
+        { role: "arbiter" as const, viewingKeyHex: generateViewingKey() },
+        { role: "broker" as const, viewingKeyHex: generateViewingKey() },
+      ];
 
-      const deal1SeedBuilder = new TxBuilder({ network, provider });
-      const { utxos: deal1Utxos } = await deal1SeedBuilder.readPayer(buyer.wallet);
+      const { utxos: deal1Utxos } = await seedBuilder.readPayer(buyer.wallet);
       const deal1Seed = toMeshUtxo(
         deal1Utxos.find((u) => Object.keys(u.value).every((k) => k === "lovelace")) ??
           deal1Utxos[0]!,
@@ -369,12 +449,6 @@ async function createFundedWallet(
         deal1Seed.input.txHash,
         deal1Seed.input.outputIndex,
       );
-      const viewingKeys = [
-        { role: "buyer" as const, viewingKeyHex: generateViewingKey() },
-        { role: "seller" as const, viewingKeyHex: generateViewingKey() },
-        { role: "arbiter" as const, viewingKeyHex: generateViewingKey() },
-        { role: "broker" as const, viewingKeyHex: generateViewingKey() },
-      ];
 
       const termsCommit1 = await midnight.commitDealTerms({
         dealId: predictedDeal1Id,
@@ -382,20 +456,20 @@ async function createFundedWallet(
           dealId: predictedDeal1Id,
           title: "SaaS Asset Acquisition",
           description: "Confidential source and domain transfer",
-          ndaText: "Mutual NDA v1",
+          ndaText: "Mutual NDA v2",
           governingLaw: "New York",
           milestones: [
             {
               index: 0,
               title: "Codebase Handover",
-              deliverables: "Git repo + CI secrets",
+              deliverables: "Git repo and CI secrets",
               acceptanceCriteria: "Build green",
               amountBaseUnits: "4000000000",
             },
             {
               index: 1,
-              title: "Domain + Customer Migration",
-              deliverables: "Registrar push + billing cutover",
+              title: "Domain and Customer Migration",
+              deliverables: "Registrar push and billing cutover",
               acceptanceCriteria: "Zero downtime",
               amountBaseUnits: "6000000000",
             },
@@ -403,20 +477,22 @@ async function createFundedWallet(
           createdAtIso: new Date(now).toISOString(),
         },
         viewingKeys,
-        termsSaltHex: termsSalt1,
+        buyerCommitHex,
+        sellerCommitHex,
+        arbiterCommitHex,
+        termsSaltHex: "33".repeat(32),
       });
 
       const created1 = await buyerEscrow.createDeal({
         buyerAddress: buyer.address,
         sellerAddress: seller.address,
-        arbiter: arbiterCred,
+        arbiter: multisigArbiter.credential,
         broker: { address: broker.address, feeBps: 250 },
         stablecoin,
         milestones: [
-          { amount: 4_000_000_000n, specHash: spec1 },
-          { amount: 6_000_000_000n, specHash: spec2 },
+          { amount: 4_000_000_000n, specHash: spec1, deadline: now + 600_000 },
+          { amount: 6_000_000_000n, specHash: spec2, deadline: now + 1_200_000 },
         ],
-        deliveryDeadline: now + 600_000,
         inspectionPeriodMs: 5_000,
         holdbackBps: 2000,
         holdbackDurationMs: 30_000,
@@ -426,46 +502,43 @@ async function createFundedWallet(
         seedUtxo: deal1Seed,
       });
       expect(created1.dealId).toBe(predictedDeal1Id);
-      const create1TxHash = await signAndSubmit(created1.built);
-      await waitForTx(provider, create1TxHash, buyer.address);
+      expect(created1.datum.protocolFeeBps).toBe(40);
+      expect(created1.datum.feeTreasury).toBe(feeCollector.address);
+      await signAndSubmit(created1.built);
+      await waitForTx(provider, created1.built, buyer.address);
 
       const deal1Unfunded = await buyerEscrow.getDeal(created1.dealId);
       expect(deal1Unfunded?.datum.status.kind).toBe("AwaitingFunding");
 
-      // Midnight ZK-KYC proof -> FundEscrow with withdraw-0 midnight_gate.
       const kycProof1 = await midnight.proveCompliance({
         dealId: created1.dealId,
         role: "buyer",
-        issuerRootHex: kycIssuerRoot,
-        credential: {
-          subjectSecretHex: "55".repeat(32),
-          issuerRootHex: kycIssuerRoot,
-          isActive: true,
-          isSanctioned: false,
-          jurisdictionCode: 840,
-        },
+        issuerRootHex: kycTree.issuerRootHex,
+        credential: kycTree.buildCredential(0),
       });
 
       const funded1 = await buyerEscrow.fundEscrow(deal1Unfunded!, {
         midnightAttestation: kycProof1.attestation,
       });
-      await waitForTx(provider, await signAndSubmit(funded1.built), buyer.address);
+      await signAndSubmit(funded1.built);
+      await waitForTx(provider, funded1.built, buyer.address);
 
       const deal1Funded = await buyerEscrow.getDeal(created1.dealId);
       expect(deal1Funded?.datum.status.kind).toBe("Funded");
       expect(deal1Funded?.remainingStablecoin).toBe(10_000_000_000n);
 
-      // Seller marks Milestone 1 delivered with Midnight delivery proof.
       const deliveryCommit1 = await midnight.commitDelivery({
         dealId: created1.dealId,
         milestoneIdx: 0,
         artifactDigestHex: "66".repeat(32),
+        sellerSecretHex: sellerSecret,
       });
       const delivered1 = await sellerEscrow.markDelivered(
         deal1Funded!,
         deliveryCommit1.deliveryCommitmentHex,
       );
-      await waitForTx(provider, await signAndSubmit(delivered1.built), seller.address);
+      await signAndSubmit(delivered1.built);
+      await waitForTx(provider, delivered1.built, seller.address);
 
       const deal1Delivered = await buyerEscrow.getDeal(created1.dealId);
       expect(deal1Delivered?.datum.status.kind).toBe("Funded");
@@ -475,7 +548,6 @@ async function createFundedWallet(
         );
       }
 
-      // Buyer approves Milestone 1 (4,000 tUSDCx partial release + broker + fee).
       const m1Split = calcMilestoneSplit(
         4_000_000_000n,
         40,
@@ -484,8 +556,8 @@ async function createFundedWallet(
       const approve1 = await buyerEscrow.approveMilestone(deal1Delivered!, {
         midnightAttestation: kycProof1.attestation,
       });
-      const approve1TxHash = await signAndSubmit(approve1.built);
-      await waitForTx(provider, approve1TxHash, buyer.address);
+      await signAndSubmit(approve1.built);
+      const approve1TxHash = await waitForTx(provider, approve1.built, buyer.address);
 
       const approve1Outputs = await provider.fetchUTxOs(approve1TxHash);
       const m1SellerOut = approve1Outputs.find(
@@ -498,13 +570,13 @@ async function createFundedWallet(
         BigInt(
           m1SellerOut?.output.amount.find((a) => a.unit === stableUnit)?.quantity ?? "0",
         ),
+        "milestone 1 seller payout matches calcMilestoneSplit",
       ).toBe(m1Split.sellerNet);
 
       const deal1AfterM1 = await buyerEscrow.getDeal(created1.dealId);
       expect(deal1AfterM1?.datum.currentMilestone).toBe(1);
       expect(deal1AfterM1?.remainingStablecoin).toBe(6_000_000_000n);
 
-      // Buyer approves Final Milestone (6,000 tUSDCx -> Seller + Broker + Treasury + Buyer min-ADA + 20% Vesting Holdback).
       const finalSplit = calcFinalSplit(
         6_000_000_000n,
         40,
@@ -515,12 +587,16 @@ async function createFundedWallet(
         midnightAttestation: kycProof1.attestation,
       });
       expect(approveFinal.holdbackDatum).not.toBeNull();
-      const approveFinalTxHash = await signAndSubmit(approveFinal.built);
-      await waitForTx(provider, approveFinalTxHash, buyer.address);
+      await signAndSubmit(approveFinal.built);
+      const approveFinalTxHash = await waitForTx(
+        provider,
+        approveFinal.built,
+        buyer.address,
+      );
 
       expect(
         await buyerEscrow.getDeal(created1.dealId),
-        "Deal #1 beacon NFT burned on final close",
+        "deal 1 beacon NFT burned on final close",
       ).toBeUndefined();
 
       const finalOutputs = await provider.fetchUTxOs(approveFinalTxHash);
@@ -554,19 +630,19 @@ async function createFundedWallet(
 
       expect(
         hasTaggedAmount(seller.address, ROLE_SELLER, finalSplit.immediateSeller),
-        "Seller received exact immediate payout with PayoutTag",
+        "seller received immediate final payout with PayoutTag",
       ).toBe(true);
       expect(
         hasTaggedAmount(broker.address, ROLE_BROKER, finalSplit.brokerFee),
-        "Broker received exact commission with PayoutTag",
+        "broker received final commission with PayoutTag",
       ).toBe(true);
       expect(
-        hasTaggedAmount(treasuryWallet.address, ROLE_TREASURY, finalSplit.protocolFee),
-        "SmartWallet Fee Treasury received exact protocol fee with PayoutTag",
+        hasTaggedAmount(feeCollector.address, ROLE_TREASURY, finalSplit.protocolFee),
+        "spendable fee collector received protocol fee with PayoutTag",
       ).toBe(true);
       expect(
         hasTaggedAmount(buyer.address, ROLE_BUYER, 0n, DEFAULT_ESCROW_MIN_ADA),
-        "Buyer reclaimed min-ADA lovelace with PayoutTag",
+        "buyer reclaimed min-ADA lovelace with PayoutTag",
       ).toBe(true);
 
       const holdbacks = await listVestingHoldbacks(provider, 0, {
@@ -580,12 +656,31 @@ async function createFundedWallet(
       );
       expect(
         matchedHoldback,
-        "ContractsLibrary Linear Vesting holdback UTxO exists on-chain with exact VestingDatum",
+        "linear vesting holdback UTxO exists on-chain with exact VestingDatum",
       ).toBeDefined();
 
-      // ---------------------------------------------------------------------
-      // Path 2: Dispute Path (Midnight Private Evidence + 70/30 Verdict + Withdraw-0 Action 3)
-      // ---------------------------------------------------------------------
+      const totalDeal1Fees = m1Split.protocolFee + finalSplit.protocolFee;
+      const sweepTx = await treasuryWallet.deposit([
+        { unit: "lovelace", quantity: "500000" },
+        { unit: stableUnit, quantity: totalDeal1Fees.toString() },
+      ]);
+      await signAndSubmit(sweepTx);
+      await waitForTx(provider, sweepTx, feeCollector.address);
+
+      const sweptTreasuryUtxo = await treasuryWallet.fetchWalletUtxo();
+      const sweptStable = BigInt(
+        sweptTreasuryUtxo?.output.amount.find((a) => a.unit === stableUnit)?.quantity ?? "0",
+      );
+      expect(
+        sweptStable,
+        "SmartWallet treasury received swept protocol fees via live-datum deposit",
+      ).toBe(totalDeal1Fees);
+      const liveTreasuryDatum = await treasuryWallet.fetchLiveDatum();
+      expect(
+        liveTreasuryDatum.spenders.length,
+        "SmartWallet live WalletDatum preserved spender scripts after deposit",
+      ).toBe(1);
+
       const deal2Utxos = (await seedBuilder.readPayer(buyer.wallet)).utxos;
       const deal2Seed = toMeshUtxo(
         deal2Utxos.find((u) => Object.keys(u.value).every((k) => k === "lovelace")) ??
@@ -616,27 +711,33 @@ async function createFundedWallet(
           createdAtIso: new Date(now).toISOString(),
         },
         viewingKeys,
+        buyerCommitHex,
+        sellerCommitHex,
+        arbiterCommitHex,
         termsSaltHex: "77".repeat(32),
       });
 
       const created2 = await buyerEscrow.createDeal({
         buyerAddress: buyer.address,
         sellerAddress: seller.address,
-        arbiter: arbiterCred,
+        arbiter: multisigArbiter.credential,
         broker: { address: broker.address, feeBps: 100 },
         stablecoin,
-        milestones: [{ amount: 5_000_000_000n, specHash: spec1 }],
-        deliveryDeadline: now + 600_000,
+        milestones: [
+          { amount: 5_000_000_000n, specHash: spec1, deadline: now + 600_000 },
+        ],
         inspectionPeriodMs: 5_000,
         requireMidnightKyc: false,
         termsHash: termsCommit2.termsCommitmentHex,
         seedUtxo: deal2Seed,
       });
-      await waitForTx(provider, await signAndSubmit(created2.built), buyer.address);
+      await signAndSubmit(created2.built);
+      await waitForTx(provider, created2.built, buyer.address);
 
       const deal2Unfunded = await buyerEscrow.getDeal(created2.dealId);
       const funded2 = await buyerEscrow.fundEscrow(deal2Unfunded!);
-      await waitForTx(provider, await signAndSubmit(funded2.built), buyer.address);
+      await signAndSubmit(funded2.built);
+      await waitForTx(provider, funded2.built, buyer.address);
 
       const deal2Funded = await buyerEscrow.getDeal(created2.dealId);
       const evidenceRes = await midnight.submitDisputeEvidence({
@@ -649,6 +750,7 @@ async function createFundedWallet(
           submittedAtIso: new Date().toISOString(),
         },
         viewingKeys,
+        partySecretHex: buyerSecret,
       });
 
       const raised = await buyerEscrow.raiseDispute(
@@ -656,20 +758,28 @@ async function createFundedWallet(
         evidenceRes.evidenceRootHex,
         { raisedBy: "buyer" },
       );
-      await waitForTx(provider, await signAndSubmit(raised.built), buyer.address);
+      await signAndSubmit(raised.built);
+      await waitForTx(provider, raised.built, buyer.address);
 
       const deal2Disputed = await buyerEscrow.getDeal(created2.dealId);
       expect(deal2Disputed?.datum.status.kind).toBe("Disputed");
+      if (deal2Disputed?.datum.status.kind === "Disputed") {
+        expect(
+          deal2Disputed.datum.status.wasDelivered,
+          "pre-delivery dispute recorded wasDelivered=false on-chain",
+        ).toBe(false);
+      }
 
       const verdictRes = await midnight.commitVerdict({
         dealId: created2.dealId,
         buyerBps: 7000,
         sellerBps: 3000,
+        arbiterSecretHex: arbiterSecret,
         ruling: {
           dealId: created2.dealId,
           buyerBps: 7000,
           sellerBps: 3000,
-          rationale: "Partial delivery verified by arbiter panel.",
+          rationale: "Partial delivery verified by 2-of-2 arbiter panel.",
           evidenceRootHex: evidenceRes.evidenceRootHex,
           ruledAtIso: new Date().toISOString(),
         },
@@ -681,18 +791,25 @@ async function createFundedWallet(
         { address: broker.address, feeBps: 100 },
         7000,
       );
-      const resolvedTx = await arbiterEscrow.resolveDispute(deal2Disputed!, {
+      const arbiterAuth = buildMultisigArbiterAuthorizer(
+        multisigArbiter,
+        [arbiter1Cred.hash, arbiter2Cred.hash],
+        arbiterRefUtxo,
+      );
+      const resolvedTx = await arbiter1Escrow.resolveDispute(deal2Disputed!, {
         buyerBps: 7000,
         sellerBps: 3000,
         verdictHash: verdictRes.verdictHashHex,
+        arbiterAuthorizer: arbiterAuth,
+        coSigners: [arbiter1.wallet, arbiter2.wallet],
         midnightAttestation: verdictRes.attestation,
       });
-      const resolvedTxHash = await signAndSubmit(resolvedTx);
-      await waitForTx(provider, resolvedTxHash, arbiter.address);
+      await resolvedTx.submit();
+      const resolvedTxHash = await waitForTx(provider, resolvedTx, arbiter1.address);
 
       expect(
         await buyerEscrow.getDeal(created2.dealId),
-        "Deal #2 beacon NFT burned on dispute resolution",
+        "deal 2 beacon NFT burned after 2-of-2 multisig_arbiter + Midnight verdict withdraw-0",
       ).toBeUndefined();
 
       const resolvedOutputs = await provider.fetchUTxOs(resolvedTxHash);
@@ -726,52 +843,76 @@ async function createFundedWallet(
       ).toBe(disputeSplit.brokerFee);
       expect(
         BigInt(
-          findDisputeOut(treasuryWallet.address, ROLE_TREASURY)?.output.amount.find(
+          findDisputeOut(feeCollector.address, ROLE_TREASURY)?.output.amount.find(
             (a) => a.unit === stableUnit,
           )?.quantity ?? "0",
         ),
       ).toBe(disputeSplit.protocolFee);
 
-      // ---------------------------------------------------------------------
-      // Path 3: Escape Hatches (CancelUnfunded + MutualOverride multi-party co-sign)
-      // ---------------------------------------------------------------------
       const created3 = await buyerEscrow.createDeal({
         buyerAddress: buyer.address,
         sellerAddress: seller.address,
-        arbiter: arbiterCred,
+        arbiter: multisigArbiter.credential,
         stablecoin,
-        milestones: [{ amount: 1_000_000_000n, specHash: spec1 }],
-        deliveryDeadline: now + 600_000,
+        milestones: [
+          { amount: 1_000_000_000n, specHash: spec1, deadline: now + 600_000 },
+        ],
         inspectionPeriodMs: 5_000,
         termsHash: "88".repeat(32),
       });
-      await waitForTx(provider, await signAndSubmit(created3.built), buyer.address);
+      await signAndSubmit(created3.built);
+      await waitForTx(provider, created3.built, buyer.address);
 
       const deal3 = await buyerEscrow.getDeal(created3.dealId);
       const cancelTx = await buyerEscrow.cancelUnfunded(deal3!, { actor: "buyer" });
-      const cancelTxHash = await signAndSubmit(cancelTx);
-      await waitForTx(provider, cancelTxHash, buyer.address);
+      await signAndSubmit(cancelTx);
+      await waitForTx(provider, cancelTx, buyer.address);
       expect(
         await buyerEscrow.getDeal(created3.dealId),
-        "Deal #3 beacon NFT burned on CancelUnfunded",
+        "deal 3 beacon NFT burned on CancelUnfunded",
       ).toBeUndefined();
 
-      // Deal #4: MutualOverride 100% buyer refund co-signed by both Buyer & Seller (zero fees).
       const created4 = await buyerEscrow.createDeal({
         buyerAddress: buyer.address,
         sellerAddress: seller.address,
-        arbiter: arbiterCred,
+        arbiter: multisigArbiter.credential,
         stablecoin,
-        milestones: [{ amount: 2_000_000_000n, specHash: spec2 }],
-        deliveryDeadline: now + 600_000,
+        milestones: [
+          { amount: 2_000_000_000n, specHash: spec2, deadline: now + 600_000 },
+        ],
         inspectionPeriodMs: 5_000,
         termsHash: "99".repeat(32),
       });
-      await waitForTx(provider, await signAndSubmit(created4.built), buyer.address);
+      await signAndSubmit(created4.built);
+      await waitForTx(provider, created4.built, buyer.address);
 
       const deal4Unfunded = await buyerEscrow.getDeal(created4.dealId);
       const funded4 = await buyerEscrow.fundEscrow(deal4Unfunded!);
-      await waitForTx(provider, await signAndSubmit(funded4.built), buyer.address);
+      await signAndSubmit(funded4.built);
+      await waitForTx(provider, funded4.built, buyer.address);
+
+      const pauseProposal = await settingsClient.proposePaused(true, { ttlMs: 15_000 });
+      await signAndSubmit(pauseProposal.built);
+      await waitForTx(provider, pauseProposal.built, buyer.address);
+      await waitUntil(provider, pauseProposal.applyAfter);
+      const applyPauseTx = await settingsClient.apply();
+      await signAndSubmit(applyPauseTx);
+      await waitForTx(provider, applyPauseTx, buyer.address);
+      expect((await settingsClient.read()).current.paused).toBe(true);
+
+      await expect(
+        buyerEscrow.createDeal({
+          buyerAddress: buyer.address,
+          sellerAddress: seller.address,
+          arbiter: multisigArbiter.credential,
+          stablecoin,
+          milestones: [
+            { amount: 500_000_000n, specHash: spec1, deadline: now + 600_000 },
+          ],
+          inspectionPeriodMs: 5_000,
+          termsHash: "aa".repeat(32),
+        }),
+      ).rejects.toThrow(/paused/i);
 
       const deal4Funded = await buyerEscrow.getDeal(created4.dealId);
       const mutualTx = await buyerEscrow.mutualOverride(deal4Funded!, {
@@ -780,13 +921,13 @@ async function createFundedWallet(
         coSigners: [buyer.wallet, seller.wallet],
       });
       await mutualTx.submit();
-      await waitForTx(provider, mutualTx.txHash, buyer.address);
+      const mutualTxHash = await waitForTx(provider, mutualTx, buyer.address);
       expect(
         await buyerEscrow.getDeal(created4.dealId),
-        "Deal #4 beacon NFT burned on MutualOverride",
+        "in-flight deal 4 settled cleanly via MutualOverride even while protocol is paused",
       ).toBeUndefined();
 
-      const mutualOutputs = await provider.fetchUTxOs(mutualTx.txHash);
+      const mutualOutputs = await provider.fetchUTxOs(mutualTxHash);
       const buyerMutualOut = mutualOutputs.find(
         (u) =>
           u.output.address === buyer.address &&
@@ -797,38 +938,8 @@ async function createFundedWallet(
         BigInt(
           buyerMutualOut?.output.amount.find((a) => a.unit === stableUnit)?.quantity ?? "0",
         ),
-        "100% MutualOverride refunds full 2,000 tUSDCx with zero fees",
+        "100% MutualOverride refunded full 2,000 tUSDCx with zero fees",
       ).toBe(2_000_000_000n);
-
-      // ---------------------------------------------------------------------
-      // Path 4: Timelocked Settings Governance (Pause with fast 15s TTL -> rejects new deals)
-      // ---------------------------------------------------------------------
-      const pauseProposal = await settingsClient.proposePaused(true, { ttlMs: 15_000 });
-      await waitForTx(
-        provider,
-        await signAndSubmit(pauseProposal.built),
-        buyer.address,
-      );
-      await waitUntil(provider, pauseProposal.applyAfter);
-      await waitForTx(
-        provider,
-        await signAndSubmit(await settingsClient.apply()),
-        buyer.address,
-      );
-      expect((await settingsClient.read()).current.paused).toBe(true);
-
-      await expect(
-        buyerEscrow.createDeal({
-          buyerAddress: buyer.address,
-          sellerAddress: seller.address,
-          arbiter: arbiterCred,
-          stablecoin,
-          milestones: [{ amount: 500_000_000n, specHash: spec1 }],
-          deliveryDeadline: now + 600_000,
-          inspectionPeriodMs: 5_000,
-          termsHash: "aa".repeat(32),
-        }),
-      ).rejects.toThrow(/paused/i);
     },
     600_000,
   );

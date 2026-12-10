@@ -1,6 +1,6 @@
 {
   "name": "3scrow-off-chain",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Browser-safe MeshJS v2 + ContractsLibrary v0.2.0 off-chain SDK, Preprod deployer, and Yaci DevKit integration suite for 3scrow",
   "type": "module",
   "main": "./dist/index.js",

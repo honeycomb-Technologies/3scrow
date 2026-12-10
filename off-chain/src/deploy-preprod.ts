@@ -6,9 +6,12 @@ import { deriveDeterministicAttestorKeyPairs } from "3scrow-midnight";
 
 import {
   DEFAULT_TREASURY_TOKEN_NAME,
+  deriveMultisigArbiter,
+  isMultisigArbiterRegistered,
   launchSmartWalletConfig,
   ManagedSmartWallet,
   mintSmartWallet,
+  registerMultisigArbiter,
 } from "./arbiter-panel.js";
 import { deployReferenceScript, deriveEscrowScripts } from "./escrow.js";
 import {
@@ -43,6 +46,7 @@ import {
   type EscrowConfig,
   type EscrowDeployment,
   hasBundledBlueprint,
+  normalizeHex,
   type SmartWalletDeploymentRecord,
 } from "./types.js";
 import { getVestingScriptInfo } from "./vesting-holdback.js";
@@ -53,6 +57,12 @@ const DEFAULT_DISPUTE_TIMEOUT_MS = 604_800_000;
 const DEFAULT_TREASURY_SPENDING_LIMIT_LOVELACE = 500_000_000;
 const DEFAULT_DEMO_TUSDCX_MINT = 100_000_000_000n;
 
+export const DEFAULT_PREPROD_APPLY_DELAY_MS = 60_000;
+export const DEFAULT_MAINNET_APPLY_DELAY_MS = 86_400_000;
+export const DEFAULT_DEVNET_APPLY_DELAY_MS = 0;
+
+export type DeployNetworkLabel = EscrowDeployment["network"];
+
 export type DeployPreprodOptions = {
   env?: EscrowEnv;
   deploymentPath?: string;
@@ -61,17 +71,103 @@ export type DeployPreprodOptions = {
   disputeTimeoutMs?: number;
   applyDelayMs?: number;
   demoMintAmount?: bigint;
+  /** Explicit Ed25519 attestor public keys (recommended for production/HSM deployments). */
+  attestorPks?: readonly string[];
+  /** Explicit deterministic seed for Ed25519 attestor derivation (overrides `MIDNIGHT_ATTESTOR_SEED`). */
+  attestorSeed?: string;
+  /**
+   * Explicit opt-in to deterministic demo attestor keys on devnet or Preprod demos only.
+   * Rejected on `mainnet`; omitting `attestorPks`, `MIDNIGHT_ATTESTOR_SEED`, and `allowDemoAttestors` throws.
+   */
+  allowDemoAttestors?: boolean;
   attestorCount?: number;
   attestorThreshold?: number;
-  /** Address that holds CIP-33 reference script UTxOs (defaults to Treasury SmartWallet address so deployer txs never spend them). */
+  /** Verification key hashes for the deployed `multisig_arbiter` withdraw-0 credential. */
+  arbiterMembers?: readonly string[];
+  /** Signature threshold for `multisig_arbiter` (defaults to `1` for single-deployer bootstrap). */
+  arbiterThreshold?: number;
+  /** Spendable key address receiving protocol fee payouts before sweeping into `treasuryWallet`. */
+  feeCollectorAddress?: string;
+  /** Spendable key address holding CIP-33 reference script UTxOs (defaults to HD account index 1). */
   refScriptHolderAddress?: string;
 };
+
+/**
+ * Default governance timelock by network: 0 on local Yaci devnet, 60s on Preprod/Preview,
+ * and 24h on Mainnet.
+ */
+export function resolveDefaultApplyDelayMs(networkLabel: DeployNetworkLabel): number {
+  switch (networkLabel) {
+    case "devnet":
+      return DEFAULT_DEVNET_APPLY_DELAY_MS;
+    case "mainnet":
+      return DEFAULT_MAINNET_APPLY_DELAY_MS;
+    case "preprod":
+    case "preview":
+      return DEFAULT_PREPROD_APPLY_DELAY_MS;
+  }
+}
+
+/**
+ * Resolve Midnight gate Ed25519 attestor public keys without any silent hardcoded seed fallback.
+ */
+export function resolveDeployAttestorPks(params: {
+  networkLabel: DeployNetworkLabel;
+  attestorPks?: readonly string[];
+  attestorSeed?: string;
+  allowDemoAttestors?: boolean;
+  attestorCount?: number;
+}): string[] {
+  if (params.attestorPks !== undefined) {
+    if (params.attestorPks.length === 0) {
+      throw new Error("attestorPks must contain at least one 32-byte Ed25519 public key");
+    }
+    return params.attestorPks.map((pk, idx) => normalizeHex(pk, 32, `attestorPks[${idx}]`));
+  }
+
+  const count = params.attestorCount ?? 3;
+  const seed = params.attestorSeed?.trim();
+  if (seed) {
+    return deriveDeterministicAttestorKeyPairs(count, seed).map((a) => a.publicKeyHex);
+  }
+
+  if (params.allowDemoAttestors === true) {
+    if (params.networkLabel === "mainnet") {
+      throw new Error(
+        "allowDemoAttestors is forbidden on mainnet; provide explicit attestorPks or MIDNIGHT_ATTESTOR_SEED",
+      );
+    }
+    return deriveDeterministicAttestorKeyPairs(count).map((a) => a.publicKeyHex);
+  }
+
+  throw new Error(
+    "MIDNIGHT_ATTESTOR_SEED (or explicit attestorPks) is required for fresh deployment. " +
+      "Set MIDNIGHT_ATTESTOR_SEED in .env.local or pass allowDemoAttestors: true on devnet/Preprod demos.",
+  );
+}
+
+function assertSpendableKeyAddress(
+  address: string,
+  treasuryWalletAddress: string,
+  label: string,
+): void {
+  if (address === treasuryWalletAddress) {
+    throw new Error(
+      `${label} cannot be the NFT-only SmartWallet address (${treasuryWalletAddress}); use a spendable key address`,
+    );
+  }
+  const cred = credentialFromAddress(address);
+  if (cred.kind !== "key") {
+    throw new Error(`${label} (${address}) must be a spendable payment key address`);
+  }
+}
 
 export function formatDeploymentMarkdown(deployment: EscrowDeployment): string {
   const rows: Array<[string, string]> = [
     ["Network", `${deployment.network} (networkId=${deployment.networkId})`],
     ["Protocol Settings Policy", `\`${deployment.settings.policyId}\``],
     ["Protocol Settings Address", `\`${deployment.settings.address}\``],
+    ["Protocol Settings Apply Delay", `${deployment.settings.applyDelay} ms`],
     ["Escrow Vault Policy / Script Hash", `\`${deployment.escrowVault.policyId}\``],
     ["Escrow Vault Address", `\`${deployment.escrowVault.address}\``],
     [
@@ -89,8 +185,36 @@ export function formatDeploymentMarkdown(deployment: EscrowDeployment): string {
         ? `\`${deployment.midnightGate.referenceScriptUtxo.txHash}#${deployment.midnightGate.referenceScriptUtxo.outputIndex}\``
         : "inline",
     ],
+    ...(deployment.multisigArbiter
+      ? ([
+          [
+            "Multisig Arbiter Script Hash",
+            `\`${deployment.multisigArbiter.scriptHash}\``,
+          ],
+          [
+            "Multisig Arbiter Reward Address",
+            `\`${deployment.multisigArbiter.rewardAddress}\``,
+          ],
+          [
+            "Multisig Arbiter Threshold",
+            `${deployment.multisigArbiter.threshold}-of-${deployment.multisigArbiter.members.length}`,
+          ],
+          [
+            "Multisig Arbiter Registered",
+            deployment.multisigArbiter.registered ? "Yes" : "No",
+          ],
+          [
+            "Multisig Arbiter CIP-33 Ref Script",
+            deployment.multisigArbiter.referenceScriptUtxo
+              ? `\`${deployment.multisigArbiter.referenceScriptUtxo.txHash}#${deployment.multisigArbiter.referenceScriptUtxo.outputIndex}\``
+              : "inline",
+          ],
+        ] as Array<[string, string]>)
+      : []),
     ["Linear Vesting Script Hash", `\`${deployment.vesting.scriptHash}\``],
     ["Linear Vesting Address", `\`${deployment.vesting.address}\``],
+    ["Fee Collector Address (Spendable)", `\`${deployment.feeCollectorAddress}\``],
+    ["Ref Script Holder Address (Spendable)", `\`${deployment.refScriptHolderAddress}\``],
     ["Fee Treasury SmartWallet Policy", `\`${deployment.treasuryWallet.walletPolicyId}\``],
     ["Fee Treasury SmartWallet Address", `\`${deployment.treasuryWallet.walletAddress}\``],
     [
@@ -105,6 +229,10 @@ export function formatDeploymentMarkdown(deployment: EscrowDeployment): string {
     ["Treasury SmartWallet Mint Tx", deployment.txHashes.treasuryWalletMint ?? "reused"],
     ["Protocol Settings Launch Tx", deployment.txHashes.protocolSettingsLaunch ?? "reused"],
     ["Midnight Gate Register Tx", deployment.txHashes.midnightGateRegister ?? "already registered"],
+    [
+      "Multisig Arbiter Register Tx",
+      deployment.txHashes.multisigArbiterRegister ?? "already registered",
+    ],
     ["Demo tUSDCx Faucet Mint Tx", deployment.txHashes.testStablecoinMint ?? "skipped"],
   ];
 
@@ -118,11 +246,12 @@ export function formatDeploymentMarkdown(deployment: EscrowDeployment): string {
 
 /**
  * Idempotent Preprod (or devnet) bootstrapper:
- * 1. Deploys Protocol Fee Treasury (`ContractsLibrary` `SmartWallet` with spending limit)
- * 2. Launches `ProtocolSettings` (`settings_typed`, allowlisting Preprod `USDCx` + `tUSDCx`)
- * 3. Registers `midnight_gate` stake credential on-chain (Conway `RegisterCredential`)
- * 4. Mints demo `tUSDCx` to deployer wallet if balance is below target
- * 5. Writes `deployments/preprod.json` atomically
+ * 1. Deploys the governed Protocol Fee Treasury (`ContractsLibrary` `SmartWallet`)
+ * 2. Launches `ProtocolSettings` pointing `feeTreasury` to a spendable key `feeCollectorAddress`
+ * 3. Registers both `midnight_gate` and `multisig_arbiter` withdraw-0 credentials on-chain
+ * 4. Publishes CIP-33 reference scripts to a spendable key `refScriptHolderAddress`
+ * 5. Mints demo `tUSDCx` to the deployer wallet if balance is below target
+ * 6. Writes `deployments/<network>.json` atomically
  */
 export async function deployPreprod(
   options: DeployPreprodOptions = {},
@@ -142,14 +271,15 @@ export async function deployPreprod(
     env = loaded.env;
   }
 
-  const networkLabel = env.provider.kind === "yaci" ? "devnet" : env.network;
+  const networkLabel: DeployNetworkLabel =
+    env.provider.kind === "yaci" ? "devnet" : env.network;
   const deploymentPath =
     options.deploymentPath ??
     (networkLabel === "preprod"
       ? DEFAULT_DEPLOYMENT_PATH
       : `deployments/${networkLabel}.json`);
 
-  const { wallet, provider } = await createWalletFromEnv(env);
+  const { wallet, provider } = await createWalletFromEnv(env, 0);
   const network = await resolveNetwork(env, provider);
   const deployerAddress = await wallet.getChangeAddress();
   const deployerCred = credentialFromAddress(deployerAddress);
@@ -186,8 +316,12 @@ export async function deployPreprod(
       threshold: 1,
       admin: deployerCred,
     });
-    txHashes.treasurySettingsLaunch = await signAndSubmit(configLaunch.built);
-    await waitForTx(provider, txHashes.treasurySettingsLaunch, deployerAddress);
+    await signAndSubmit(configLaunch.built);
+    txHashes.treasurySettingsLaunch = await waitForTx(
+      provider,
+      configLaunch.built,
+      deployerAddress,
+    );
 
     const minted = await mintSmartWallet({
       provider,
@@ -200,17 +334,41 @@ export async function deployPreprod(
       walletTokenName: DEFAULT_TREASURY_TOKEN_NAME,
       lovelaceSpendingLimit: DEFAULT_TREASURY_SPENDING_LIMIT_LOVELACE,
     });
-    txHashes.treasuryWalletMint = await signAndSubmit(minted.built);
-    await waitForTx(provider, txHashes.treasuryWalletMint, deployerAddress);
+    await signAndSubmit(minted.built);
+    txHashes.treasuryWalletMint = await waitForTx(
+      provider,
+      minted.built,
+      deployerAddress,
+    );
     treasuryWallet = minted.deployment;
   }
 
+  // Derive a separate spendable key address (HD accountIndex 1) for CIP-33 reference scripts
+  // so reference UTxOs remain recoverable by the deployer mnemonic without entering account 0's coin pool.
+  const refHolderAddress =
+    options.refScriptHolderAddress ??
+    env.refScriptHolderAddress ??
+    existing?.refScriptHolderAddress ??
+    (await (await createWalletFromEnv(env, 1, provider)).wallet.getChangeAddress());
+  assertSpendableKeyAddress(
+    refHolderAddress,
+    treasuryWallet.walletAddress,
+    "refScriptHolderAddress",
+  );
+
+  const feeCollectorAddress =
+    options.feeCollectorAddress ??
+    env.feeCollectorAddress ??
+    existing?.feeCollectorAddress ??
+    deployerAddress;
+  assertSpendableKeyAddress(
+    feeCollectorAddress,
+    treasuryWallet.walletAddress,
+    "feeCollectorAddress",
+  );
+
   const vestingInfo = getVestingScriptInfo(env.networkId);
   const testStablecoin = getTestStablecoinInfo();
-  const attestorCount = options.attestorCount ?? 3;
-  const attestorThreshold = options.attestorThreshold ?? 2;
-  const attestors = deriveDeterministicAttestorKeyPairs(attestorCount, env.attestorSeed);
-  const attestorPks = attestors.map((a) => a.publicKeyHex);
 
   let settingsRecord = existing?.settings;
   let settingsLive = false;
@@ -237,6 +395,25 @@ export async function deployPreprod(
       : null;
 
   if (!settingsLive || !settingsRecord || !escrowScripts || !midnightGateInfo) {
+    const attestorPks = resolveDeployAttestorPks({
+      networkLabel,
+      attestorPks: options.attestorPks,
+      attestorSeed: options.attestorSeed ?? env.attestorSeed,
+      allowDemoAttestors: options.allowDemoAttestors,
+      attestorCount: options.attestorCount,
+    });
+    const attestorThreshold =
+      options.attestorThreshold ?? Math.min(2, attestorPks.length);
+
+    const applyDelay =
+      options.applyDelayMs ?? resolveDefaultApplyDelayMs(networkLabel);
+    if (!Number.isSafeInteger(applyDelay) || applyDelay < 0) {
+      throw new Error(`applyDelayMs must be a non-negative integer, got ${applyDelay}`);
+    }
+    if (networkLabel === "mainnet" && applyDelay <= 0) {
+      throw new Error("Mainnet ProtocolSettings requires a positive applyDelayMs timelock");
+    }
+
     const builder = new TxBuilder({ network, provider });
     const { utxos } = await builder.readPayer(wallet);
     const seedRaw =
@@ -246,10 +423,7 @@ export async function deployPreprod(
       throw new Error("Deployer wallet has no UTxOs to seed ProtocolSettings");
     }
     const seedUtxo = toMeshUtxo(seedRaw);
-    const applyDelay = options.applyDelayMs ?? 0;
 
-    // Precompute deterministic policy & script hashes from the selected seed UTxO
-    // so Settings, escrow_vault, and midnight_gate bind atomically in one launch tx.
     const predictedRef = settingsRefFor(
       {
         seedUtxo: {
@@ -272,7 +446,7 @@ export async function deployPreprod(
     const initialConfig: EscrowConfig = {
       paused: false,
       protocolFeeBps: options.protocolFeeBps ?? DEFAULT_PROTOCOL_FEE_BPS,
-      feeTreasury: treasuryWallet.walletAddress,
+      feeTreasury: feeCollectorAddress,
       allowedStablecoins: [
         {
           policyId: OFFICIAL_PREPROD_USDCX.policyId,
@@ -298,8 +472,12 @@ export async function deployPreprod(
       authCredential: deployerCred,
       seedUtxo,
     });
-    txHashes.protocolSettingsLaunch = await signAndSubmit(launched.built);
-    await waitForTx(provider, txHashes.protocolSettingsLaunch, deployerAddress);
+    await signAndSubmit(launched.built);
+    txHashes.protocolSettingsLaunch = await waitForTx(
+      provider,
+      launched.built,
+      deployerAddress,
+    );
 
     settingsRecord = {
       seedUtxo: launched.deployment.seedUtxo,
@@ -322,13 +500,48 @@ export async function deployPreprod(
       network,
       gateScript: midnightGateInfo.script,
     });
-    txHashes.midnightGateRegister = await signAndSubmit(regTx);
-    await waitForTx(provider, txHashes.midnightGateRegister, deployerAddress);
+    await signAndSubmit(regTx);
+    txHashes.midnightGateRegister = await waitForTx(
+      provider,
+      regTx,
+      deployerAddress,
+    );
     registered = true;
   }
 
-  const refHolderAddress =
-    options.refScriptHolderAddress ?? treasuryWallet.walletAddress;
+  const arbiterMembers =
+    options.arbiterMembers ??
+    existing?.multisigArbiter?.members ??
+    [deployerCred.hash];
+  const arbiterThreshold =
+    options.arbiterThreshold ??
+    existing?.multisigArbiter?.threshold ??
+    Math.min(1, arbiterMembers.length);
+  const multisigArbiterInfo = deriveMultisigArbiter(
+    arbiterMembers,
+    arbiterThreshold,
+    env.networkId,
+  );
+
+  let arbiterRegistered = await isMultisigArbiterRegistered(
+    provider,
+    multisigArbiterInfo.rewardAddress,
+  );
+  if (!arbiterRegistered) {
+    const regArbiterTx = await registerMultisigArbiter({
+      provider,
+      wallet,
+      network,
+      arbiterScript: multisigArbiterInfo.script,
+    });
+    await signAndSubmit(regArbiterTx);
+    txHashes.multisigArbiterRegister = await waitForTx(
+      provider,
+      regArbiterTx,
+      deployerAddress,
+    );
+    arbiterRegistered = true;
+  }
 
   const refStillUnspent = async (ref?: { txHash: string; outputIndex: number }) => {
     if (!ref) return false;
@@ -351,8 +564,12 @@ export async function deployPreprod(
       script: escrowScripts.script,
       holderAddress: refHolderAddress,
     });
-    txHashes.escrowRefScriptDeploy = await signAndSubmit(deployedRef.built);
-    await waitForTx(provider, txHashes.escrowRefScriptDeploy, refHolderAddress);
+    await signAndSubmit(deployedRef.built);
+    txHashes.escrowRefScriptDeploy = await waitForTx(
+      provider,
+      deployedRef.built,
+      refHolderAddress,
+    );
     escrowRefScript = {
       txHash: txHashes.escrowRefScriptDeploy,
       outputIndex: deployedRef.outputIndex,
@@ -368,11 +585,36 @@ export async function deployPreprod(
       script: midnightGateInfo.script,
       holderAddress: refHolderAddress,
     });
-    txHashes.midnightGateRefScriptDeploy = await signAndSubmit(deployedGateRef.built);
-    await waitForTx(provider, txHashes.midnightGateRefScriptDeploy, refHolderAddress);
+    await signAndSubmit(deployedGateRef.built);
+    txHashes.midnightGateRefScriptDeploy = await waitForTx(
+      provider,
+      deployedGateRef.built,
+      refHolderAddress,
+    );
     gateRefScript = {
       txHash: txHashes.midnightGateRefScriptDeploy,
       outputIndex: deployedGateRef.outputIndex,
+    };
+  }
+
+  let arbiterRefScript = existing?.multisigArbiter?.referenceScriptUtxo;
+  if (!(await refStillUnspent(arbiterRefScript))) {
+    const deployedArbiterRef = await deployReferenceScript({
+      provider,
+      wallet,
+      network,
+      script: multisigArbiterInfo.script,
+      holderAddress: refHolderAddress,
+    });
+    await signAndSubmit(deployedArbiterRef.built);
+    txHashes.multisigArbiterRefScriptDeploy = await waitForTx(
+      provider,
+      deployedArbiterRef.built,
+      refHolderAddress,
+    );
+    arbiterRefScript = {
+      txHash: txHashes.multisigArbiterRefScriptDeploy,
+      outputIndex: deployedArbiterRef.outputIndex,
     };
   }
 
@@ -394,8 +636,12 @@ export async function deployPreprod(
         network,
         amount: demoMintAmount,
       });
-      txHashes.testStablecoinMint = await signAndSubmit(minted.built);
-      await waitForTx(provider, txHashes.testStablecoinMint, deployerAddress);
+      await signAndSubmit(minted.built);
+      txHashes.testStablecoinMint = await waitForTx(
+        provider,
+        minted.built,
+        deployerAddress,
+      );
     }
   }
 
@@ -419,10 +665,21 @@ export async function deployPreprod(
       registered,
       referenceScriptUtxo: gateRefScript,
     },
+    multisigArbiter: {
+      members: [...multisigArbiterInfo.members],
+      threshold: multisigArbiterInfo.threshold,
+      networkId: multisigArbiterInfo.networkId,
+      scriptHash: multisigArbiterInfo.scriptHash,
+      rewardAddress: multisigArbiterInfo.rewardAddress,
+      registered: arbiterRegistered,
+      referenceScriptUtxo: arbiterRefScript,
+    },
     vesting: {
       scriptHash: vestingInfo.scriptHash,
       address: vestingInfo.address,
     },
+    feeCollectorAddress,
+    refScriptHolderAddress: refHolderAddress,
     treasuryWallet,
     stablecoins: {
       officialUsdcx: {

@@ -1,24 +1,34 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  type BuiltTx,
+  deserializeAddress,
   deserializeDatum,
   mConStr0,
+  MeshWallet,
   pubKeyAddress,
   scriptAddress,
   serializeAddressObj,
   serializeData,
+  type UTxO,
+  YaciProvider,
 } from "@meshsdk/core";
 import {
   authorizationParts,
   nftNameFromRef,
   SETTINGS_TOKEN_NAME,
   settingsDatumToData,
+  spendingWindowStateToData,
   vestingDatumToData,
+  type WalletDatum,
+  walletDatumToData,
 } from "@contracts-library/meshjs";
 import {
   blake2b256Hex,
+  buildKycMerkleTree,
+  computePartyCommitment,
   deriveDeterministicAttestorKeyPairs,
   generateViewingKey,
   hexToBytes,
@@ -27,16 +37,32 @@ import {
 import { describe, expect, it } from "vitest";
 
 import {
+  buildMultisigArbiterAuthorizer,
+  decodeWalletDatum,
   DEFAULT_ARBITER_TOKEN_NAME,
   DEFAULT_TREASURY_TOKEN_NAME,
+  deriveMultisigArbiter,
   deriveSmartWalletInfo,
+  multisigArbiterAuthorizationParts,
 } from "./arbiter-panel.js";
-import { deriveEscrowScripts } from "./escrow.js";
+import {
+  DEFAULT_DEVNET_APPLY_DELAY_MS,
+  DEFAULT_MAINNET_APPLY_DELAY_MS,
+  DEFAULT_PREPROD_APPLY_DELAY_MS,
+  resolveDefaultApplyDelayMs,
+  resolveDeployAttestorPks,
+} from "./deploy-preprod.js";
+import {
+  computeBoundedValidityWindow,
+  deriveEscrowScripts,
+  EscrowContract,
+} from "./escrow.js";
+import * as midnightGateModule from "./midnight-gate.js";
 import {
   buildMidnightGateAuthorizer,
   deriveMidnightGate,
 } from "./midnight-gate.js";
-import { loadEnv } from "./node.js";
+import { loadEnv, waitForTx } from "./node.js";
 import {
   decodeProtocolSettingsUtxo,
   settingsDeploymentFromKey,
@@ -62,6 +88,7 @@ import {
   calcFinalSplit,
   calcMilestoneSplit,
   calcMutualSplit,
+  type CardanoProvider,
   computeDealId,
   decodeAddress,
   decodeAssetClass,
@@ -78,7 +105,10 @@ import {
   escrowDatumToData,
   escrowMintRedeemerToData,
   escrowSpendRedeemerToData,
+  getBundledValidators,
   HOLDBACK_RECOVERY_BUFFER_MS,
+  isStakeCredentialRegistered,
+  MAX_TX_WINDOW_MS,
   type MidnightGateRedeemer,
   midnightGateRedeemerToData,
   MIN_ESCROW_ADA,
@@ -112,15 +142,13 @@ const SIG_64 = "99".repeat(64);
 const ADDR_BUYER = serializeAddressObj(pubKeyAddress(KEY_A, KEY_C, false), 0);
 const ADDR_SELLER = serializeAddressObj(pubKeyAddress(KEY_B, KEY_C, false), 0);
 const ADDR_BROKER = serializeAddressObj(pubKeyAddress(KEY_C), 0);
-const ADDR_TREASURY = serializeAddressObj(scriptAddress(SCRIPT_A), 0);
+const ADDR_FEE_COLLECTOR = serializeAddressObj(pubKeyAddress(KEY_C), 0);
 
 describe("computeDealId CBOR/Blake2b parity with Aiken", () => {
   it("matches exact Plutus V3 OutputReference CBOR tag 121 Blake2b-256 and ContractsLibrary nftNameFromRef", () => {
     const txHash = "0123456789abcdef".repeat(4);
     const outputIndex = 2;
 
-    // Plutus Data Constr 0 [ByteArray(32), Int(2)]:
-    // d8 79 = tag 121, 9f = indefinite array, 58 20 <32 bytes>, 02 = uint 2, ff = break
     const expectedCborHex = `d8799f5820${txHash}02ff`;
     const meshCborHex = serializeData(mConStr0([txHash, outputIndex]), "Mesh");
     expect(meshCborHex).toBe(expectedCborHex);
@@ -138,7 +166,7 @@ describe("computeDealId CBOR/Blake2b parity with Aiken", () => {
   });
 });
 
-describe("Plutus Data round-trips", () => {
+describe("Plutus Data round-trips (v0.2.0 schema)", () => {
   it("round-trips all 6 Cardano address forms on testnet and mainnet", () => {
     for (const networkId of [0, 1] as const) {
       const addresses = [
@@ -161,7 +189,7 @@ describe("Plutus Data round-trips", () => {
     const config: EscrowConfig = {
       paused: false,
       protocolFeeBps: 40,
-      feeTreasury: ADDR_TREASURY,
+      feeTreasury: ADDR_FEE_COLLECTOR,
       allowedStablecoins: [
         {
           policyId: OFFICIAL_PREPROD_USDCX.policyId,
@@ -219,7 +247,8 @@ describe("Plutus Data round-trips", () => {
     }
   });
 
-  it("round-trips full 19-field EscrowDatum across all 3 EscrowStatus variants", () => {
+  it("round-trips full 23-field v0.2.0 EscrowDatum with per-milestone deadlines, snapshotted settings, and Disputed.wasDelivered", () => {
+    const vestingHash = getVestingScriptInfo(0).scriptHash;
     const baseDatum: EscrowDatum = {
       dealId: HASH_32_A,
       buyer: { kind: "key", hash: KEY_A },
@@ -234,17 +263,31 @@ describe("Plutus Data round-trips", () => {
       },
       totalAmount: 10_000_000_000n,
       milestones: [
-        { amount: 4_000_000_000n, specHash: HASH_32_B, released: false },
-        { amount: 6_000_000_000n, specHash: HASH_32_C, released: false },
+        {
+          amount: 4_000_000_000n,
+          specHash: HASH_32_B,
+          deadline: 1_900_000_000_000,
+          released: false,
+        },
+        {
+          amount: 6_000_000_000n,
+          specHash: HASH_32_C,
+          deadline: 1_905_000_000_000,
+          released: false,
+        },
       ],
       currentMilestone: 0,
-      deliveryDeadline: 1_900_000_000_000,
       inspectionPeriodMs: 86_400_000,
       holdbackBps: 2000,
       holdbackDurationMs: 2_592_000_000,
       requireMidnightKyc: true,
       termsHash: HASH_32_C,
       minAdaLovelace: MIN_ESCROW_ADA,
+      protocolFeeBps: 40,
+      feeTreasury: ADDR_FEE_COLLECTOR,
+      midnightGate: { kind: "script", hash: SCRIPT_B },
+      disputeTimeoutMs: 604_800_000,
+      vestingScriptHash: vestingHash,
       status: { kind: "AwaitingFunding" },
     };
 
@@ -263,8 +306,18 @@ describe("Plutus Data round-trips", () => {
       {
         ...baseDatum,
         milestones: [
-          { amount: 4_000_000_000n, specHash: HASH_32_B, released: true },
-          { amount: 6_000_000_000n, specHash: HASH_32_C, released: false },
+          {
+            amount: 4_000_000_000n,
+            specHash: HASH_32_B,
+            deadline: 1_900_000_000_000,
+            released: true,
+          },
+          {
+            amount: 6_000_000_000n,
+            specHash: HASH_32_C,
+            deadline: 1_905_000_000_000,
+            released: false,
+          },
         ],
         currentMilestone: 1,
         status: {
@@ -280,13 +333,27 @@ describe("Plutus Data round-trips", () => {
           kind: "Disputed",
           disputedAt: 1_750_200_000_000,
           raisedByBuyer: true,
+          wasDelivered: false,
           evidenceRoot: HASH_32_A,
+        },
+      },
+      {
+        ...baseDatum,
+        status: {
+          kind: "Disputed",
+          disputedAt: 1_750_300_000_000,
+          raisedByBuyer: false,
+          wasDelivered: true,
+          evidenceRoot: HASH_32_B,
         },
       },
     ];
 
     for (const datum of variants) {
       const cbor = serializeData(escrowDatumToData(datum), "Mesh");
+      const raw = deserializeDatum<PlutusJson>(cbor);
+      expect(Number(raw.constructor)).toBe(0);
+      expect(raw.fields?.length).toBe(23);
       expect(decodeEscrowDatum(cbor, 0)).toEqual(datum);
     }
   });
@@ -371,6 +438,28 @@ describe("Plutus Data round-trips", () => {
     expect(parts.length).toBe(1);
     expect(targetAddress).toBe(getVestingScriptInfo(0).address);
   });
+
+  it("decodes live SmartWallet WalletDatum preserving non-zero spendingWindow state and depositors byte-for-byte", () => {
+    const liveDatum: WalletDatum = {
+      spenders: [
+        { scriptHash: SCRIPT_A, data: 0 },
+        {
+          scriptHash: SCRIPT_B,
+          data: spendingWindowStateToData({ lastUpper: 1_775_000_123_000 }),
+        },
+      ],
+      depositors: [
+        { scriptHash: KEY_C, data: mConStr0(["deadbeef", 42]) },
+      ],
+    };
+    const originalCbor = serializeData(walletDatumToData(liveDatum), "Mesh");
+    const decoded = decodeWalletDatum(originalCbor);
+    expect(decoded.spenders.length).toBe(2);
+    expect(decoded.depositors.length).toBe(1);
+    expect(decoded.depositors[0]!.scriptHash).toBe(KEY_C);
+    const reencodedCbor = serializeData(walletDatumToData(decoded), "Mesh");
+    expect(reencodedCbor).toBe(originalCbor);
+  });
 });
 
 describe("Exact integer split math parity with on-chain/lib/threescrow/value.ak", () => {
@@ -385,19 +474,20 @@ describe("Exact integer split math parity with on-chain/lib/threescrow/value.ak"
     });
     expect(normal.protocolFee + normal.brokerFee + normal.sellerNet).toBe(4_000_000_000n);
 
-    // gross == 1 with both protocol and broker fees: ceiling protocol fee takes 1, broker caps to 0.
-    const dust = calcMilestoneSplit(1n, 40, broker);
-    expect(dust).toEqual({ protocolFee: 1n, brokerFee: 0n, sellerNet: 0n });
-
-    // gross == 2 with both fees: ceiling protocol takes 1, broker takes 1, seller gets 0.
-    const two = calcMilestoneSplit(2n, 40, broker);
-    expect(two).toEqual({ protocolFee: 1n, brokerFee: 1n, sellerNet: 0n });
+    expect(calcMilestoneSplit(1n, 40, broker)).toEqual({
+      protocolFee: 1n,
+      brokerFee: 0n,
+      sellerNet: 0n,
+    });
+    expect(calcMilestoneSplit(2n, 40, broker)).toEqual({
+      protocolFee: 1n,
+      brokerFee: 1n,
+      sellerNet: 0n,
+    });
   });
 
   it("computes final split with 20% linear-vesting holdback accurately", () => {
     const split = calcFinalSplit(6_000_000_000n, 40, broker, 2000);
-    // protocolFee = 24_000_000, brokerFee = 150_000_000, preHoldback = 5_826_000_000
-    // holdback (20%) = 1_165_200_000, immediateSeller = 4_660_800_000
     expect(split).toEqual({
       protocolFee: 24_000_000n,
       brokerFee: 150_000_000n,
@@ -416,19 +506,16 @@ describe("Exact integer split math parity with on-chain/lib/threescrow/value.ak"
     });
   });
 
-  it("conserves value exactly in dispute splits and mutual splits", () => {
+  it("conserves value exactly in dispute splits and mutual splits (including 50/50 post-delivery arbiter timeout)", () => {
     const dispute = calcDisputeSplit(5_000_000_000n, 40, { address: ADDR_BROKER, feeBps: 100 }, 7000);
     expect(
       dispute.protocolFee + dispute.brokerFee + dispute.buyerShare + dispute.sellerNet,
     ).toBe(5_000_000_000n);
     expect(dispute.protocolFee).toBe(20_000_000n);
-    // distributable = 4_980_000_000 -> buyer 70% = 3_486_000_000, sellerGross = 1_494_000_000
-    // broker 1% of sellerGross = 14_940_000 -> sellerNet = 1_479_060_000
     expect(dispute.buyerShare).toBe(3_486_000_000n);
     expect(dispute.brokerFee).toBe(14_940_000n);
     expect(dispute.sellerNet).toBe(1_479_060_000n);
 
-    // 100% buyer refund under MutualOverride incurs zero fees.
     const fullRefund = calcMutualSplit(5_000_000_000n, 40, broker, 10_000);
     expect(fullRefund).toEqual({
       protocolFee: 0n,
@@ -437,14 +524,16 @@ describe("Exact integer split math parity with on-chain/lib/threescrow/value.ak"
       sellerNet: 0n,
     });
 
-    // Odd amount mutual override preserves exact conservation even for gross == 1.
-    const mutualDust = calcMutualSplit(1n, 40, broker, 5000);
+    const deliveredFallback = calcMutualSplit(5_000_000_000n, 40, broker, 5_000);
+    expect(deliveredFallback.buyerShare).toBe(2_500_000_000n);
     expect(
-      mutualDust.protocolFee +
-        mutualDust.brokerFee +
-        mutualDust.buyerShare +
-        mutualDust.sellerNet,
-    ).toBe(1n);
+      deliveredFallback.buyerShare +
+        deliveredFallback.protocolFee +
+        deliveredFallback.brokerFee +
+        deliveredFallback.sellerNet,
+    ).toBe(5_000_000_000n);
+
+    const mutualDust = calcMutualSplit(1n, 40, broker, 5000);
     expect(mutualDust).toEqual({
       protocolFee: 1n,
       brokerFee: 0n,
@@ -454,8 +543,14 @@ describe("Exact integer split math parity with on-chain/lib/threescrow/value.ak"
   });
 });
 
-describe("Script derivation, stablecoins, and Midnight gate wiring", () => {
-  it("derives exact test_stablecoin policy hash matching blueprint/plutus.json", () => {
+describe("Validators, multisig_arbiter, midnight_gate hardening, and bounded validity windows", () => {
+  it("bundles all 4 v0.2.0 validators and matches test_stablecoin policy hash", () => {
+    const validators = getBundledValidators();
+    expect(validators.escrowVault.length).toBeGreaterThan(0);
+    expect(validators.midnightGate.length).toBeGreaterThan(0);
+    expect(validators.multisigArbiter.length).toBeGreaterThan(0);
+    expect(validators.testStablecoin.length).toBeGreaterThan(0);
+
     const bpTestCoin = bundledBlueprint?.validators.find(
       (v) => v.title === "test_stablecoin.test_stablecoin.mint",
     );
@@ -476,7 +571,55 @@ describe("Script derivation, stablecoins, and Midnight gate wiring", () => {
     expect(formatStablecoinUnits(1_250_500_000n)).toBe("1250.500000");
   });
 
-  it("derives deterministic escrow_vault, midnight_gate, and SmartWallet scripts and wires authorizationParts", async () => {
+  it("derives multisig_arbiter withdraw-0 script, rejects duplicate/invalid members, and builds authorizer parts", () => {
+    const arbiter = deriveMultisigArbiter([KEY_A, KEY_B, KEY_C], 2, 0);
+    expect(arbiter.scriptHash).toMatch(/^[0-9a-f]{56}$/);
+    expect(arbiter.credential).toEqual({ kind: "script", hash: arbiter.scriptHash });
+    expect(arbiter.rewardAddress.startsWith("stake_test1")).toBe(true);
+
+    expect(() => deriveMultisigArbiter([], 1, 0)).toThrow(/at least one member/i);
+    expect(() => deriveMultisigArbiter([KEY_A, KEY_A.toUpperCase()], 1, 0)).toThrow(
+      /duplicate/i,
+    );
+    expect(() => deriveMultisigArbiter([KEY_A, KEY_B], 0, 0)).toThrow(/threshold/i);
+    expect(() => deriveMultisigArbiter([KEY_A, KEY_B], 3, 0)).toThrow(/threshold/i);
+
+    const auth = buildMultisigArbiterAuthorizer(arbiter, [KEY_A, KEY_C]);
+    expect(auth.requiredSignerHashes).toEqual([KEY_A, KEY_C]);
+    expect(auth.signerParts.length).toBe(2);
+    expect(authorizationParts(arbiter.credential, auth.authorizer).length).toBe(1);
+    expect(multisigArbiterAuthorizationParts(arbiter, [KEY_A, KEY_C]).length).toBe(3);
+
+    expect(() => buildMultisigArbiterAuthorizer(arbiter, [KEY_A])).toThrow(
+      /at least 2 member signers/i,
+    );
+    expect(() => buildMultisigArbiterAuthorizer(arbiter, [KEY_A, KEY_A])).toThrow(
+      /duplicate/i,
+    );
+    expect(() => buildMultisigArbiterAuthorizer(arbiter, [KEY_A, "44".repeat(28)])).toThrow(
+      /not a member/i,
+    );
+  });
+
+  it("rejects duplicate Ed25519 attestor keys in deriveMidnightGate and omits deregister helpers", () => {
+    const attestors = deriveDeterministicAttestorKeyPairs(3, "unit-test-dup-check");
+    const settingsDep = settingsDeploymentFromKey({ txHash: HASH_32_A, outputIndex: 0 }, KEY_A, 0);
+    const escrowScripts = deriveEscrowScripts(settingsRefFor(settingsDep, 0), 0);
+
+    expect(() =>
+      deriveMidnightGate({
+        attestorPks: [attestors[0]!.publicKeyHex, attestors[0]!.publicKeyHex.toUpperCase()],
+        threshold: 2,
+        networkId: 0,
+        escrowScriptHash: escrowScripts.scriptHash,
+      }),
+    ).toThrow(/duplicate/i);
+
+    expect("deregisterMidnightGate" in midnightGateModule).toBe(false);
+    expect("deregisterMidnightGateParts" in midnightGateModule).toBe(false);
+  });
+
+  it("wires escrow_vault enterprise address, depth-4 Merkle KYC attestation, and SmartWallet derivation", async () => {
     const settingsDep = settingsDeploymentFromKey({ txHash: HASH_32_A, outputIndex: 0 }, KEY_A, 0);
     const settingsRef = settingsRefFor(settingsDep, 0);
     expect(settingsRef.tokenName).toBe(SETTINGS_TOKEN_NAME);
@@ -484,6 +627,7 @@ describe("Script derivation, stablecoins, and Midnight gate wiring", () => {
     const escrowScripts = deriveEscrowScripts(settingsRef, 0);
     expect(escrowScripts.policyId).toMatch(/^[0-9a-f]{56}$/);
     expect(escrowScripts.address.startsWith("addr_test1w")).toBe(true);
+    expect(deserializeAddress(escrowScripts.address).stakeCredentialHash).toBe("");
 
     const attestors = deriveDeterministicAttestorKeyPairs(3, "unit-test-seed");
     const gate = deriveMidnightGate({
@@ -495,10 +639,30 @@ describe("Script derivation, stablecoins, and Midnight gate wiring", () => {
     expect(gate.scriptHash).toMatch(/^[0-9a-f]{56}$/);
     expect(gate.rewardAddress.startsWith("stake_test1")).toBe(true);
 
+    const buyerSecret = "51".repeat(32);
+    const sellerSecret = "52".repeat(32);
+    const arbiterSecret = "53".repeat(32);
+    const kycTree = buildKycMerkleTree([
+      {
+        subjectSecretHex: buyerSecret,
+        isActive: true,
+        isSanctioned: false,
+        jurisdictionCode: 840,
+        leafSaltHex: "61".repeat(32),
+      },
+      {
+        subjectSecretHex: sellerSecret,
+        isActive: true,
+        isSanctioned: false,
+        jurisdictionCode: 826,
+        leafSaltHex: "62".repeat(32),
+      },
+    ]);
+
     const engine = new MidnightPrivacyEngine({
       mode: "local-sim",
       networkId: 0,
-      attestors,
+      attestorKeyPairs: attestors,
       threshold: 2,
     });
     await engine.commitDealTerms({
@@ -525,27 +689,22 @@ describe("Script derivation, stablecoins, and Midnight gate wiring", () => {
         { role: "seller", viewingKeyHex: generateViewingKey() },
         { role: "arbiter", viewingKeyHex: generateViewingKey() },
       ],
+      buyerCommitHex: computePartyCommitment(buyerSecret),
+      sellerCommitHex: computePartyCommitment(sellerSecret),
+      arbiterCommitHex: computePartyCommitment(arbiterSecret),
       termsSaltHex: HASH_32_B,
     });
+
     const kyc = await engine.proveCompliance({
       dealId: HASH_32_A,
       role: "buyer",
-      issuerRootHex: HASH_32_B,
-      credential: {
-        subjectSecretHex: HASH_32_C,
-        issuerRootHex: HASH_32_B,
-        isActive: true,
-        isSanctioned: false,
-        jurisdictionCode: 840,
-      },
+      issuerRootHex: kycTree.issuerRootHex,
+      credential: kycTree.buildCredential(0),
     });
     expect(kyc.attestation.actionCode).toBe(ACTION_KYC_COMPLIANCE);
 
     const authorizer = buildMidnightGateAuthorizer(gate.script, kyc.attestation);
-    const parts = authorizationParts(gate.credential, authorizer);
-    expect(parts.length).toBe(1);
-
-    // Mismatched script credential must fail fast before building any tx.
+    expect(authorizationParts(gate.credential, authorizer).length).toBe(1);
     expect(() =>
       authorizationParts({ kind: "script", hash: SCRIPT_A }, authorizer),
     ).toThrow(/does not match/);
@@ -566,30 +725,297 @@ describe("Script derivation, stablecoins, and Midnight gate wiring", () => {
     expect(walletInfo.initialDatum.spenders.length).toBe(2);
     expect(DEFAULT_ARBITER_TOKEN_NAME).toMatch(/^[0-9a-f]+$/);
   });
+
+  it("enforces bounded 30-minute validity windows and deadline clamping", () => {
+    const nowMs = 1_770_000_000_450;
+    const win = computeBoundedValidityWindow({
+      network: "preprod",
+      nowMs,
+      ttlMs: 300_000,
+    });
+    expect(win.validFrom).toBe(1_770_000_000_000);
+    expect(win.validUntil).toBe(1_770_000_300_000);
+    expect(win.validUntil - win.validFrom).toBeLessThanOrEqual(MAX_TX_WINDOW_MS);
+
+    const clamped = computeBoundedValidityWindow({
+      network: "preprod",
+      nowMs,
+      ttlMs: 300_000,
+      maxUntilMs: 1_770_000_045_500,
+    });
+    expect(clamped.validUntil).toBe(1_770_000_045_000);
+    expect(clamped.validUntil).toBeLessThanOrEqual(1_770_000_045_500);
+
+    const delayed = computeBoundedValidityWindow({
+      network: "preprod",
+      nowMs,
+      ttlMs: 300_000,
+      minFromMs: 1_770_000_500_200,
+    });
+    expect(delayed.validFrom).toBe(1_770_000_501_000);
+    expect(delayed.validUntil - delayed.validFrom).toBe(300_000);
+
+    expect(() =>
+      computeBoundedValidityWindow({
+        network: "preprod",
+        nowMs,
+        ttlMs: MAX_TX_WINDOW_MS + 1,
+      }),
+    ).toThrow(/MAX_TX_WINDOW_MS|1800000/);
+
+    expect(() =>
+      computeBoundedValidityWindow({
+        network: "preprod",
+        nowMs,
+        ttlMs: 300_000,
+        maxUntilMs: nowMs - 5_000,
+      }),
+    ).toThrow(/empty|deadline/i);
+  });
+
+  it("rejects buyerAddress stake-credential hijack on fundEscrow and enforces KYC on autoRelease", async () => {
+    const brewed = MeshWallet.brew();
+    const words = Array.isArray(brewed) ? brewed : String(brewed).split(" ");
+    const buyerWallet = new MeshWallet({
+      networkId: 0,
+      key: { type: "mnemonic", words },
+    });
+    await buyerWallet.init();
+    const realBuyerAddress = await buyerWallet.getChangeAddress();
+    const realBuyerPkh = deserializeAddress(realBuyerAddress).pubKeyHash;
+    const hijackedBuyerAddress = serializeAddressObj(
+      pubKeyAddress(realBuyerPkh, KEY_B, false),
+      0,
+    );
+    expect(hijackedBuyerAddress).not.toBe(realBuyerAddress);
+
+    const settingsDep = settingsDeploymentFromKey({ txHash: HASH_32_A, outputIndex: 0 }, KEY_A, 0);
+    const settingsRef = settingsRefFor(settingsDep, 0);
+    const escrowScripts = deriveEscrowScripts(settingsRef, 0);
+    const stubProvider = {
+      fetchAddressUTxOs: async () => [],
+      fetchUTxOs: async () => [],
+      fetchProtocolParameters: async () => ({}) as never,
+      fetchLatestBlock: async () => ({ time: Math.floor(Date.now() / 1000) }) as never,
+      get: async () => ({ time: Math.floor(Date.now() / 1000) }),
+      submitTx: async () => "",
+    } as unknown as CardanoProvider;
+
+    const escrow = new EscrowContract({
+      provider: stubProvider,
+      network: "preprod",
+      wallet: buyerWallet,
+      settings: settingsRef,
+    });
+
+    const hijackedDatum: EscrowDatum = {
+      dealId: HASH_32_A,
+      buyer: { kind: "key", hash: realBuyerPkh },
+      buyerAddress: hijackedBuyerAddress,
+      seller: { kind: "key", hash: KEY_B },
+      sellerAddress: ADDR_SELLER,
+      arbiter: { kind: "script", hash: SCRIPT_A },
+      broker: null,
+      stablecoin: {
+        policyId: OFFICIAL_PREPROD_USDCX.policyId,
+        assetName: OFFICIAL_PREPROD_USDCX.assetName,
+      },
+      totalAmount: 1_000_000_000n,
+      milestones: [
+        {
+          amount: 1_000_000_000n,
+          specHash: HASH_32_B,
+          deadline: Date.now() + 600_000,
+          released: false,
+        },
+      ],
+      currentMilestone: 0,
+      inspectionPeriodMs: 60_000,
+      holdbackBps: 0,
+      holdbackDurationMs: 0,
+      requireMidnightKyc: true,
+      termsHash: HASH_32_C,
+      minAdaLovelace: MIN_ESCROW_ADA,
+      protocolFeeBps: 40,
+      feeTreasury: ADDR_FEE_COLLECTOR,
+      midnightGate: { kind: "script", hash: SCRIPT_B },
+      disputeTimeoutMs: 604_800_000,
+      vestingScriptHash: getVestingScriptInfo(0).scriptHash,
+      status: { kind: "AwaitingFunding" },
+    };
+
+    const makeMockUtxo = (datum: EscrowDatum): UTxO => ({
+      input: { txHash: HASH_32_B, outputIndex: 0 },
+      output: {
+        address: escrowScripts.address,
+        amount: [
+          { unit: "lovelace", quantity: datum.minAdaLovelace.toString() },
+          { unit: escrowScripts.policyId + datum.dealId, quantity: "1" },
+          ...(datum.status.kind !== "AwaitingFunding"
+            ? [
+                {
+                  unit:
+                    datum.stablecoin.policyId + datum.stablecoin.assetName,
+                  quantity: datum.totalAmount.toString(),
+                },
+              ]
+            : []),
+        ],
+        plutusData: serializeData(escrowDatumToData(datum), "Mesh"),
+      },
+    });
+
+    await expect(
+      escrow.fundEscrow(makeMockUtxo(hijackedDatum)),
+    ).rejects.toThrow(/does not match funding wallet address/i);
+
+    const deliveredKycDatum: EscrowDatum = {
+      ...hijackedDatum,
+      buyerAddress: realBuyerAddress,
+      status: {
+        kind: "Funded",
+        fundedAt: 1_770_000_000_000,
+        deliveredAt: 1_770_000_010_000,
+        deliveryHash: HASH_32_B,
+      },
+    };
+    await expect(
+      escrow.autoRelease(makeMockUtxo(deliveredKycDatum), {
+        now: 1_770_000_100_000,
+      }),
+    ).rejects.toThrow(/Midnight gate authorization/i);
+    expect(
+      await isStakeCredentialRegistered(
+        {
+          get: async (path: string) => {
+            if (path.endsWith("/registrations")) {
+              return [{ tx_hash: HASH_32_A, action: "registered" }];
+            }
+            throw new Error("404");
+          },
+          fetchAccountInfo: async () => ({
+            active: false,
+            balance: "0",
+            rewards: "0",
+            withdrawals: "0",
+          }),
+        } as unknown as CardanoProvider,
+        "stake_test1script",
+      ),
+      "detects undelegated registered withdraw-0 script via Blockfrost /registrations",
+    ).toBe(true);
+
+    expect(
+      await isStakeCredentialRegistered(
+        {
+          get: async (path: string) => {
+            if (path === "stake/registrations?count=100") return [];
+            if (path.startsWith("accounts/stake_test1")) {
+              return { stake_address: "stake_test1unreg", controlled_amount: "0" };
+            }
+            throw new Error("404");
+          },
+          fetchAccountInfo: async () => ({
+            active: true,
+            balance: "0",
+            rewards: "0",
+            withdrawals: "0",
+          }),
+        } as unknown as CardanoProvider,
+        "stake_test1unreg",
+      ),
+      "does not false-positive on Yaci Store unregistered reward address",
+    ).toBe(false);
+
+    expect(
+      await isStakeCredentialRegistered(
+        {
+          get: async (path: string) => {
+            if (path === "stake/registrations?count=100") {
+              return [{ address: "stake_test1reg", slot: 12, cert_index: 0 }];
+            }
+            if (path === "stake/deregistrations?count=100") return [];
+            throw new Error("404");
+          },
+          fetchAccountInfo: async () => ({
+            active: false,
+            balance: "0",
+            rewards: "0",
+            withdrawals: "0",
+          }),
+        } as unknown as CardanoProvider,
+        "stake_test1reg",
+      ),
+      "detects registered withdraw-0 script via Yaci Store /stake/registrations",
+    ).toBe(true);
+  });
 });
 
-describe("Browser-safety and multi-provider env resolution", () => {
-  it("keeps every browser-facing module free of Node-only imports", () => {
+describe("Browser-safety, deployment hardening, and multi-provider env resolution", () => {
+  it("keeps every browser-facing source and compiled module free of Node-only imports", () => {
     const srcDir = resolve(fileURLToPath(import.meta.url), "..");
+    const distDir = resolve(srcDir, "..", "dist");
     const browserModules = [
-      "index.ts",
-      "types.ts",
-      "settings.ts",
-      "arbiter-panel.ts",
-      "vesting-holdback.ts",
-      "midnight-gate.ts",
-      "stablecoin-faucet.ts",
-      "escrow.ts",
+      "index",
+      "types",
+      "settings",
+      "arbiter-panel",
+      "vesting-holdback",
+      "midnight-gate",
+      "stablecoin-faucet",
+      "escrow",
     ];
-    for (const file of browserModules) {
-      const content = readFileSync(resolve(srcDir, file), "utf-8");
-      expect(content, `${file} must not import node:*`).not.toMatch(/["']node:/);
-      expect(content, `${file} must not import dotenv`).not.toMatch(/from\s+["']dotenv["']/);
-      expect(content, `${file} must not reference process.env`).not.toMatch(/\bprocess\.env\b/);
+    for (const base of browserModules) {
+      const tsContent = readFileSync(resolve(srcDir, `${base}.ts`), "utf-8");
+      expect(tsContent, `${base}.ts must not import node:*`).not.toMatch(/["']node:/);
+      expect(tsContent, `${base}.ts must not import dotenv`).not.toMatch(/from\s+["']dotenv["']/);
+      expect(tsContent, `${base}.ts must not reference process.env`).not.toMatch(/\bprocess\.env\b/);
+
+      const distPath = resolve(distDir, `${base}.js`);
+      if (existsSync(distPath)) {
+        const jsContent = readFileSync(distPath, "utf-8");
+        expect(jsContent, `dist/${base}.js must not import node:*`).not.toMatch(/["']node:/);
+        expect(jsContent, `dist/${base}.js must not import dotenv`).not.toMatch(
+          /from\s+["']dotenv["']/,
+        );
+        expect(jsContent, `dist/${base}.js must not reference process.env`).not.toMatch(
+          /\bprocess\.env\b/,
+        );
+      }
     }
   });
 
-  it("resolves provider precedence and defaults CARDANO_NETWORK to preprod", () => {
+  it("enforces non-zero Preprod/Mainnet timelocks and requires explicit attestor configuration", () => {
+    expect(resolveDefaultApplyDelayMs("devnet")).toBe(DEFAULT_DEVNET_APPLY_DELAY_MS);
+    expect(resolveDefaultApplyDelayMs("preprod")).toBe(DEFAULT_PREPROD_APPLY_DELAY_MS);
+    expect(resolveDefaultApplyDelayMs("preview")).toBe(DEFAULT_PREPROD_APPLY_DELAY_MS);
+    expect(resolveDefaultApplyDelayMs("mainnet")).toBe(DEFAULT_MAINNET_APPLY_DELAY_MS);
+    expect(DEFAULT_PREPROD_APPLY_DELAY_MS).toBeGreaterThan(0);
+
+    expect(() =>
+      resolveDeployAttestorPks({ networkLabel: "preprod" }),
+    ).toThrow(/MIDNIGHT_ATTESTOR_SEED/);
+    expect(() =>
+      resolveDeployAttestorPks({ networkLabel: "mainnet", allowDemoAttestors: true }),
+    ).toThrow(/forbidden on mainnet/i);
+
+    const fromDemo = resolveDeployAttestorPks({
+      networkLabel: "preprod",
+      allowDemoAttestors: true,
+      attestorCount: 3,
+    });
+    expect(fromDemo.length).toBe(3);
+
+    const fromSeed = resolveDeployAttestorPks({
+      networkLabel: "preprod",
+      attestorSeed: "high-entropy-operator-seed-9f8e7d",
+      attestorCount: 3,
+    });
+    expect(fromSeed.length).toBe(3);
+    expect(fromSeed).not.toEqual(fromDemo);
+  });
+
+  it("resolves provider precedence, defaults CARDANO_NETWORK to preprod, and does not fabricate attestorSeed", () => {
     const saved = { ...process.env };
     try {
       const reset = () => {
@@ -600,6 +1026,9 @@ describe("Browser-safety and multi-provider env resolution", () => {
         delete process.env.BLOCKFROST_PROJECT_ID;
         delete process.env.KOIOS_API_KEY;
         delete process.env.KOIOS_NETWORK;
+        delete process.env.MIDNIGHT_ATTESTOR_SEED;
+        delete process.env.FEE_COLLECTOR_ADDRESS;
+        delete process.env.REF_SCRIPT_HOLDER_ADDRESS;
         process.env.MNEMONIC = "test ".repeat(15).trim();
       };
 
@@ -609,6 +1038,7 @@ describe("Browser-safety and multi-provider env resolution", () => {
       expect(bf.ok).toBe(true);
       if (bf.ok) {
         expect(bf.env.network).toBe("preprod");
+        expect(bf.env.attestorSeed).toBeUndefined();
         expect(bf.env.provider).toEqual({
           kind: "blockfrost",
           projectId: "preprodTestKey123",
@@ -618,10 +1048,12 @@ describe("Browser-safety and multi-provider env resolution", () => {
       reset();
       process.env.DEMETER_API_KEY = "dmtrKey";
       process.env.BLOCKFROST_PROJECT_ID = "ignoredWhenDemeterSet";
+      process.env.MIDNIGHT_ATTESTOR_SEED = "custom-seed-value";
       const dm = loadEnv([]);
       expect(dm.ok).toBe(true);
       if (dm.ok) {
         expect(dm.env.provider.kind).toBe("demeter");
+        expect(dm.env.attestorSeed).toBe("custom-seed-value");
       }
 
       reset();
@@ -650,5 +1082,65 @@ describe("Browser-safety and multi-provider env resolution", () => {
       }
       Object.assign(process.env, saved);
     }
+  });
+
+  it("waitForTx resolves a Yaci DevKit re-hashed transaction via exact spent-input match", async () => {
+    const submittedHash = "fa".repeat(32);
+    const rehashedOnChain = "49".repeat(32);
+    const unrelatedHash = "11".repeat(32);
+    const addr = ADDR_BUYER;
+
+    const mockYaci = Object.create(YaciProvider.prototype) as YaciProvider & {
+      fetchUTxOs: (hash: string) => Promise<UTxO[]>;
+      fetchAddressUTxOs: (address: string) => Promise<UTxO[]>;
+      get: (path: string) => Promise<unknown>;
+    };
+    mockYaci.fetchUTxOs = async (hash: string) => {
+      if (hash === rehashedOnChain) {
+        return [
+          {
+            input: { txHash: rehashedOnChain, outputIndex: 0 },
+            output: { address: addr, amount: [{ unit: "lovelace", quantity: "5000000" }] },
+          },
+        ];
+      }
+      throw new Error("404 Transaction not found");
+    };
+    mockYaci.fetchAddressUTxOs = async () => [
+      {
+        input: { txHash: unrelatedHash, outputIndex: 0 },
+        output: { address: addr, amount: [{ unit: "lovelace", quantity: "1000000" }] },
+      },
+      {
+        input: { txHash: rehashedOnChain, outputIndex: 0 },
+        output: { address: addr, amount: [{ unit: "lovelace", quantity: "5000000" }] },
+      },
+    ];
+    mockYaci.get = async (path: string) => {
+      if (path === `txs/${unrelatedHash}/utxos`) {
+        return { inputs: [{ tx_hash: HASH_32_A, output_index: 0 }] };
+      }
+      if (path === `txs/${rehashedOnChain}/utxos`) {
+        return {
+          inputs: [
+            { tx_hash: HASH_32_A, output_index: 0 },
+            { tx_hash: HASH_32_B, output_index: 1 },
+          ],
+        };
+      }
+      throw new Error("404");
+    };
+
+    const fakeBuilt = {
+      txHash: submittedHash,
+      inputs: [
+        { txHash: HASH_32_A, outputIndex: 0 },
+        { txHash: HASH_32_B, outputIndex: 1 },
+      ],
+      outputs: [{ address: addr }],
+    } as unknown as BuiltTx;
+
+    const confirmedHash = await waitForTx(mockYaci, fakeBuilt, addr, 5_000);
+    expect(confirmedHash).toBe(rehashedOnChain);
   });
 });

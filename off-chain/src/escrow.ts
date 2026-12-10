@@ -1,6 +1,8 @@
 import {
   applyParamsToScript,
   type BuiltTx,
+  deserializeAddress,
+  guard,
   mint,
   networkConfig,
   type NetworkInput,
@@ -14,6 +16,7 @@ import {
   type Signer,
   slotAt,
   spend,
+  timeAt,
   toMeshUtxo,
   TxBuilder,
   type TxWallet,
@@ -27,10 +30,16 @@ import {
   type MidnightGateRedeemerData,
 } from "3scrow-midnight";
 
+import {
+  isMultisigArbiterAuthorization,
+  type MultisigArbiterAuthorization,
+} from "./arbiter-panel.js";
 import { buildMidnightGateAuthorizer } from "./midnight-gate.js";
 import { decodeProtocolSettingsUtxo, findSettingsUtxo } from "./settings.js";
 import {
+  ACTION_DELIVERY_PROOF,
   ACTION_DISPUTE_VERDICT,
+  ACTION_KYC_COMPLIANCE,
   type AssetClass,
   assetClassUnit,
   type Blueprint,
@@ -62,6 +71,8 @@ import {
   MAX_HOLDBACK_BPS,
   MAX_MILESTONES,
   MAX_TOTAL_FEE_BPS,
+  MAX_TX_WINDOW_MS,
+  type MidnightActionCode,
   MIN_ESCROW_ADA,
   normalizeHex,
   type ParsedEscrowUtxo,
@@ -77,8 +88,10 @@ import {
 } from "./types.js";
 import { buildHoldbackOutputParts, type VestingDatum } from "./vesting-holdback.js";
 
-/** Default validity window (ms) for transactions that anchor timestamps to the upper bound. */
-export const DEFAULT_TX_TTL_MS = 120_000;
+/** Default bounded validity window (5 minutes, within on-chain `MAX_TX_WINDOW_MS = 1_800_000`). */
+export const DEFAULT_TX_TTL_MS = 300_000;
+
+export type PartyAuthorizer = ScriptAuthorizer | MultisigArbiterAuthorization;
 
 export type EscrowScripts = {
   script: PlutusScript;
@@ -93,13 +106,20 @@ export type EscrowContractInput = {
   wallet: TxWallet;
   settings: SettingsRef;
   midnightGateScript?: PlutusScript;
-  /** Optional CIP-33 reference script UTxO for `escrow_vault` (recommended so KYC/dispute txs stay well below 16 KB). */
+  /** Optional CIP-33 reference script UTxO for `escrow_vault`. */
   escrowReferenceScript?: UTxO | SeedUtxo;
   /** Optional CIP-33 reference script UTxO for `midnight_gate`. */
   midnightGateReferenceScript?: UTxO | SeedUtxo;
   blueprint?: Blueprint;
-  /** Default validity window (ms) for timestamp-anchored actions. */
+  /** Default bounded validity window (ms, must be in 1..=MAX_TX_WINDOW_MS). */
   defaultTtlMs?: number;
+};
+
+export type CreateDealMilestoneInput = {
+  amount: bigint;
+  specHash: string;
+  /** Per-milestone POSIX ms delivery deadline (monotonic across milestones). */
+  deadline: number;
 };
 
 export type CreateDealInput = {
@@ -110,8 +130,7 @@ export type CreateDealInput = {
   seller?: Credential;
   broker?: BrokerConfig | null;
   stablecoin: AssetClass;
-  milestones: Array<{ amount: bigint; specHash: string }>;
-  deliveryDeadline: number;
+  milestones: CreateDealMilestoneInput[];
   inspectionPeriodMs: number;
   holdbackBps?: number;
   holdbackDurationMs?: number;
@@ -138,8 +157,58 @@ export type MidnightAuthOptions = {
 export type EscrowUtxoInput = UTxO | ParsedEscrowUtxo;
 
 /**
+ * Compute a slot-aligned, bounded `[validFrom, validUntil)` validity window
+ * satisfying on-chain `time.bounded_upper_bound(tx.validity_range, MAX_TX_WINDOW_MS)`.
+ */
+export function computeBoundedValidityWindow(params: {
+  network: NetworkInput;
+  nowMs: number;
+  ttlMs?: number;
+  minFromMs?: number;
+  maxUntilMs?: number;
+}): { validFrom: number; validUntil: number } {
+  const ttlMs = params.ttlMs ?? DEFAULT_TX_TTL_MS;
+  if (!Number.isSafeInteger(ttlMs) || ttlMs <= 0 || ttlMs > MAX_TX_WINDOW_MS) {
+    throw new Error(
+      `Transaction validity window ttlMs must be in 1..=${MAX_TX_WINDOW_MS}, got ${ttlMs}`,
+    );
+  }
+  const cfg = networkConfig(params.network);
+  const validFrom =
+    params.minFromMs !== undefined
+      ? timeAt(cfg, slotAt(cfg, Math.max(params.nowMs, params.minFromMs), "up"))
+      : timeAt(cfg, slotAt(cfg, params.nowMs, "down"));
+
+  const uncappedUntil = validFrom + ttlMs;
+  const targetUntil =
+    params.maxUntilMs !== undefined
+      ? Math.min(uncappedUntil, params.maxUntilMs)
+      : uncappedUntil;
+  const validUntil = timeAt(cfg, slotAt(cfg, targetUntil, "down"));
+
+  if (validUntil <= validFrom) {
+    throw new Error(
+      params.maxUntilMs !== undefined
+        ? `Validity window is empty: lower bound (${validFrom}) meets or exceeds deadline (${params.maxUntilMs})`
+        : `Validity window is empty: validFrom (${validFrom}) >= validUntil (${validUntil})`,
+    );
+  }
+  if (validUntil - validFrom > MAX_TX_WINDOW_MS) {
+    throw new Error(
+      `Validity window (${validUntil - validFrom} ms) exceeds on-chain maximum (${MAX_TX_WINDOW_MS} ms)`,
+    );
+  }
+  if (params.maxUntilMs !== undefined && validUntil > params.maxUntilMs) {
+    throw new Error(
+      `Validity upper bound (${validUntil}) exceeds deadline (${params.maxUntilMs})`,
+    );
+  }
+  return { validFrom, validUntil };
+}
+
+/**
  * Deploy any Plutus V3 validator as a CIP-33 reference script UTxO.
- * Omitting explicit lovelace lets MeshJS v2 compute exact Conway min-UTxO deposit.
+ * Omitting explicit lovelace lets MeshJS v2 compute the exact Conway min-UTxO deposit.
  */
 export async function deployReferenceScript(params: {
   provider: CardanoProvider;
@@ -169,7 +238,7 @@ export async function deployReferenceScript(params: {
   };
 }
 
-/** Pure derivation of the parameterized `escrow_vault` multivalidator script and address. */
+/** Pure derivation of the parameterized `escrow_vault` multivalidator enterprise script and address. */
 export function deriveEscrowScripts(
   settings: Pick<SettingsRef, "policyId" | "tokenName">,
   networkId: CardanoNetworkId,
@@ -201,6 +270,26 @@ function maxBigInt(a: bigint, b: bigint): bigint {
   return a > b ? a : b;
 }
 
+function resolvePartyAuthorizationParts(
+  credential: Credential,
+  authorizer?: PartyAuthorizer,
+): PartEntry[] {
+  if (isMultisigArbiterAuthorization(authorizer)) {
+    return [
+      ...authorizationParts(credential, authorizer.authorizer),
+      ...authorizer.signerParts,
+    ];
+  }
+  return authorizationParts(credential, authorizer);
+}
+
+function extraSignerParts(requiredSigners?: readonly string[]): PartEntry[] {
+  if (!requiredSigners || requiredSigners.length === 0) return [];
+  return requiredSigners.map((keyHash, idx) =>
+    guard.pubKey({ keyHash: normalizeHex(keyHash, 28, `requiredSigners[${idx}]`) }),
+  );
+}
+
 function taggedPayoutOutput(
   recipient: string,
   stablecoin: AssetClass,
@@ -223,7 +312,6 @@ function taggedPayoutOutput(
 
 function buildOptionalPayoutOutputs(params: {
   datum: EscrowDatum;
-  config: EscrowConfig;
   milestoneIdx: number;
   sellerAmount: bigint;
   brokerAmount: bigint;
@@ -269,7 +357,7 @@ function buildOptionalPayoutOutputs(params: {
   if (params.treasuryAmount > 0n) {
     parts.push(
       taggedPayoutOutput(
-        params.config.feeTreasury,
+        params.datum.feeTreasury,
         params.datum.stablecoin,
         params.treasuryAmount,
         params.payoutMinAda,
@@ -309,6 +397,15 @@ export class EscrowContract {
     this.escrowRefConfig = input.escrowReferenceScript;
     this.midnightGateRefConfig = input.midnightGateReferenceScript;
     this.defaultTtlMs = input.defaultTtlMs ?? DEFAULT_TX_TTL_MS;
+    if (
+      !Number.isSafeInteger(this.defaultTtlMs) ||
+      this.defaultTtlMs <= 0 ||
+      this.defaultTtlMs > MAX_TX_WINDOW_MS
+    ) {
+      throw new Error(
+        `defaultTtlMs must be in 1..=${MAX_TX_WINDOW_MS}, got ${this.defaultTtlMs}`,
+      );
+    }
     const netCfg = networkConfig(input.network);
     this.networkId = netCfg.networkId === 1 ? 1 : 0;
     this.builder = new TxBuilder({ network: input.network, provider: input.provider });
@@ -351,19 +448,10 @@ export class EscrowContract {
     return this.scripts;
   }
 
-  /**
-   * Align a target upper bound (POSIX ms) down to an exact slot start so Plutus V3
-   * sees the exact integer written in `funded_at`, `delivered_at`, `disputed_at`, or `start_time`.
-   */
-  private alignUpperBound(targetMs: number): number {
-    const slot = slotAt(networkConfig(this.network), targetMs, "down");
-    return this.builder.timeAt(slot);
-  }
-
   /** Align a target lower bound (POSIX ms) up to an exact slot start (`>= targetMs`). */
   private alignLowerBound(targetMs: number): number {
-    const slot = slotAt(networkConfig(this.network), targetMs, "up");
-    return this.builder.timeAt(slot);
+    const cfg = networkConfig(this.network);
+    return timeAt(cfg, slotAt(cfg, targetMs, "up"));
   }
 
   private parseEscrowUtxo(utxo: UTxO): ParsedEscrowUtxo | null {
@@ -414,19 +502,27 @@ export class EscrowContract {
 
   private async resolveMidnightAuthParts(
     datum: EscrowDatum,
-    config: EscrowConfig,
     options: MidnightAuthOptions,
+    expectedActionCode?: MidnightActionCode,
   ): Promise<PartEntry[]> {
     if (options.midnightAuthorizer) {
-      return authorizationParts(config.midnightGate, options.midnightAuthorizer);
+      return authorizationParts(datum.midnightGate, options.midnightAuthorizer);
     }
-    if (config.midnightGate.kind === "key") {
-      return authorizationParts(config.midnightGate, undefined);
+    if (datum.midnightGate.kind === "key") {
+      return authorizationParts(datum.midnightGate, undefined);
     }
     const gateScript = options.midnightGateScript ?? this.midnightGateScript;
     if (!options.midnightAttestation || !gateScript) {
       throw new Error(
         "This transition requires Midnight gate authorization: provide `midnightAttestation` and `midnightGateScript` (or `midnightAuthorizer`).",
+      );
+    }
+    if (
+      expectedActionCode !== undefined &&
+      options.midnightAttestation.actionCode !== expectedActionCode
+    ) {
+      throw new Error(
+        `This transition requires Midnight actionCode=${expectedActionCode}, got ${options.midnightAttestation.actionCode}`,
       );
     }
     if (options.midnightAttestation.dealId.toLowerCase() !== datum.dealId.toLowerCase()) {
@@ -442,7 +538,7 @@ export class EscrowContract {
     }
     const refUtxo = await this.midnightGateRefUtxo(options.midnightGateReferenceScript);
     return authorizationParts(
-      config.midnightGate,
+      datum.midnightGate,
       buildMidnightGateAuthorizer(gateScript, options.midnightAttestation, refUtxo),
     );
   }
@@ -504,11 +600,19 @@ export class EscrowContract {
 
     const buyerCred = input.buyer ?? credentialFromAddress(input.buyerAddress);
     const sellerCred = input.seller ?? credentialFromAddress(input.sellerAddress);
-    if (!credentialsEqual(credentialFromAddress(input.buyerAddress), buyerCred)) {
-      throw new Error("buyerAddress payment credential must match buyer credential");
+    // Enforce payment-credential coupling for key parties while allowing Script
+    // credentials (multisig_arbiter or DAO) to name a decoupled spendable payout address.
+    if (
+      buyerCred.kind === "key" &&
+      !credentialsEqual(credentialFromAddress(input.buyerAddress), buyerCred)
+    ) {
+      throw new Error("buyerAddress payment credential must match key buyer credential");
     }
-    if (!credentialsEqual(credentialFromAddress(input.sellerAddress), sellerCred)) {
-      throw new Error("sellerAddress payment credential must match seller credential");
+    if (
+      sellerCred.kind === "key" &&
+      !credentialsEqual(credentialFromAddress(input.sellerAddress), sellerCred)
+    ) {
+      throw new Error("sellerAddress payment credential must match key seller credential");
     }
 
     const isAllowedCoin = config.allowedStablecoins.some(
@@ -528,14 +632,27 @@ export class EscrowContract {
       );
     }
     let totalAmount = 0n;
+    let prevDeadline = 0;
     const milestones = input.milestones.map((m, idx) => {
       if (m.amount <= 0n) {
         throw new Error(`Milestone ${idx} amount must be > 0`);
       }
+      if (!Number.isSafeInteger(m.deadline) || m.deadline <= 0) {
+        throw new Error(
+          `Milestone ${idx} deadline must be a positive POSIX ms timestamp, got ${m.deadline}`,
+        );
+      }
+      if (idx > 0 && m.deadline < prevDeadline) {
+        throw new Error(
+          `Milestone ${idx} deadline (${m.deadline}) must be >= previous milestone deadline (${prevDeadline})`,
+        );
+      }
+      prevDeadline = m.deadline;
       totalAmount += m.amount;
       return {
         amount: m.amount,
         specHash: normalizeHex(m.specHash, 32, `milestones[${idx}].specHash`),
+        deadline: m.deadline,
         released: false,
       };
     });
@@ -574,6 +691,11 @@ export class EscrowContract {
     }
     const termsHash = normalizeHex(input.termsHash, 32, "termsHash");
 
+    const parsedScriptAddr = deserializeAddress(this.scripts.address);
+    if (parsedScriptAddr.stakeCredentialHash || parsedScriptAddr.scriptHash !== this.scripts.scriptHash) {
+      throw new Error("Escrow vault must lock strictly at the enterprise script address (no stake credential)");
+    }
+
     const { utxos } = await this.builder.readPayer(this.wallet);
     const seed =
       input.seedUtxo ??
@@ -605,13 +727,17 @@ export class EscrowContract {
       totalAmount,
       milestones,
       currentMilestone: 0,
-      deliveryDeadline: input.deliveryDeadline,
       inspectionPeriodMs: input.inspectionPeriodMs,
       holdbackBps,
       holdbackDurationMs,
       requireMidnightKyc: input.requireMidnightKyc ?? false,
       termsHash,
       minAdaLovelace,
+      protocolFeeBps: config.protocolFeeBps,
+      feeTreasury: config.feeTreasury,
+      midnightGate: config.midnightGate,
+      disputeTimeoutMs: config.disputeTimeoutMs,
+      vestingScriptHash: config.vestingScriptHash,
       status: { kind: "AwaitingFunding" },
     };
 
@@ -644,25 +770,56 @@ export class EscrowContract {
   async fundEscrow(
     escrowInput: EscrowUtxoInput,
     options: MidnightAuthOptions & {
-      buyerAuthorizer?: ScriptAuthorizer;
+      buyerAuthorizer?: PartyAuthorizer;
+      /** Explicit expected refund/payout address for buyer verification (useful for Script buyers). */
+      expectedBuyerAddress?: string;
+      /** Allow funding a Script buyer deal whose buyerAddress differs from the payer change address. */
+      allowScriptBuyerAddress?: boolean;
+      coSigners?: Signer[];
       now?: number;
       ttlMs?: number;
     } = {},
   ): Promise<{ built: BuiltTx; nextDatum: EscrowDatum }> {
-    const { utxo, datum } = this.resolveEscrowInput(escrowInput);
+    const { utxo, datum, lovelace } = this.resolveEscrowInput(escrowInput);
     if (datum.status.kind !== "AwaitingFunding") {
       throw new Error(`Cannot fund deal in status ${datum.status.kind}`);
     }
 
-    const { utxo: settingsUtxo, config } = await this.requireSettings();
+    // Verify full buyerAddress (payment + stake credential) before funding so a seller-created
+    // deal cannot hijack the buyer's stake credential or redirect terminal refunds.
+    if (options.expectedBuyerAddress !== undefined) {
+      if (datum.buyerAddress !== options.expectedBuyerAddress) {
+        throw new Error(
+          `Deal buyerAddress (${datum.buyerAddress}) does not match expected buyer address (${options.expectedBuyerAddress})`,
+        );
+      }
+    } else if (!(datum.buyer.kind === "script" && options.allowScriptBuyerAddress === true)) {
+      const { changeAddress } = await this.builder.readPayer(this.wallet);
+      if (datum.buyerAddress !== changeAddress) {
+        throw new Error(
+          `Deal buyerAddress (${datum.buyerAddress}) does not match funding wallet address (${changeAddress}); verify stake credential or pass expectedBuyerAddress`,
+        );
+      }
+    }
+
+    const firstMilestone = datum.milestones[0];
+    if (!firstMilestone) {
+      throw new Error("EscrowDatum has no milestones");
+    }
+
     const now = options.now ?? (await chainTime(this.provider));
-    const upperMs = this.alignUpperBound(now + (options.ttlMs ?? this.defaultTtlMs));
+    const { validFrom, validUntil } = computeBoundedValidityWindow({
+      network: this.network,
+      nowMs: now,
+      ttlMs: options.ttlMs ?? this.defaultTtlMs,
+      maxUntilMs: firstMilestone.deadline,
+    });
 
     const nextDatum: EscrowDatum = {
       ...datum,
       status: {
         kind: "Funded",
-        fundedAt: upperMs,
+        fundedAt: validUntil,
         deliveredAt: null,
         deliveryHash: null,
       },
@@ -670,9 +827,10 @@ export class EscrowContract {
 
     const beaconUnit = this.scripts.policyId + datum.dealId;
     const stableUnit = assetClassUnit(datum.stablecoin);
+    const continuingLovelace = maxBigInt(datum.minAdaLovelace, lovelace);
     const escrowScript = await this.escrowScriptInput();
     const midnightParts = datum.requireMidnightKyc
-      ? await this.resolveMidnightAuthParts(datum, config, options)
+      ? await this.resolveMidnightAuthParts(datum, options, ACTION_KYC_COMPLIANCE)
       : [];
     const parts: PartEntry[] = [
       spend.plutus({
@@ -684,20 +842,22 @@ export class EscrowContract {
       output({
         address: utxo.output.address,
         value: {
-          lovelace: datum.minAdaLovelace,
+          lovelace: continuingLovelace,
           [beaconUnit]: 1n,
           [stableUnit]: datum.totalAmount,
         },
         datum: { type: "inline", data: escrowDatumToData(nextDatum) },
         label: "escrowContinuing",
       }),
-      referenceInput({ utxo: settingsUtxo, label: "settings" }),
-      validity({ until: upperMs }),
-      authorizationParts(datum.buyer, options.buyerAuthorizer),
+      validity({ from: validFrom, until: validUntil }),
+      ...resolvePartyAuthorizationParts(datum.buyer, options.buyerAuthorizer),
       ...midnightParts,
     ];
 
     const built = await this.builder.build(parts, { payer: this.wallet });
+    if (options.coSigners && options.coSigners.length > 0) {
+      await built.sign({ signers: options.coSigners });
+    }
     return { built, nextDatum };
   }
 
@@ -705,7 +865,8 @@ export class EscrowContract {
     escrowInput: EscrowUtxoInput,
     options: {
       actor?: "buyer" | "seller";
-      authorizer?: ScriptAuthorizer;
+      authorizer?: PartyAuthorizer;
+      coSigners?: Signer[];
     } = {},
   ): Promise<BuiltTx> {
     const { utxo, datum } = this.resolveEscrowInput(escrowInput);
@@ -717,7 +878,7 @@ export class EscrowContract {
     const actorCred = actor === "seller" ? datum.seller : datum.buyer;
     const escrowScript = await this.escrowScriptInput();
 
-    return this.builder.build(
+    const built = await this.builder.build(
       [
         spend.plutus({
           utxo,
@@ -744,52 +905,63 @@ export class EscrowContract {
           },
           "buyerMinAdaReturn",
         ),
-        authorizationParts(actorCred, options.authorizer),
+        ...resolvePartyAuthorizationParts(actorCred, options.authorizer),
       ],
       { payer: this.wallet },
     );
+    if (options.coSigners && options.coSigners.length > 0) {
+      await built.sign({ signers: options.coSigners });
+    }
+    return built;
   }
 
   async markDelivered(
     escrowInput: EscrowUtxoInput,
     deliveryHash: string,
-    options: {
-      sellerAuthorizer?: ScriptAuthorizer;
+    options: MidnightAuthOptions & {
+      sellerAuthorizer?: PartyAuthorizer;
+      coSigners?: Signer[];
       now?: number;
       ttlMs?: number;
     } = {},
   ): Promise<{ built: BuiltTx; nextDatum: EscrowDatum }> {
-    const { utxo, datum, remainingStablecoin } = this.resolveEscrowInput(escrowInput);
+    const { utxo, datum, remainingStablecoin, lovelace } =
+      this.resolveEscrowInput(escrowInput);
     if (datum.status.kind !== "Funded" || datum.status.deliveredAt !== null) {
       throw new Error("Deal must be Funded with no pending delivery to markDelivered");
+    }
+    const activeMilestone = datum.milestones[datum.currentMilestone];
+    if (!activeMilestone || activeMilestone.released) {
+      throw new Error(`Milestone ${datum.currentMilestone} is not active or already released`);
     }
 
     const cleanDeliveryHash = normalizeHex(deliveryHash, 32, "deliveryHash");
     const now = options.now ?? (await chainTime(this.provider));
-    const rawUpper = Math.min(
-      now + (options.ttlMs ?? this.defaultTtlMs),
-      datum.deliveryDeadline,
-    );
-    const upperMs = this.alignUpperBound(rawUpper);
-    if (upperMs > datum.deliveryDeadline) {
-      throw new Error(
-        `Validity upper bound (${upperMs}) exceeds deliveryDeadline (${datum.deliveryDeadline})`,
-      );
-    }
+    const { validFrom, validUntil } = computeBoundedValidityWindow({
+      network: this.network,
+      nowMs: now,
+      ttlMs: options.ttlMs ?? this.defaultTtlMs,
+      maxUntilMs: activeMilestone.deadline,
+    });
 
     const nextDatum: EscrowDatum = {
       ...datum,
       status: {
         kind: "Funded",
         fundedAt: datum.status.fundedAt,
-        deliveredAt: upperMs,
+        deliveredAt: validUntil,
         deliveryHash: cleanDeliveryHash,
       },
     };
 
     const beaconUnit = this.scripts.policyId + datum.dealId;
     const stableUnit = assetClassUnit(datum.stablecoin);
+    const continuingLovelace = maxBigInt(datum.minAdaLovelace, lovelace);
     const escrowScript = await this.escrowScriptInput();
+    const optionalMidnight =
+      options.midnightAttestation || options.midnightAuthorizer
+        ? await this.resolveMidnightAuthParts(datum, options, ACTION_DELIVERY_PROOF)
+        : [];
     const built = await this.builder.build(
       [
         spend.plutus({
@@ -806,30 +978,36 @@ export class EscrowContract {
         output({
           address: utxo.output.address,
           value: {
-            lovelace: datum.minAdaLovelace,
+            lovelace: continuingLovelace,
             [beaconUnit]: 1n,
             [stableUnit]: remainingStablecoin,
           },
           datum: { type: "inline", data: escrowDatumToData(nextDatum) },
           label: "escrowContinuing",
         }),
-        validity({ until: upperMs }),
-        authorizationParts(datum.seller, options.sellerAuthorizer),
+        validity({ from: validFrom, until: validUntil }),
+        ...resolvePartyAuthorizationParts(datum.seller, options.sellerAuthorizer),
+        ...optionalMidnight,
       ],
       { payer: this.wallet },
     );
 
+    if (options.coSigners && options.coSigners.length > 0) {
+      await built.sign({ signers: options.coSigners });
+    }
     return { built, nextDatum };
   }
 
   async approveMilestone(
     escrowInput: EscrowUtxoInput,
     options: MidnightAuthOptions & {
-      buyerAuthorizer?: ScriptAuthorizer;
+      buyerAuthorizer?: PartyAuthorizer;
+      coSigners?: Signer[];
       payoutMinAda?: bigint;
     } = {},
   ): Promise<{ built: BuiltTx; nextDatum: EscrowDatum }> {
-    const { utxo, datum, remainingStablecoin } = this.resolveEscrowInput(escrowInput);
+    const { utxo, datum, remainingStablecoin, lovelace } =
+      this.resolveEscrowInput(escrowInput);
     if (datum.status.kind !== "Funded") {
       throw new Error(`Cannot approveMilestone in status ${datum.status.kind}`);
     }
@@ -842,10 +1020,9 @@ export class EscrowContract {
       throw new Error(`Milestone ${datum.currentMilestone} is not releasable`);
     }
 
-    const { utxo: settingsUtxo, config } = await this.requireSettings();
     const split = calcMilestoneSplit(
       activeMilestone.amount,
-      config.protocolFeeBps,
+      datum.protocolFeeBps,
       datum.broker,
     );
     const nextRemaining = remainingStablecoin - activeMilestone.amount;
@@ -870,10 +1047,11 @@ export class EscrowContract {
 
     const beaconUnit = this.scripts.policyId + datum.dealId;
     const stableUnit = assetClassUnit(datum.stablecoin);
+    const continuingLovelace = maxBigInt(datum.minAdaLovelace, lovelace);
     const payoutMinAda = options.payoutMinAda ?? DEFAULT_PAYOUT_MIN_ADA;
     const escrowScript = await this.escrowScriptInput();
     const midnightParts = datum.requireMidnightKyc
-      ? await this.resolveMidnightAuthParts(datum, config, options)
+      ? await this.resolveMidnightAuthParts(datum, options, ACTION_KYC_COMPLIANCE)
       : [];
 
     const parts: PartEntry[] = [
@@ -885,7 +1063,6 @@ export class EscrowContract {
       }),
       ...buildOptionalPayoutOutputs({
         datum,
-        config,
         milestoneIdx: datum.currentMilestone,
         sellerAmount: split.sellerNet,
         brokerAmount: split.brokerFee,
@@ -895,26 +1072,29 @@ export class EscrowContract {
       output({
         address: utxo.output.address,
         value: {
-          lovelace: datum.minAdaLovelace,
+          lovelace: continuingLovelace,
           [beaconUnit]: 1n,
           [stableUnit]: nextRemaining,
         },
         datum: { type: "inline", data: escrowDatumToData(nextDatum) },
         label: "escrowContinuing",
       }),
-      referenceInput({ utxo: settingsUtxo, label: "settings" }),
-      authorizationParts(datum.buyer, options.buyerAuthorizer),
+      ...resolvePartyAuthorizationParts(datum.buyer, options.buyerAuthorizer),
       ...midnightParts,
     ];
 
     const built = await this.builder.build(parts, { payer: this.wallet });
+    if (options.coSigners && options.coSigners.length > 0) {
+      await built.sign({ signers: options.coSigners });
+    }
     return { built, nextDatum };
   }
 
   async approveFinal(
     escrowInput: EscrowUtxoInput,
     options: MidnightAuthOptions & {
-      buyerAuthorizer?: ScriptAuthorizer;
+      buyerAuthorizer?: PartyAuthorizer;
+      coSigners?: Signer[];
       now?: number;
       ttlMs?: number;
       payoutMinAda?: bigint;
@@ -929,38 +1109,42 @@ export class EscrowContract {
       throw new Error("Active milestone is not the final milestone");
     }
 
-    const { utxo: settingsUtxo, config } = await this.requireSettings();
     const split = calcFinalSplit(
       remainingStablecoin,
-      config.protocolFeeBps,
+      datum.protocolFeeBps,
       datum.broker,
       datum.holdbackBps,
     );
     const payoutMinAda = options.payoutMinAda ?? DEFAULT_PAYOUT_MIN_ADA;
 
+    const now = options.now ?? (await chainTime(this.provider));
+    const { validFrom, validUntil } = computeBoundedValidityWindow({
+      network: this.network,
+      nowMs: now,
+      ttlMs: options.ttlMs ?? this.defaultTtlMs,
+    });
+
     let holdbackDatum: VestingDatum | null = null;
     const holdbackParts: PartEntry[] = [];
     if (split.holdbackAmount > 0n) {
-      const now = options.now ?? (await chainTime(this.provider));
-      const upperMs = this.alignUpperBound(now + (options.ttlMs ?? this.defaultTtlMs));
       const holdback = buildHoldbackOutputParts({
-        vestingScriptHash: config.vestingScriptHash,
+        vestingScriptHash: datum.vestingScriptHash,
         seller: datum.seller,
         buyer: datum.buyer,
         stablecoin: datum.stablecoin,
         holdbackAmount: split.holdbackAmount,
-        startTime: upperMs,
+        startTime: validUntil,
         holdbackDurationMs: datum.holdbackDurationMs,
         networkId: this.networkId,
         minUtxoLovelace: options.holdbackMinAda,
       });
       holdbackDatum = holdback.datum;
-      holdbackParts.push(...holdback.parts, validity({ until: upperMs }));
+      holdbackParts.push(...holdback.parts);
     }
 
     const escrowScript = await this.escrowScriptInput();
     const midnightParts = datum.requireMidnightKyc
-      ? await this.resolveMidnightAuthParts(datum, config, options)
+      ? await this.resolveMidnightAuthParts(datum, options, ACTION_KYC_COMPLIANCE)
       : [];
 
     const parts: PartEntry[] = [
@@ -979,7 +1163,6 @@ export class EscrowContract {
       }),
       ...buildOptionalPayoutOutputs({
         datum,
-        config,
         milestoneIdx: TERMINAL_MILESTONE_IDX,
         sellerAmount: split.immediateSeller,
         brokerAmount: split.brokerFee,
@@ -999,19 +1182,23 @@ export class EscrowContract {
         "buyerMinAdaReturn",
       ),
       ...holdbackParts,
-      referenceInput({ utxo: settingsUtxo, label: "settings" }),
-      authorizationParts(datum.buyer, options.buyerAuthorizer),
+      validity({ from: validFrom, until: validUntil }),
+      ...resolvePartyAuthorizationParts(datum.buyer, options.buyerAuthorizer),
       ...midnightParts,
     ];
 
     const built = await this.builder.build(parts, { payer: this.wallet });
+    if (options.coSigners && options.coSigners.length > 0) {
+      await built.sign({ signers: options.coSigners });
+    }
     return { built, holdbackDatum };
   }
 
   async autoRelease(
     escrowInput: EscrowUtxoInput,
     options: MidnightAuthOptions & {
-      sellerAuthorizer?: ScriptAuthorizer;
+      sellerAuthorizer?: PartyAuthorizer;
+      coSigners?: Signer[];
       now?: number;
       ttlMs?: number;
       payoutMinAda?: bigint;
@@ -1023,29 +1210,33 @@ export class EscrowContract {
     nextDatum: EscrowDatum | null;
     holdbackDatum: VestingDatum | null;
   }> {
-    const { utxo, datum, remainingStablecoin } = this.resolveEscrowInput(escrowInput);
+    const { utxo, datum, remainingStablecoin, lovelace } =
+      this.resolveEscrowInput(escrowInput);
     if (datum.status.kind !== "Funded" || datum.status.deliveredAt === null) {
       throw new Error("Deal must be Funded and marked delivered before autoRelease");
     }
 
-    const { utxo: settingsUtxo, config } = await this.requireSettings();
     const now = options.now ?? (await chainTime(this.provider));
     const threshold = datum.status.deliveredAt + datum.inspectionPeriodMs;
-    const validFrom = this.alignLowerBound(Math.max(now, threshold));
+    const { validFrom, validUntil } = computeBoundedValidityWindow({
+      network: this.network,
+      nowMs: now,
+      ttlMs: options.ttlMs ?? this.defaultTtlMs,
+      minFromMs: threshold,
+    });
     const payoutMinAda = options.payoutMinAda ?? DEFAULT_PAYOUT_MIN_ADA;
     const isFinal = datum.currentMilestone === datum.milestones.length - 1;
 
     const escrowScript = await this.escrowScriptInput();
-    const optionalMidnight =
-      options.midnightAttestation || options.midnightAuthorizer
-        ? await this.resolveMidnightAuthParts(datum, config, options)
-        : [];
+    const midnightParts = datum.requireMidnightKyc
+      ? await this.resolveMidnightAuthParts(datum, options, ACTION_KYC_COMPLIANCE)
+      : [];
 
     if (!isFinal) {
       const activeMilestone = datum.milestones[datum.currentMilestone]!;
       const split = calcMilestoneSplit(
         activeMilestone.amount,
-        config.protocolFeeBps,
+        datum.protocolFeeBps,
         datum.broker,
       );
       const nextRemaining = remainingStablecoin - activeMilestone.amount;
@@ -1065,6 +1256,7 @@ export class EscrowContract {
       };
       const beaconUnit = this.scripts.policyId + datum.dealId;
       const stableUnit = assetClassUnit(datum.stablecoin);
+      const continuingLovelace = maxBigInt(datum.minAdaLovelace, lovelace);
 
       const built = await this.builder.build(
         [
@@ -1076,7 +1268,6 @@ export class EscrowContract {
           }),
           ...buildOptionalPayoutOutputs({
             datum,
-            config,
             milestoneIdx: datum.currentMilestone,
             sellerAmount: split.sellerNet,
             brokerAmount: split.brokerFee,
@@ -1086,52 +1277,49 @@ export class EscrowContract {
           output({
             address: utxo.output.address,
             value: {
-              lovelace: datum.minAdaLovelace,
+              lovelace: continuingLovelace,
               [beaconUnit]: 1n,
               [stableUnit]: nextRemaining,
             },
             datum: { type: "inline", data: escrowDatumToData(nextDatum) },
             label: "escrowContinuing",
           }),
-          referenceInput({ utxo: settingsUtxo, label: "settings" }),
-          validity({ from: validFrom }),
-          authorizationParts(datum.seller, options.sellerAuthorizer),
-          ...optionalMidnight,
+          validity({ from: validFrom, until: validUntil }),
+          ...resolvePartyAuthorizationParts(datum.seller, options.sellerAuthorizer),
+          ...midnightParts,
         ],
         { payer: this.wallet },
       );
 
+      if (options.coSigners && options.coSigners.length > 0) {
+        await built.sign({ signers: options.coSigners });
+      }
       return { built, isFinal: false, nextDatum, holdbackDatum: null };
     }
 
     const split = calcFinalSplit(
       remainingStablecoin,
-      config.protocolFeeBps,
+      datum.protocolFeeBps,
       datum.broker,
       datum.holdbackBps,
     );
     let holdbackDatum: VestingDatum | null = null;
     const holdbackParts: PartEntry[] = [];
-    let validityPart: PartEntry = validity({ from: validFrom });
 
     if (split.holdbackAmount > 0n) {
-      const upperMs = this.alignUpperBound(
-        validFrom + (options.ttlMs ?? this.defaultTtlMs),
-      );
       const holdback = buildHoldbackOutputParts({
-        vestingScriptHash: config.vestingScriptHash,
+        vestingScriptHash: datum.vestingScriptHash,
         seller: datum.seller,
         buyer: datum.buyer,
         stablecoin: datum.stablecoin,
         holdbackAmount: split.holdbackAmount,
-        startTime: upperMs,
+        startTime: validUntil,
         holdbackDurationMs: datum.holdbackDurationMs,
         networkId: this.networkId,
         minUtxoLovelace: options.holdbackMinAda,
       });
       holdbackDatum = holdback.datum;
       holdbackParts.push(...holdback.parts);
-      validityPart = validity({ from: validFrom, until: upperMs });
     }
 
     const built = await this.builder.build(
@@ -1151,7 +1339,6 @@ export class EscrowContract {
         }),
         ...buildOptionalPayoutOutputs({
           datum,
-          config,
           milestoneIdx: TERMINAL_MILESTONE_IDX,
           sellerAmount: split.immediateSeller,
           brokerAmount: split.brokerFee,
@@ -1171,14 +1358,16 @@ export class EscrowContract {
           "buyerMinAdaReturn",
         ),
         ...holdbackParts,
-        referenceInput({ utxo: settingsUtxo, label: "settings" }),
-        validityPart,
-        authorizationParts(datum.seller, options.sellerAuthorizer),
-        ...optionalMidnight,
+        validity({ from: validFrom, until: validUntil }),
+        ...resolvePartyAuthorizationParts(datum.seller, options.sellerAuthorizer),
+        ...midnightParts,
       ],
       { payer: this.wallet },
     );
 
+    if (options.coSigners && options.coSigners.length > 0) {
+      await built.sign({ signers: options.coSigners });
+    }
     return { built, isFinal: true, nextDatum: null, holdbackDatum };
   }
 
@@ -1187,12 +1376,14 @@ export class EscrowContract {
     evidenceRoot: string,
     options: {
       raisedBy?: "buyer" | "seller";
-      authorizer?: ScriptAuthorizer;
+      authorizer?: PartyAuthorizer;
+      coSigners?: Signer[];
       now?: number;
       ttlMs?: number;
     } = {},
   ): Promise<{ built: BuiltTx; nextDatum: EscrowDatum }> {
-    const { utxo, datum, remainingStablecoin } = this.resolveEscrowInput(escrowInput);
+    const { utxo, datum, remainingStablecoin, lovelace } =
+      this.resolveEscrowInput(escrowInput);
     if (datum.status.kind !== "Funded") {
       throw new Error(`Cannot raiseDispute in status ${datum.status.kind}`);
     }
@@ -1201,22 +1392,29 @@ export class EscrowContract {
     const actor = await this.detectActor(datum, options.raisedBy);
     const raisedByBuyer = actor === "buyer";
     const actorCred = raisedByBuyer ? datum.buyer : datum.seller;
+    const wasDelivered = datum.status.deliveredAt !== null;
 
     const now = options.now ?? (await chainTime(this.provider));
-    const upperMs = this.alignUpperBound(now + (options.ttlMs ?? this.defaultTtlMs));
+    const { validFrom, validUntil } = computeBoundedValidityWindow({
+      network: this.network,
+      nowMs: now,
+      ttlMs: options.ttlMs ?? this.defaultTtlMs,
+    });
 
     const nextDatum: EscrowDatum = {
       ...datum,
       status: {
         kind: "Disputed",
-        disputedAt: upperMs,
+        disputedAt: validUntil,
         raisedByBuyer,
+        wasDelivered,
         evidenceRoot: cleanEvidenceRoot,
       },
     };
 
     const beaconUnit = this.scripts.policyId + datum.dealId;
     const stableUnit = assetClassUnit(datum.stablecoin);
+    const continuingLovelace = maxBigInt(datum.minAdaLovelace, lovelace);
     const escrowScript = await this.escrowScriptInput();
     const built = await this.builder.build(
       [
@@ -1234,19 +1432,22 @@ export class EscrowContract {
         output({
           address: utxo.output.address,
           value: {
-            lovelace: datum.minAdaLovelace,
+            lovelace: continuingLovelace,
             [beaconUnit]: 1n,
             [stableUnit]: remainingStablecoin,
           },
           datum: { type: "inline", data: escrowDatumToData(nextDatum) },
           label: "escrowContinuing",
         }),
-        validity({ until: upperMs }),
-        authorizationParts(actorCred, options.authorizer),
+        validity({ from: validFrom, until: validUntil }),
+        ...resolvePartyAuthorizationParts(actorCred, options.authorizer),
       ],
       { payer: this.wallet },
     );
 
+    if (options.coSigners && options.coSigners.length > 0) {
+      await built.sign({ signers: options.coSigners });
+    }
     return { built, nextDatum };
   }
 
@@ -1256,7 +1457,10 @@ export class EscrowContract {
       buyerBps: number;
       sellerBps: number;
       verdictHash: string;
-      arbiterAuthorizer?: ScriptAuthorizer;
+      arbiterAuthorizer?: PartyAuthorizer;
+      /** Extra required signer key hashes (optional when passing a `MultisigArbiterAuthorization`). */
+      requiredSigners?: readonly string[];
+      coSigners?: Signer[];
       payoutMinAda?: bigint;
     },
   ): Promise<BuiltTx> {
@@ -1299,10 +1503,9 @@ export class EscrowContract {
       }
     }
 
-    const { utxo: settingsUtxo, config } = await this.requireSettings();
     const split = calcDisputeSplit(
       remainingStablecoin,
-      config.protocolFeeBps,
+      datum.protocolFeeBps,
       datum.broker,
       options.buyerBps,
     );
@@ -1310,7 +1513,11 @@ export class EscrowContract {
     const buyerLovelace = maxBigInt(datum.minAdaLovelace, payoutMinAda);
 
     const escrowScript = await this.escrowScriptInput();
-    const midnightParts = await this.resolveMidnightAuthParts(datum, config, options);
+    const midnightParts = await this.resolveMidnightAuthParts(
+      datum,
+      options,
+      ACTION_DISPUTE_VERDICT,
+    );
 
     const parts: PartEntry[] = [
       spend.plutus({
@@ -1335,7 +1542,6 @@ export class EscrowContract {
       }),
       ...buildOptionalPayoutOutputs({
         datum,
-        config,
         milestoneIdx: TERMINAL_MILESTONE_IDX,
         sellerAmount: split.sellerNet,
         brokerAmount: split.brokerFee,
@@ -1354,12 +1560,16 @@ export class EscrowContract {
         },
         "payoutBuyer",
       ),
-      referenceInput({ utxo: settingsUtxo, label: "settings" }),
-      authorizationParts(datum.arbiter, options.arbiterAuthorizer),
+      ...resolvePartyAuthorizationParts(datum.arbiter, options.arbiterAuthorizer),
+      ...extraSignerParts(options.requiredSigners),
       ...midnightParts,
     ];
 
-    return this.builder.build(parts, { payer: this.wallet });
+    const built = await this.builder.build(parts, { payer: this.wallet });
+    if (options.coSigners && options.coSigners.length > 0) {
+      await built.sign({ signers: options.coSigners });
+    }
+    return built;
   }
 
   /**
@@ -1372,8 +1582,8 @@ export class EscrowContract {
     options: {
       buyerBps: number;
       sellerBps: number;
-      buyerAuthorizer?: ScriptAuthorizer;
-      sellerAuthorizer?: ScriptAuthorizer;
+      buyerAuthorizer?: PartyAuthorizer;
+      sellerAuthorizer?: PartyAuthorizer;
       coSigners?: Signer[];
       payoutMinAda?: bigint;
     },
@@ -1394,10 +1604,9 @@ export class EscrowContract {
       );
     }
 
-    const { utxo: settingsUtxo, config } = await this.requireSettings();
     const split = calcMutualSplit(
       remainingStablecoin,
-      config.protocolFeeBps,
+      datum.protocolFeeBps,
       datum.broker,
       options.buyerBps,
     );
@@ -1428,7 +1637,6 @@ export class EscrowContract {
         }),
         ...buildOptionalPayoutOutputs({
           datum,
-          config,
           milestoneIdx: TERMINAL_MILESTONE_IDX,
           sellerAmount: split.sellerNet,
           brokerAmount: split.brokerFee,
@@ -1447,9 +1655,8 @@ export class EscrowContract {
           },
           "payoutBuyer",
         ),
-        referenceInput({ utxo: settingsUtxo, label: "settings" }),
-        authorizationParts(datum.buyer, options.buyerAuthorizer),
-        authorizationParts(datum.seller, options.sellerAuthorizer),
+        ...resolvePartyAuthorizationParts(datum.buyer, options.buyerAuthorizer),
+        ...resolvePartyAuthorizationParts(datum.seller, options.sellerAuthorizer),
       ],
       { payer: this.wallet },
     );
@@ -1463,7 +1670,8 @@ export class EscrowContract {
   async timeoutRefund(
     escrowInput: EscrowUtxoInput,
     options: {
-      buyerAuthorizer?: ScriptAuthorizer;
+      buyerAuthorizer?: PartyAuthorizer;
+      coSigners?: Signer[];
       now?: number;
     } = {},
   ): Promise<BuiltTx> {
@@ -1473,13 +1681,17 @@ export class EscrowContract {
         "Deal must be Funded with no delivery recorded to claim timeoutRefund",
       );
     }
+    const activeMilestone = datum.milestones[datum.currentMilestone];
+    if (!activeMilestone) {
+      throw new Error(`Milestone ${datum.currentMilestone} not found in EscrowDatum`);
+    }
 
     const now = options.now ?? (await chainTime(this.provider));
-    const validFrom = this.alignLowerBound(Math.max(now, datum.deliveryDeadline));
+    const validFrom = this.alignLowerBound(Math.max(now, activeMilestone.deadline));
     const buyerLovelace = maxBigInt(datum.minAdaLovelace, DEFAULT_PAYOUT_MIN_ADA);
 
     const escrowScript = await this.escrowScriptInput();
-    return this.builder.build(
+    const built = await this.builder.build(
       [
         spend.plutus({
           utxo,
@@ -1507,17 +1719,25 @@ export class EscrowContract {
           "buyerRefund",
         ),
         validity({ from: validFrom }),
-        authorizationParts(datum.buyer, options.buyerAuthorizer),
+        ...resolvePartyAuthorizationParts(datum.buyer, options.buyerAuthorizer),
       ],
       { payer: this.wallet },
     );
+    if (options.coSigners && options.coSigners.length > 0) {
+      await built.sign({ signers: options.coSigners });
+    }
+    return built;
   }
 
   async arbiterTimeoutFallback(
     escrowInput: EscrowUtxoInput,
     options: {
-      buyerAuthorizer?: ScriptAuthorizer;
+      actor?: "buyer" | "seller";
+      authorizer?: PartyAuthorizer;
+      buyerAuthorizer?: PartyAuthorizer;
+      coSigners?: Signer[];
       now?: number;
+      payoutMinAda?: bigint;
     } = {},
   ): Promise<BuiltTx> {
     const { utxo, datum, remainingStablecoin } = this.resolveEscrowInput(escrowInput);
@@ -1525,14 +1745,28 @@ export class EscrowContract {
       throw new Error(`Cannot claim arbiterTimeoutFallback in status ${datum.status.kind}`);
     }
 
-    const { utxo: settingsUtxo, config } = await this.requireSettings();
+    const actor = await this.detectActor(datum, options.actor);
+    const actorCred = actor === "seller" ? datum.seller : datum.buyer;
+    const actorAuth = options.authorizer ?? options.buyerAuthorizer;
+
     const now = options.now ?? (await chainTime(this.provider));
-    const threshold = datum.status.disputedAt + config.disputeTimeoutMs;
+    const threshold = datum.status.disputedAt + datum.disputeTimeoutMs;
     const validFrom = this.alignLowerBound(Math.max(now, threshold));
-    const buyerLovelace = maxBigInt(datum.minAdaLovelace, DEFAULT_PAYOUT_MIN_ADA);
+    const payoutMinAda = options.payoutMinAda ?? DEFAULT_PAYOUT_MIN_ADA;
+    const buyerLovelace = maxBigInt(datum.minAdaLovelace, payoutMinAda);
+
+    // Pre-delivery dispute timeouts refund 100% to buyer (0 fees); post-delivery
+    // dispute timeouts settle 50/50 via calcMutualSplit.
+    const buyerBps = datum.status.wasDelivered ? 5_000 : BPS_DENOMINATOR;
+    const split = calcMutualSplit(
+      remainingStablecoin,
+      datum.protocolFeeBps,
+      datum.broker,
+      buyerBps,
+    );
 
     const escrowScript = await this.escrowScriptInput();
-    return this.builder.build(
+    const built = await this.builder.build(
       [
         spend.plutus({
           utxo,
@@ -1549,23 +1783,34 @@ export class EscrowContract {
           },
           assets: { [datum.dealId]: -1n },
         }),
+        ...buildOptionalPayoutOutputs({
+          datum,
+          milestoneIdx: TERMINAL_MILESTONE_IDX,
+          sellerAmount: split.sellerNet,
+          brokerAmount: split.brokerFee,
+          treasuryAmount: split.protocolFee,
+          payoutMinAda,
+        }),
         taggedPayoutOutput(
           datum.buyerAddress,
           datum.stablecoin,
-          remainingStablecoin,
+          split.buyerShare,
           buyerLovelace,
           {
             dealId: datum.dealId,
             milestoneIdx: TERMINAL_MILESTONE_IDX,
             roleTag: ROLE_BUYER,
           },
-          "buyerRefund",
+          datum.status.wasDelivered ? "payoutBuyer" : "buyerRefund",
         ),
-        referenceInput({ utxo: settingsUtxo, label: "settings" }),
         validity({ from: validFrom }),
-        authorizationParts(datum.buyer, options.buyerAuthorizer),
+        ...resolvePartyAuthorizationParts(actorCred, actorAuth),
       ],
       { payer: this.wallet },
     );
+    if (options.coSigners && options.coSigners.length > 0) {
+      await built.sign({ signers: options.coSigners });
+    }
+    return built;
   }
 }

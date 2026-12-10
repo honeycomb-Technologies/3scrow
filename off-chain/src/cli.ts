@@ -43,10 +43,11 @@ async function printStatus(): Promise<void> {
   const validators = getBundledValidators();
   const tusdcx = getTestStablecoinInfo();
   console.log("Bundled 3scrow Plutus V3 validators:");
-  console.log(`  escrow_vault:    ${validators.escrowVault.length} hex chars`);
-  console.log(`  midnight_gate:   ${validators.midnightGate.length} hex chars`);
+  console.log(`  escrow_vault:     ${validators.escrowVault.length} hex chars`);
+  console.log(`  midnight_gate:    ${validators.midnightGate.length} hex chars`);
+  console.log(`  multisig_arbiter: ${validators.multisigArbiter.length} hex chars`);
   console.log(
-    `  test_stablecoin: ${validators.testStablecoin.length} hex chars (policy ${tusdcx.descriptor.policyId})`,
+    `  test_stablecoin:  ${validators.testStablecoin.length} hex chars (policy ${tusdcx.descriptor.policyId})`,
   );
   console.log("");
 
