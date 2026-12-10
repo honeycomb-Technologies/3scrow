@@ -1,7 +1,7 @@
 {
   "name": "3scrow-off-chain",
-  "version": "0.0.0",
-  "description": "Off-chain GiftCard + contracts-library Settings bindings for 3scrow — importable as a library",
+  "version": "0.1.0",
+  "description": "Browser-safe MeshJS v2 + ContractsLibrary v0.2.0 off-chain SDK, Preprod deployer, and Yaci DevKit integration suite for 3scrow",
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
@@ -17,7 +17,8 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "deployments"
   ],
   "engines": {
     "node": ">=22"
@@ -30,10 +31,13 @@
     "typecheck": "tsc --noEmit",
     "prestart": "npm run bundle-blueprint",
     "start": "tsx src/cli.ts",
+    "predeploy-preprod": "npm run bundle-blueprint",
+    "deploy-preprod": "tsx src/deploy-preprod.ts",
     "pretest": "npm run bundle-blueprint",
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
+    "3scrow-midnight": "file:../midnight",
     "@contracts-library/meshjs": "0.2.0",
     "@meshsdk/core": "2.0.1",
     "dotenv": "^16.4.0"
