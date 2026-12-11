@@ -63,6 +63,14 @@ export interface DealDashboardProps {
     dealId: string,
     params: { readonly buyerBps: number; readonly sellerBps: number },
   ) => Promise<void>;
+  readonly pendingPartialTx: {
+    readonly dealId: string;
+    readonly action: string;
+    readonly partialTxHex: string;
+    readonly missingCount: number;
+  } | null;
+  readonly onCosignPartialTx: (partialTxHex: string) => Promise<void>;
+  readonly onClearPendingPartialTx: () => void;
   readonly onTimeoutRefund: (dealId: string) => Promise<void>;
   readonly onArbiterTimeoutFallback: (dealId: string) => Promise<void>;
   readonly onClaimHoldback: (holdbackId: string) => Promise<void>;
@@ -119,6 +127,8 @@ export function DealDashboard(props: DealDashboardProps) {
   );
   const [disputeAttachment, setDisputeAttachment] = useState("Inspection-Report.pdf");
   const [mutualBuyerBps, setMutualBuyerBps] = useState(5000);
+  const [cosignInput, setCosignInput] = useState("");
+  const [copiedPartial, setCopiedPartial] = useState(false);
   const [decryptedTitles, setDecryptedTitles] = useState<Record<string, string>>({});
 
   useEffect(() => {
@@ -167,7 +177,22 @@ export function DealDashboard(props: DealDashboardProps) {
         : role === "seller"
           ? deal.datum.seller
           : deal.datum.arbiter;
-    return credentialsEqual(props.walletState.credential, target);
+    if (credentialsEqual(props.walletState.credential, target)) return true;
+    if (
+      role === "arbiter" &&
+      deal.datum.arbiter.kind === "script" &&
+      props.walletState.credential.kind === "key" &&
+      props.deploymentState.status === "loaded" &&
+      props.deploymentState.deployment.multisigArbiter &&
+      props.deploymentState.deployment.multisigArbiter.scriptHash.toLowerCase() ===
+        deal.datum.arbiter.hash.toLowerCase()
+    ) {
+      const connectedHash = props.walletState.credential.hash.toLowerCase();
+      return props.deploymentState.deployment.multisigArbiter.members.some(
+        (m) => m.toLowerCase() === connectedHash,
+      );
+    }
+    return false;
   };
 
   return (
@@ -735,7 +760,7 @@ export function DealDashboard(props: DealDashboardProps) {
 
                                     {drawer?.kind === "mutual" &&
                                       drawer.dealId === deal.dealId && (
-                                        <div className="space-y-2 border-t border-zinc-200 pt-3">
+                                        <div className="space-y-3 border-t border-zinc-200 pt-3">
                                           <div className="flex items-center justify-between font-mono text-xs text-zinc-700">
                                             <span>Buyer {(mutualBuyerBps / 100).toFixed(0)}%</span>
                                             <span>
@@ -768,13 +793,93 @@ export function DealDashboard(props: DealDashboardProps) {
                                                   buyerBps: mutualBuyerBps,
                                                   sellerBps: 10_000 - mutualBuyerBps,
                                                 });
-                                                setDrawer(null);
+                                                if (props.appMode === "demo") setDrawer(null);
                                               }}
                                               className="rounded-md bg-zinc-950 px-3 py-1.5 text-xs font-medium text-white hover:bg-zinc-800"
                                             >
-                                              Confirm split
+                                              {props.appMode === "live"
+                                                ? "Sign split"
+                                                : "Confirm split"}
                                             </button>
                                           </div>
+
+                                          {props.appMode === "live" &&
+                                            props.pendingPartialTx &&
+                                            props.pendingPartialTx.dealId === deal.dealId && (
+                                              <div className="space-y-2 border-t border-zinc-200 pt-3">
+                                                <div className="flex items-center justify-between text-xs">
+                                                  <span className="font-medium text-zinc-900">
+                                                    Partial CBOR ({props.pendingPartialTx.missingCount}{" "}
+                                                    signature needed)
+                                                  </span>
+                                                  <div className="flex items-center gap-3">
+                                                    <button
+                                                      type="button"
+                                                      onClick={async () => {
+                                                        try {
+                                                          await navigator.clipboard.writeText(
+                                                            props.pendingPartialTx!.partialTxHex,
+                                                          );
+                                                          setCopiedPartial(true);
+                                                          setTimeout(
+                                                            () => setCopiedPartial(false),
+                                                            1500,
+                                                          );
+                                                        } catch {}
+                                                      }}
+                                                      className="font-medium text-zinc-950 hover:underline"
+                                                    >
+                                                      {copiedPartial ? "Copied" : "Copy CBOR"}
+                                                    </button>
+                                                    <button
+                                                      type="button"
+                                                      onClick={props.onClearPendingPartialTx}
+                                                      className="text-zinc-400 hover:text-zinc-800"
+                                                    >
+                                                      Dismiss
+                                                    </button>
+                                                  </div>
+                                                </div>
+                                                <textarea
+                                                  readOnly
+                                                  rows={2}
+                                                  value={props.pendingPartialTx.partialTxHex}
+                                                  className="w-full rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 font-mono text-[11px] text-zinc-600"
+                                                />
+                                              </div>
+                                            )}
+
+                                          {props.appMode === "live" && (
+                                            <div className="space-y-2 border-t border-zinc-200 pt-3">
+                                              <label className="block text-xs text-zinc-500">
+                                                Counterparty co-sign (paste partial tx CBOR)
+                                              </label>
+                                              <div className="flex gap-2">
+                                                <input
+                                                  type="text"
+                                                  value={cosignInput}
+                                                  onChange={(e) => setCosignInput(e.target.value)}
+                                                  placeholder="84a400..."
+                                                  className="flex-1 rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 font-mono text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
+                                                />
+                                                <button
+                                                  type="button"
+                                                  disabled={
+                                                    props.busyAction === "cosign" ||
+                                                    cosignInput.trim().length < 40
+                                                  }
+                                                  onClick={async () => {
+                                                    await props.onCosignPartialTx(cosignInput);
+                                                    setCosignInput("");
+                                                    setDrawer(null);
+                                                  }}
+                                                  className="rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-zinc-50 disabled:opacity-35"
+                                                >
+                                                  Co-sign &amp; submit
+                                                </button>
+                                              </div>
+                                            </div>
+                                          )}
                                         </div>
                                       )}
                                   </div>

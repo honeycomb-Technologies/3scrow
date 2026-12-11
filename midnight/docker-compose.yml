@@ -1,0 +1,44 @@
+services:
+  midnight-node:
+    image: midnightntwrk/midnight-node:latest
+    container_name: 3scrow-midnight-node
+    environment:
+      - CFG_PRESET=dev
+    ports:
+      - "127.0.0.1:9944:9944"
+    volumes:
+      - midnight-node-data:/data
+    restart: unless-stopped
+
+  indexer-standalone:
+    image: midnightntwrk/indexer-standalone:latest
+    container_name: 3scrow-midnight-indexer
+    depends_on:
+      - midnight-node
+    environment:
+      - APP__APPLICATION__NETWORK_ID=undeployed
+      - APP__INFRA__NODE__URL=ws://midnight-node:9944
+      - APP__INFRA__STORAGE__CNN_URL=/data/indexer.sqlite
+      - APP__INFRA__API__PORT=8088
+      - APP__INFRA__SECRET=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      - APP__INFRA__SPO_NODE__BLOCKFROST_ID=local-dev-placeholder
+    ports:
+      - "127.0.0.1:8088:8088"
+    volumes:
+      - midnight-indexer-data:/data
+    restart: unless-stopped
+
+  proof-server:
+    image: midnightntwrk/proof-server:9.0.2
+    container_name: 3scrow-midnight-proof-server
+    command: ["midnight-proof-server", "--network", "undeployed"]
+    ports:
+      - "127.0.0.1:6300:6300"
+    volumes:
+      - midnight-proof-cache:/root/.cache/midnight
+    restart: unless-stopped
+
+volumes:
+  midnight-node-data:
+  midnight-indexer-data:
+  midnight-proof-cache:

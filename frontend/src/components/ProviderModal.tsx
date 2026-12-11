@@ -2,6 +2,7 @@ import { useState } from "react";
 import { RefreshCw, X } from "lucide-react";
 import type { MidnightLiveDiagnostics, MidnightMode } from "3scrow-midnight";
 
+import { checkAttestorSeedMatch } from "../lib/midnight-store.js";
 import {
   type CardanoProviderKind,
   resolveCardanoEndpoint,
@@ -17,6 +18,7 @@ export interface ProviderModalProps {
   readonly onReset: () => void;
   readonly midnightDiagnostics: MidnightLiveDiagnostics | null;
   readonly onProbeMidnight: () => Promise<void>;
+  readonly expectedAttestorPks?: readonly string[];
 }
 
 export function ProviderModal(props: ProviderModalProps) {
@@ -243,7 +245,22 @@ export function ProviderModal(props: ProviderModalProps) {
             )}
 
             <div className="space-y-1">
-              <label className="block text-xs text-zinc-600">Attestor seed (dev / demo)</label>
+              <div className="flex items-center justify-between">
+                <label className="block text-xs text-zinc-600">Attestor seed (dev / demo)</label>
+                {props.expectedAttestorPks && props.expectedAttestorPks.length > 0 && (
+                  <span
+                    className={`font-mono text-[11px] ${
+                      checkAttestorSeedMatch(attestorSeed, props.expectedAttestorPks)
+                        ? "text-emerald-700"
+                        : "text-amber-600"
+                    }`}
+                  >
+                    {checkAttestorSeedMatch(attestorSeed, props.expectedAttestorPks)
+                      ? "Matches Preprod gate"
+                      : "Mismatch with Preprod gate"}
+                  </span>
+                )}
+              </div>
               <input
                 type="password"
                 value={attestorSeed}

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BrowserWallet, type UTxO } from "@meshsdk/core";
+import { BrowserWallet, TxBuilder, type UTxO } from "@meshsdk/core";
 import {
   assetClassUnit,
   BPS_DENOMINATOR,
   buildHoldbackDatum,
+  buildMultisigArbiterAuthorizer,
   calcDisputeSplit,
   calcFinalSplit,
   calcMilestoneSplit,
@@ -17,6 +18,7 @@ import {
   decodeProtocolSettingsUtxo,
   DEFAULT_ESCROW_MIN_ADA,
   deriveMidnightGate,
+  deriveMultisigArbiter,
   type EscrowConfig,
   EscrowContract,
   type EscrowDatum,
@@ -68,6 +70,7 @@ import type {
 import { formatTokenAmount, formatUsd } from "./fees.js";
 import {
   buildDealKycRegistry,
+  checkAttestorSeedMatch,
   computeDealPartyCommitments,
   createPrivacyEngine,
   deriveDealPartySecrets,
@@ -194,6 +197,14 @@ export interface UseEscrowAppReturn {
     dealId: string,
     params: { readonly buyerBps: number; readonly sellerBps: number },
   ) => Promise<void>;
+  readonly pendingPartialTx: {
+    readonly dealId: string;
+    readonly action: string;
+    readonly partialTxHex: string;
+    readonly missingCount: number;
+  } | null;
+  readonly clearPendingPartialTx: () => void;
+  readonly cosignAndSubmitPartialTx: (partialTxHex: string) => Promise<void>;
   readonly timeoutRefund: (dealId: string) => Promise<void>;
   readonly arbiterTimeoutFallback: (dealId: string) => Promise<void>;
   readonly claimHoldback: (holdbackId: string) => Promise<void>;
@@ -252,6 +263,12 @@ export function useEscrowApp(): UseEscrowAppReturn {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [chainError, setChainError] = useState<string | null>(null);
   const [activityLog, setActivityLog] = useState<ActivityEntry[]>([]);
+  const [pendingPartialTx, setPendingPartialTx] = useState<{
+    readonly dealId: string;
+    readonly action: string;
+    readonly partialTxHex: string;
+    readonly missingCount: number;
+  } | null>(null);
   const [midnightDiagnostics, setMidnightDiagnostics] =
     useState<MidnightLiveDiagnostics | null>(null);
 
@@ -681,11 +698,25 @@ export function useEscrowApp(): UseEscrowAppReturn {
     return demoParties.buyer.address;
   }, [appMode, demoParties, demoRole, walletState]);
 
+  const assertLiveAttestorSeedMatches = useCallback(() => {
+    if (appMode !== "live" || deploymentState.status !== "loaded") return;
+    const matched = checkAttestorSeedMatch(
+      runtimeSettings.midnight.attestorSeed,
+      deploymentState.deployment.midnightGate.attestorPks,
+    );
+    if (!matched) {
+      throw new Error(
+        "Configured Midnight attestor seed does not match the deployed Preprod midnight_gate keys. Update Attestor seed in Provider settings.",
+      );
+    }
+  }, [appMode, deploymentState, runtimeSettings.midnight.attestorSeed]);
+
   const buildFreshKycAttestation = useCallback(
     async (
       deal: UnifiedDeal,
       role: "buyer" | "seller",
     ): Promise<{ readonly attestation: MidnightAttestation; readonly newlyProved: boolean }> => {
+      assertLiveAttestorSeedMatches();
       const engine = getActiveEngine();
       const snapshot = engine.getDealLedgerSnapshot(deal.dealId);
       const roleAlreadyProved =
@@ -756,7 +787,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
         };
       }
     },
-    [appMode, getActiveEngine, runtimeSettings.midnight],
+    [appMode, assertLiveAttestorSeedMatches, getActiveEngine, runtimeSettings.midnight],
   );
 
   const buildVerdictAttestation = useCallback(
@@ -766,6 +797,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
       sellerBps: number,
       ruling: VerdictRuling,
     ): Promise<{ verdictHashHex: string; attestation: MidnightAttestation }> => {
+      assertLiveAttestorSeedMatches();
       const engine = getActiveEngine();
       const partySecrets =
         deal.privateVault?.partySecrets ?? deriveDealPartySecrets(deal.dealId);
@@ -818,7 +850,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
         };
       }
     },
-    [appMode, getActiveEngine, runtimeSettings.midnight],
+    [appMode, assertLiveAttestorSeedMatches, getActiveEngine, runtimeSettings.midnight],
   );
 
   const mintFaucet = useCallback(
@@ -2282,14 +2314,75 @@ export function useEscrowApp(): UseEscrowAppReturn {
         if (walletState.status !== "connected" || !deal.parsedUtxo) {
           throw new Error("Connect the Arbiter Preprod wallet to execute resolveDispute.");
         }
-        const { escrow } = createLiveEscrowClient(walletState.wallet);
+        const { escrow, provider } = createLiveEscrowClient(walletState.wallet);
+        let arbiterAuthorizer:
+          | ReturnType<typeof buildMultisigArbiterAuthorizer>
+          | undefined;
+        if (
+          deal.datum.arbiter.kind === "script" &&
+          deploymentState.status === "loaded" &&
+          deploymentState.deployment.multisigArbiter &&
+          deploymentState.deployment.multisigArbiter.scriptHash.toLowerCase() ===
+            deal.datum.arbiter.hash.toLowerCase()
+        ) {
+          const cfg = deploymentState.deployment.multisigArbiter;
+          const arbiterInfo = deriveMultisigArbiter(
+            cfg.members,
+            cfg.threshold,
+            cfg.networkId,
+          );
+          let arbiterRefUtxo: UTxO | undefined;
+          if (cfg.referenceScriptUtxo) {
+            const refUtxos = await provider.fetchUTxOs(
+              cfg.referenceScriptUtxo.txHash,
+              cfg.referenceScriptUtxo.outputIndex,
+            );
+            arbiterRefUtxo =
+              refUtxos.find(
+                (u) => u.input.outputIndex === cfg.referenceScriptUtxo!.outputIndex,
+              ) ?? refUtxos[0];
+          }
+          const connectedHash =
+            walletState.credential.kind === "key"
+              ? walletState.credential.hash.toLowerCase()
+              : null;
+          const orderedSigners =
+            connectedHash && cfg.members.some((m) => m.toLowerCase() === connectedHash)
+              ? [
+                  connectedHash,
+                  ...cfg.members.filter((m) => m.toLowerCase() !== connectedHash),
+                ].slice(0, cfg.threshold)
+              : cfg.members.slice(0, cfg.threshold);
+          arbiterAuthorizer = buildMultisigArbiterAuthorizer(
+            arbiterInfo,
+            orderedSigners,
+            arbiterRefUtxo,
+          );
+        }
+
         const built = await escrow.resolveDispute(deal.parsedUtxo, {
           buyerBps: params.buyerBps,
           sellerBps: params.sellerBps,
           verdictHash: verdictHashHex,
           midnightAttestation: attestation,
+          ...(arbiterAuthorizer ? { arbiterAuthorizer } : {}),
         });
         await built.sign();
+        if (built.missing.length > 0) {
+          setPendingPartialTx({
+            dealId,
+            action: "Resolve dispute",
+            partialTxHex: built.partialTx,
+            missingCount: built.missing.length,
+          });
+          pushActivity({
+            kind: "info",
+            title: "Dispute ruling partially signed",
+            detail: `${built.missing.length} additional arbiter signature(s) required. Copy the partial CBOR to co-sign.`,
+            isLiveTx: true,
+          });
+          return;
+        }
         await built.submit();
 
         if (deal.privateVault) {
@@ -2325,7 +2418,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
       appMode,
       buildVerdictAttestation,
       createLiveEscrowClient,
-      deploymentState.defaults,
+      deploymentState,
       findDeal,
       getActiveEngine,
       persistVault,
@@ -2390,14 +2483,21 @@ export function useEscrowApp(): UseEscrowAppReturn {
         });
         await built.sign();
         if (built.missing.length > 0) {
+          setPendingPartialTx({
+            dealId,
+            action: "Mutual split",
+            partialTxHex: built.partialTx,
+            missingCount: built.missing.length,
+          });
           pushActivity({
             kind: "info",
-            title: "Mutual Override partially signed",
-            detail: `Signed by current wallet. ${built.missing.length} counterparty witness still required before submission.`,
+            title: "Mutual split partially signed",
+            detail: `Copy the partial CBOR below for the counterparty to co-sign (${built.missing.length} signature missing).`,
             isLiveTx: true,
           });
           return;
         }
+        setPendingPartialTx(null);
         await built.submit();
         pushActivity({
           kind: "success",
@@ -2427,6 +2527,72 @@ export function useEscrowApp(): UseEscrowAppReturn {
       refreshLiveState,
       walletState,
     ],
+  );
+
+  const cosignAndSubmitPartialTx = useCallback(
+    async (partialTxHex: string) => {
+      const cleanHex = partialTxHex.trim();
+      if (!/^[0-9a-fA-F]+$/.test(cleanHex) || cleanHex.length < 40) {
+        pushActivity({
+          kind: "error",
+          title: "Invalid partial transaction CBOR",
+          detail: "Paste a valid hex-encoded partially signed Cardano transaction.",
+          isLiveTx: true,
+        });
+        return;
+      }
+      if (walletState.status !== "connected") {
+        pushActivity({
+          kind: "error",
+          title: "Wallet required",
+          detail: "Connect the counterparty Preprod wallet to co-sign and submit.",
+          isLiveTx: true,
+        });
+        return;
+      }
+      setBusyAction("cosign");
+      try {
+        const provider = createCardanoProvider(runtimeSettings.cardano);
+        const builder = new TxBuilder({ network: "preprod", provider });
+        const restored = await builder.fromCbor(cleanHex);
+        await restored.sign({ signers: walletState.wallet });
+        if (restored.missing.length > 0) {
+          setPendingPartialTx({
+            dealId: pendingPartialTx?.dealId ?? "cosign",
+            action: pendingPartialTx?.action ?? "Co-sign transaction",
+            partialTxHex: restored.partialTx,
+            missingCount: restored.missing.length,
+          });
+          pushActivity({
+            kind: "info",
+            title: "Additional witness added",
+            detail: `${restored.missing.length} signature(s) still missing. Copy the updated CBOR for the remaining signer.`,
+            isLiveTx: true,
+          });
+          return;
+        }
+        await restored.submit();
+        setPendingPartialTx(null);
+        pushActivity({
+          kind: "success",
+          title: "Co-signed transaction submitted on Preprod",
+          detail: "All required witnesses verified and transaction dispatched.",
+          txHash: restored.txHash,
+          isLiveTx: true,
+        });
+        void refreshLiveState();
+      } catch (error) {
+        pushActivity({
+          kind: "error",
+          title: "Co-sign failed",
+          detail: error instanceof Error ? error.message : String(error),
+          isLiveTx: true,
+        });
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [pendingPartialTx, pushActivity, refreshLiveState, runtimeSettings.cardano, walletState],
   );
 
   const timeoutRefund = useCallback(
@@ -2807,6 +2973,9 @@ export function useEscrowApp(): UseEscrowAppReturn {
     submitEvidence,
     resolveDispute,
     mutualOverride,
+    pendingPartialTx,
+    clearPendingPartialTx: () => setPendingPartialTx(null),
+    cosignAndSubmitPartialTx,
     timeoutRefund,
     arbiterTimeoutFallback,
     claimHoldback,

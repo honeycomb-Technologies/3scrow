@@ -18,9 +18,22 @@ test: _install
     @if [ ! -f build/escrow_privacy/contract/index.js ]; then compact compile --skip-zk contracts/escrow_privacy.compact build/escrow_privacy; fi
     @npm run --silent test
 
-# Start the local Midnight Preprod Proof Server (Ledger 9 / proof-server 9.0.2)
+# Start the local Midnight standalone devnet (midnight-node + indexer-standalone + proof-server:9.0.2)
+devnet-up:
+    docker compose up -d
+
+# Stop the local Midnight standalone devnet
+devnet-down:
+    docker compose down
+
+# Deploy escrow_privacy.compact to the local Midnight devnet and prove all 5 circuits via proof-server:9.0.2
+deploy-devnet: _install
+    @if [ ! -f build/escrow_privacy/keys/proveCompliance.prover ]; then compact compile contracts/escrow_privacy.compact build/escrow_privacy; fi
+    @npx tsx scripts/deploy-devnet.ts
+
+# Start the local Midnight Preprod Proof Server only (Ledger 9 / proof-server 9.0.2)
 proof-server:
-    docker run --rm -p 6300:6300 midnightntwrk/proof-server:9.0.2 -- midnight-proof-server --network preprod
+    docker run --rm -p 127.0.0.1:6300:6300 midnightntwrk/proof-server:9.0.2 -- midnight-proof-server --network preprod
 
 # Remove compiled artifacts and installed dependencies
 clean:

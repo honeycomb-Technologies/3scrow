@@ -141,4 +141,16 @@ describe("Midnight v0.2.0 privacy store and seeded sandbox", () => {
     );
     expect(verified.valid).toBe(true);
   });
+
+  it("verifies Midnight attestor seed parity against deployed midnight_gate public keys", async () => {
+    const { checkAttestorSeedMatch } = await import("../midnight-store.js");
+    const { deriveDeterministicAttestorKeyPairs } = await import("3scrow-midnight");
+
+    const expectedPks = deriveDeterministicAttestorKeyPairs(3, "matching-seed-v1").map(
+      (p) => p.publicKeyHex,
+    );
+    expect(checkAttestorSeedMatch("matching-seed-v1", expectedPks)).toBe(true);
+    expect(checkAttestorSeedMatch("wrong-seed-v1", expectedPks)).toBe(false);
+    expect(checkAttestorSeedMatch("", expectedPks)).toBe(false);
+  });
 });

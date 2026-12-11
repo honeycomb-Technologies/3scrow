@@ -96,6 +96,9 @@ export function App() {
             onAutoRelease={app.autoRelease}
             onRaiseDispute={app.raiseDispute}
             onMutualOverride={app.mutualOverride}
+            pendingPartialTx={app.pendingPartialTx}
+            onCosignPartialTx={app.cosignAndSubmitPartialTx}
+            onClearPendingPartialTx={app.clearPendingPartialTx}
             onTimeoutRefund={app.timeoutRefund}
             onArbiterTimeoutFallback={app.arbiterTimeoutFallback}
             onClaimHoldback={app.claimHoldback}
@@ -206,6 +209,11 @@ export function App() {
         onReset={app.resetRuntimeSettings}
         midnightDiagnostics={app.midnightDiagnostics}
         onProbeMidnight={app.refreshMidnightDiagnostics}
+        expectedAttestorPks={
+          app.deploymentState.status === "loaded"
+            ? app.deploymentState.deployment.midnightGate.attestorPks
+            : undefined
+        }
       />
     </div>
   );

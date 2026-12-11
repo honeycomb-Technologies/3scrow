@@ -100,6 +100,25 @@ export function resolveEngineAttestorKeyPairs(
   return deriveDeterministicAttestorKeyPairs(3, config.attestorSeed.trim());
 }
 
+/**
+ * Verify that the configured Midnight attestor seed derives the exact Ed25519
+ * public keys deployed inside the on-chain `midnight_gate` validator.
+ */
+export function checkAttestorSeedMatch(
+  attestorSeed: string,
+  expectedAttestorPks: readonly string[],
+): boolean {
+  const cleanSeed = attestorSeed.trim();
+  if (cleanSeed.length === 0 || expectedAttestorPks.length === 0) return false;
+  const derived = deriveDeterministicAttestorKeyPairs(
+    expectedAttestorPks.length,
+    cleanSeed,
+  ).map((pair) => pair.publicKeyHex.toLowerCase());
+  return expectedAttestorPks.every(
+    (pk, idx) => derived[idx] === pk.trim().toLowerCase(),
+  );
+}
+
 export function deriveDealViewingKeys(
   dealIdHex: string,
   masterSeed = DEFAULT_PARTY_MASTER_SEED,
