@@ -1,18 +1,5 @@
 import { useMemo, useState } from "react";
-import {
-  AlertTriangle,
-  Calculator,
-  Calendar,
-  CheckCircle2,
-  EyeOff,
-  Handshake,
-  Loader2,
-  Lock,
-  Plus,
-  ShieldCheck,
-  Sparkles,
-  Trash2,
-} from "lucide-react";
+import { ChevronDown, Loader2, Plus, Trash2 } from "lucide-react";
 import type { EscrowConfig } from "3scrow-off-chain";
 
 import type {
@@ -24,13 +11,10 @@ import {
   calcFinalSplit,
   compareEscrowComFees,
   formatBps,
-  formatDuration,
   formatTokenAmount,
   formatUsd,
   parseStablecoinUnits,
-  shortenHex,
 } from "../lib/fees.js";
-import { hashMilestoneSpec } from "../lib/midnight-store.js";
 import { getDemoParties } from "../lib/sandbox.js";
 
 export interface CreateDealFlowProps {
@@ -40,47 +24,34 @@ export interface CreateDealFlowProps {
   readonly onSubmitDeal: (form: CreateDealFormInput) => Promise<string>;
 }
 
-const DAY_MS = 86_400_000;
-
 const DEFAULT_MILESTONES: readonly MilestoneDraft[] = [
   {
     title: "Escrow Deposit & Asset Audit",
-    deliverables:
-      "Signed asset purchase schedule, clean title certificate, and repository escrow snapshot.",
-    acceptanceCriteria: "Buyer legal counsel confirms clean IP chain-of-title.",
+    deliverables: "Signed asset purchase schedule and repository snapshot.",
+    acceptanceCriteria: "Buyer confirms clean IP chain of title.",
     amountUsd: "15000",
     deadlineDays: 7,
   },
   {
-    title: "Registrar Transfer & Production Cutover",
-    deliverables:
-      "Domain EPP auth transfer confirmation, DNS control, and production credentials.",
-    acceptanceCriteria: "Full administrative control verified by Buyer DevOps.",
+    title: "Registrar Transfer & Cutover",
+    deliverables: "Domain transfer confirmation and production credentials.",
+    acceptanceCriteria: "Buyer confirms full administrative control.",
     amountUsd: "35000",
     deadlineDays: 14,
   },
 ];
 
-function formatFutureDate(daysFromNow: number): string {
-  const safeDays = Math.max(1, Math.round(daysFromNow));
-  return new Date(Date.now() + safeDays * DAY_MS).toLocaleDateString("en-US", {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  });
-}
-
 export function CreateDealFlow(props: CreateDealFlowProps) {
   const demoParties = useMemo(() => getDemoParties(), []);
 
-  const [title, setTitle] = useState("CloudCore.io Enterprise Asset & Domain Acquisition");
+  const [title, setTitle] = useState("CloudCore.io Asset Acquisition");
   const [description, setDescription] = useState(
-    "Milestone-gated acquisition of domain portfolio, production source repositories, and commercial SLA handover.",
+    "Milestone-gated transfer of domain portfolio and source repositories.",
   );
   const [ndaText, setNdaText] = useState(
-    "CONFIDENTIALITY & NON-DISCLOSURE COVENANT: Valuation, counterparty identities, source code schedules, and commercial terms are restricted strictly to Buyer, Seller, and designated Arbitrator via Midnight selective disclosure viewing keys.",
+    "Commercial terms, counterparty identities, and deliverables are restricted to Buyer, Seller, and Arbitrator via Midnight viewing keys.",
   );
-  const [governingLaw, setGoverningLaw] = useState("State of Delaware, United States");
+  const [governingLaw, setGoverningLaw] = useState("Delaware, United States");
   const [buyerLegalName, setBuyerLegalName] = useState("Meridian Acquisitions LLC");
   const [sellerLegalName, setSellerLegalName] = useState("CloudCore Engineering Ltd.");
 
@@ -104,17 +75,20 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
   const [holdbackBps, setHoldbackBps] = useState(1500);
   const [holdbackDurationDays, setHoldbackDurationDays] = useState(30);
   const [requireMidnightKyc, setRequireMidnightKyc] = useState(true);
+  const [showNdaFields, setShowNdaFields] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  const parsedAmounts = useMemo(() => {
-    return milestones.map((m) => {
-      try {
-        return parseStablecoinUnits(m.amountUsd || "0", 6);
-      } catch {
-        return 0n;
-      }
-    });
-  }, [milestones]);
+  const parsedAmounts = useMemo(
+    () =>
+      milestones.map((m) => {
+        try {
+          return parseStablecoinUnits(m.amountUsd || "0", 6);
+        } catch {
+          return 0n;
+        }
+      }),
+    [milestones],
+  );
 
   const totalUnits = useMemo(
     () => parsedAmounts.reduce((sum, amt) => sum + amt, 0n),
@@ -127,13 +101,10 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
     for (let i = 0; i < milestones.length; i += 1) {
       const current = milestones[i]!;
       if (!Number.isFinite(current.deadlineDays) || current.deadlineDays < 1) {
-        return `Milestone ${i + 1} deadline must be at least +1 day from now.`;
+        return `Milestone ${i + 1} deadline must be at least 1 day.`;
       }
-      if (i > 0) {
-        const previous = milestones[i - 1]!;
-        if (current.deadlineDays < previous.deadlineDays) {
-          return `Milestone ${i + 1} deadline (+${current.deadlineDays}d) must be >= Milestone ${i} deadline (+${previous.deadlineDays}d).`;
-        }
+      if (i > 0 && current.deadlineDays < milestones[i - 1]!.deadlineDays) {
+        return `Milestone ${i + 1} deadline must be on or after Milestone ${i}.`;
       }
     }
     return null;
@@ -192,7 +163,7 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
         ...prev,
         {
           title: `Milestone ${prev.length + 1}`,
-          deliverables: "Post-delivery verification & production sign-off.",
+          deliverables: "Verification and sign-off.",
           acceptanceCriteria: "Buyer acceptance within inspection window.",
           amountUsd: "10000",
           deadlineDays: lastDays + 7,
@@ -221,7 +192,7 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
       return;
     }
     if (totalUnits <= 0n) {
-      setFormError("Enter a positive stablecoin amount for each milestone.");
+      setFormError("Enter a positive amount for each milestone.");
       return;
     }
     if (deadlineViolation) {
@@ -229,11 +200,11 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
       return;
     }
     if (props.appMode === "live" && (!sellerAddress.trim() || !arbiterAddress.trim())) {
-      setFormError("Seller and Arbiter Cardano Preprod addresses are required in Live mode.");
+      setFormError("Seller and arbiter Preprod addresses are required in Live mode.");
       return;
     }
     if (enableBroker && props.appMode === "live" && !brokerAddress.trim()) {
-      setFormError("Broker Cardano Preprod address is required when broker split is enabled.");
+      setFormError("Broker Preprod address is required when broker commission is enabled.");
       return;
     }
 
@@ -263,612 +234,387 @@ export function CreateDealFlow(props: CreateDealFlowProps) {
     }
   };
 
-  const isSubmitting = props.busyAction === "create-deal";
+  const isBusy = props.busyAction === "create";
 
   return (
-    <form onSubmit={handleSubmit} className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-      <div className="space-y-5 lg:col-span-7">
-        <div>
-          <h1 className="text-lg font-semibold tracking-tight text-slate-50">
-            Create Non-Custodial Escrow Deal
-          </h1>
-          <p className="text-xs text-slate-400">
-            Confidential NDA &amp; terms encrypt client-side via Midnight AES-256-GCM; Cardano receives only 32-byte commitments and per-milestone deadlines.
-          </p>
+    <form onSubmit={handleSubmit} className="grid grid-cols-1 gap-10 lg:grid-cols-12">
+      {/* Left: Flat Hairline Form Sections */}
+      <div className="divide-y divide-zinc-200 lg:col-span-8">
+        <div className="pb-6">
+          <h1 className="text-base font-semibold tracking-tight text-zinc-950">New escrow deal</h1>
         </div>
 
-        {/* Section 1: Private Deal Terms & NDA (Midnight) */}
-        <section className="space-y-4 rounded-2xl border border-slate-800/90 bg-[#0f151e] p-5">
-          <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-            <div className="flex items-center gap-2">
-              <Lock className="h-4 w-4 text-indigo-400" />
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-                1. Confidential Terms &amp; NDA (Midnight Encrypted)
-              </h2>
-            </div>
-            <span className="inline-flex items-center gap-1 rounded-full border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[10px] font-medium text-indigo-300">
-              <EyeOff className="h-3 w-3" />
-              Off Public Cardano
-            </span>
+        {formError && (
+          <div className="border-l-2 border-red-600 py-3 pl-3 text-xs text-red-700">
+            {formError}
+          </div>
+        )}
+
+        {/* Counterparties */}
+        <section className="space-y-4 py-6">
+          <div className="flex items-center justify-between">
+            <h2 className="text-xs font-medium uppercase tracking-wider text-zinc-400">
+              Deal &amp; counterparties
+            </h2>
+            <button
+              type="button"
+              onClick={fillDemoAddresses}
+              className="text-xs text-zinc-500 transition hover:text-zinc-950"
+            >
+              Fill sample addresses
+            </button>
           </div>
 
-          <div className="space-y-3">
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-300">
-                Deal Title
-              </label>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <div className="sm:col-span-2">
+              <label className="mb-1 block text-xs text-zinc-600">Title (private)</label>
               <input
                 type="text"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                required
-                className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
+                className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
               />
             </div>
-
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-300">
-                Deal Scope &amp; Summary
-              </label>
-              <textarea
-                rows={2}
-                value={description}
-                onChange={(e) => setDescription(e.target.value)}
-                className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
-              />
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-300">
-                  Buyer Legal Entity
-                </label>
-                <input
-                  type="text"
-                  value={buyerLegalName}
-                  onChange={(e) => setBuyerLegalName(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-300">
-                  Seller Legal Entity
-                </label>
-                <input
-                  type="text"
-                  value={sellerLegalName}
-                  onChange={(e) => setSellerLegalName(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-300">
-                  Governing Law
-                </label>
-                <input
-                  type="text"
-                  value={governingLaw}
-                  onChange={(e) => setGoverningLaw(e.target.value)}
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-2 text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="mb-1 block text-xs font-medium text-slate-300">
-                Confidential NDA Clauses
-              </label>
-              <textarea
-                rows={3}
-                value={ndaText}
-                onChange={(e) => setNdaText(e.target.value)}
-                className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-2 font-mono text-[11px] leading-relaxed text-slate-200 focus:border-indigo-500 focus:outline-none"
-              />
+              <label className="mb-1 block text-xs text-zinc-600">Settlement asset</label>
+              <select
+                value={stablecoinSymbol}
+                onChange={(e) => setStablecoinSymbol(e.target.value as "tUSDCx" | "USDCx")}
+                className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
+              >
+                <option value="tUSDCx">tUSDCx (Preprod)</option>
+                <option value="USDCx">USDCx (Preprod)</option>
+              </select>
             </div>
           </div>
-        </section>
 
-        {/* Section 2: Counterparties & Atomic 3-Way Broker Split */}
-        <section className="space-y-4 rounded-2xl border border-slate-800/90 bg-[#0f151e] p-5">
-          <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-            <div className="flex items-center gap-2">
-              <Handshake className="h-4 w-4 text-emerald-400" />
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-                2. Counterparties &amp; Optional 3-Way Broker
-              </h2>
-            </div>
-            <button
-              type="button"
-              onClick={fillDemoAddresses}
-              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/60 px-2 py-1 text-[11px] text-slate-300 transition hover:bg-slate-800"
-            >
-              <Sparkles className="h-3 w-3 text-emerald-400" />
-              Fill Preprod Demo Addresses
-            </button>
-          </div>
-
-          <div className="space-y-3">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-300">
-                Seller Cardano Preprod Address
-              </label>
+              <label className="mb-1 block text-xs text-zinc-600">Seller address</label>
               <input
                 type="text"
                 value={sellerAddress}
                 onChange={(e) => setSellerAddress(e.target.value)}
                 placeholder="addr_test1..."
-                className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none"
+                className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
               />
             </div>
-
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-300">
-                Arbiter / Multisig Panel Address
-              </label>
+              <label className="mb-1 block text-xs text-zinc-600">Arbiter address</label>
               <input
                 type="text"
                 value={arbiterAddress}
                 onChange={(e) => setArbiterAddress(e.target.value)}
                 placeholder="addr_test1..."
-                className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none"
+                className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
               />
             </div>
-
-            <div className="rounded-xl border border-slate-800 bg-[#0b1017] p-3.5">
-              <label className="flex cursor-pointer items-center justify-between">
-                <div>
-                  <div className="text-xs font-semibold text-slate-200">
-                    Atomic 3-Way Broker Split
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    Automatically route M&amp;A / domain broker commission on every milestone payout.
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={enableBroker}
-                  onChange={(e) => setEnableBroker(e.target.checked)}
-                  className="h-4 w-4 accent-emerald-500"
-                />
-              </label>
-
-              {enableBroker && (
-                <div className="mt-3 grid grid-cols-1 gap-3 border-t border-slate-800 pt-3 sm:grid-cols-3">
-                  <div className="sm:col-span-2">
-                    <label className="mb-1 block text-[11px] font-medium text-slate-400">
-                      Broker Payout Address
-                    </label>
-                    <input
-                      type="text"
-                      value={brokerAddress}
-                      onChange={(e) => setBrokerAddress(e.target.value)}
-                      placeholder="addr_test1..."
-                      className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-1.5 font-mono text-xs text-slate-100 focus:border-emerald-500 focus:outline-none"
-                    />
-                  </div>
-                  <div>
-                    <label className="mb-1 block text-[11px] font-medium text-slate-400">
-                      Commission ({formatBps(brokerFeeBps)})
-                    </label>
-                    <input
-                      type="number"
-                      min={1}
-                      max={2000}
-                      value={brokerFeeBps}
-                      onChange={(e) =>
-                        setBrokerFeeBps(Math.min(2000, Math.max(1, Number(e.target.value) || 1)))
-                      }
-                      className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-1.5 font-mono text-xs tabular-nums text-slate-100 focus:border-emerald-500 focus:outline-none"
-                    />
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        </section>
-
-        {/* Section 3: Stablecoin & Per-Milestone Deadlines */}
-        <section className="space-y-4 rounded-2xl border border-slate-800/90 bg-[#0f151e] p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
-            <div>
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-200">
-                3. Stablecoin &amp; Milestone Schedule (Per-Milestone Deadlines)
-              </h2>
-              <p className="mt-0.5 text-[11px] text-slate-400">
-                Each milestone carries its own monotonic delivery deadline on-chain (m[i] &gt;= m[i-1]).
-              </p>
-            </div>
-            <div className="inline-flex rounded-lg border border-slate-800 bg-[#090d12] p-0.5 text-xs">
-              {(["tUSDCx", "USDCx"] as const).map((symbol) => (
-                <button
-                  key={symbol}
-                  type="button"
-                  onClick={() => setStablecoinSymbol(symbol)}
-                  className={`rounded-md px-3 py-1 font-mono text-xs font-medium transition ${
-                    stablecoinSymbol === symbol
-                      ? "bg-emerald-500/20 text-emerald-300"
-                      : "text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  {symbol}
-                </button>
-              ))}
-            </div>
           </div>
 
-          <div className="space-y-3">
-            {milestones.map((m, idx) => {
-              const specHash = hashMilestoneSpec(m);
-              const prevDays = idx > 0 ? milestones[idx - 1]!.deadlineDays : 1;
-              const isNonMonotonic = idx > 0 && m.deadlineDays < prevDays;
-              return (
-                <div
-                  key={`draft-m-${idx}`}
-                  className={`space-y-2.5 rounded-xl border bg-[#0b1017] p-3.5 ${
-                    isNonMonotonic ? "border-amber-500/50" : "border-slate-800"
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-slate-200">
-                      Milestone {idx + 1}
-                      {idx === milestones.length - 1 && (
-                        <span className="ml-2 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] font-normal text-slate-400">
-                          Final Release
-                        </span>
-                      )}
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono text-[10px] text-indigo-300/80">
-                        spec_hash: {shortenHex(specHash, 8, 4)}
-                      </span>
-                      {milestones.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={() => removeMilestone(idx)}
-                          className="rounded p-1 text-slate-500 hover:bg-slate-800 hover:text-red-300"
-                          aria-label={`Remove milestone ${idx + 1}`}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
+          <div className="space-y-3 pt-1">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-zinc-700">
+              <input
+                type="checkbox"
+                checked={enableBroker}
+                onChange={(e) => setEnableBroker(e.target.checked)}
+                className="accent-zinc-950"
+              />
+              <span>Include broker commission</span>
+            </label>
 
-                  <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
-                    <input
-                      type="text"
-                      value={m.title}
-                      onChange={(e) => updateMilestone(idx, { title: e.target.value })}
-                      placeholder="Milestone title"
-                      className="rounded-lg border border-slate-700 bg-[#090d12] px-3 py-1.5 text-xs text-slate-100 focus:border-emerald-500 focus:outline-none sm:col-span-6"
-                    />
-                    <div className="relative sm:col-span-3">
-                      <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 font-mono text-xs text-slate-500">
-                        $
-                      </span>
-                      <input
-                        type="text"
-                        inputMode="decimal"
-                        value={m.amountUsd}
-                        onChange={(e) => updateMilestone(idx, { amountUsd: e.target.value })}
-                        placeholder="10000"
-                        aria-label={`Milestone ${idx + 1} amount USD`}
-                        className="w-full rounded-lg border border-slate-700 bg-[#090d12] py-1.5 pl-6 pr-3 font-mono text-xs tabular-nums text-emerald-200 focus:border-emerald-500 focus:outline-none"
-                      />
-                    </div>
-                    <div className="relative sm:col-span-3">
-                      <Calendar className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
-                      <input
-                        type="number"
-                        min={idx > 0 ? prevDays : 1}
-                        max={365}
-                        value={m.deadlineDays}
-                        onChange={(e) =>
-                          updateMilestone(idx, {
-                            deadlineDays: Math.max(1, Number(e.target.value) || 1),
-                          })
-                        }
-                        aria-label={`Milestone ${idx + 1} deadline in days`}
-                        className="w-full rounded-lg border border-slate-700 bg-[#090d12] py-1.5 pl-8 pr-8 font-mono text-xs tabular-nums text-slate-100 focus:border-emerald-500 focus:outline-none"
-                      />
-                      <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 font-mono text-[10px] text-slate-500">
-                        days
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                    <span className="text-slate-500">
-                      Delivery due{" "}
-                      <span className="font-mono text-slate-300">
-                        +{m.deadlineDays}d ({formatFutureDate(m.deadlineDays)})
-                      </span>
-                    </span>
-                    {isNonMonotonic && (
-                      <span className="inline-flex items-center gap-1 text-amber-300">
-                        <AlertTriangle className="h-3 w-3" />
-                        Must be &gt;= +{prevDays}d
-                      </span>
-                    )}
-                  </div>
-
+            {enableBroker && (
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <div className="sm:col-span-2">
+                  <label className="mb-1 block text-xs text-zinc-600">Broker address</label>
                   <input
                     type="text"
-                    value={m.deliverables}
-                    onChange={(e) => updateMilestone(idx, { deliverables: e.target.value })}
-                    placeholder="Private deliverables spec (encrypted in Midnight)"
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-1.5 text-xs text-slate-300 focus:border-indigo-500 focus:outline-none"
+                    value={brokerAddress}
+                    onChange={(e) => setBrokerAddress(e.target.value)}
+                    placeholder="addr_test1..."
+                    className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
                   />
                 </div>
-              );
-            })}
-
-            {milestones.length < 10 && (
-              <button
-                type="button"
-                onClick={addMilestone}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-dashed border-slate-700 px-3 py-2 text-xs font-medium text-slate-300 transition hover:border-emerald-500/50 hover:text-emerald-300"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Add Milestone ({milestones.length}/10)
-              </button>
+                <div>
+                  <label className="mb-1 block text-xs text-zinc-600">
+                    Fee ({formatBps(brokerFeeBps)})
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={1000}
+                    step={25}
+                    value={brokerFeeBps}
+                    onChange={(e) => setBrokerFeeBps(Number(e.target.value))}
+                    className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
+                  />
+                </div>
+              </div>
             )}
           </div>
         </section>
 
-        {/* Section 4: Timing, Linear Vesting Holdback & Midnight ZK-KYC */}
-        <section className="space-y-4 rounded-2xl border border-slate-800/90 bg-[#0f151e] p-5">
-          <h2 className="border-b border-slate-800 pb-3 text-xs font-semibold uppercase tracking-wider text-slate-200">
-            4. Inspection Window, Holdback &amp; Compliance Gate
+        {/* Milestones */}
+        <section className="space-y-4 py-6">
+          <div className="flex items-center justify-between">
+            <h2 className="text-xs font-medium uppercase tracking-wider text-zinc-400">
+              Milestones ({milestones.length}/10)
+            </h2>
+            <button
+              type="button"
+              onClick={addMilestone}
+              disabled={milestones.length >= 10}
+              className="inline-flex items-center gap-1 text-xs font-medium text-zinc-950 transition hover:underline disabled:opacity-40"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Add milestone
+            </button>
+          </div>
+
+          <div className="divide-y divide-zinc-200 border-y border-zinc-200">
+            {milestones.map((m, idx) => (
+              <div key={`ms-${idx}`} className="grid grid-cols-12 items-center gap-3 py-3">
+                <div className="col-span-12 sm:col-span-5">
+                  <input
+                    type="text"
+                    value={m.title}
+                    onChange={(e) => updateMilestone(idx, { title: e.target.value })}
+                    placeholder={`Milestone ${idx + 1}`}
+                    className="w-full rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
+                  />
+                </div>
+                <div className="col-span-6 sm:col-span-3">
+                  <input
+                    type="text"
+                    value={m.amountUsd}
+                    onChange={(e) => updateMilestone(idx, { amountUsd: e.target.value })}
+                    placeholder="Amount"
+                    className="w-full rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-right font-mono text-xs tabular-nums text-zinc-950 focus:border-zinc-950 focus:outline-none"
+                  />
+                </div>
+                <div className="col-span-4 sm:col-span-3">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-xs text-zinc-400">+</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={365}
+                      value={m.deadlineDays}
+                      onChange={(e) =>
+                        updateMilestone(idx, { deadlineDays: Number(e.target.value) })
+                      }
+                      className="w-full rounded-md border border-zinc-200 bg-white px-2 py-1.5 font-mono text-xs tabular-nums text-zinc-950 focus:border-zinc-950 focus:outline-none"
+                    />
+                    <span className="text-xs text-zinc-400">d</span>
+                  </div>
+                </div>
+                <div className="col-span-2 text-right sm:col-span-1">
+                  {milestones.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => removeMilestone(idx)}
+                      className="p-1 text-zinc-400 hover:text-red-600"
+                      aria-label={`Remove milestone ${idx + 1}`}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {deadlineViolation && <p className="text-xs text-red-600">{deadlineViolation}</p>}
+        </section>
+
+        {/* Settlement Rules */}
+        <section className="space-y-4 py-6">
+          <h2 className="text-xs font-medium uppercase tracking-wider text-zinc-400">
+            Settlement rules
           </h2>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-300">
-                Buyer Inspection Window (hours)
-              </label>
+              <label className="mb-1 block text-xs text-zinc-600">Inspection window (hrs)</label>
               <input
                 type="number"
                 min={1}
                 max={720}
                 value={inspectionPeriodHours}
-                onChange={(e) =>
-                  setInspectionPeriodHours(Math.max(1, Number(e.target.value) || 1))
-                }
-                className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-2 font-mono text-xs tabular-nums text-slate-100 focus:border-emerald-500 focus:outline-none"
+                onChange={(e) => setInspectionPeriodHours(Number(e.target.value))}
+                className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs tabular-nums text-zinc-950 focus:border-zinc-950 focus:outline-none"
               />
             </div>
-
-            <div className="rounded-lg border border-slate-800 bg-[#090d12] px-3 py-2 text-[11px]">
-              <div className="font-semibold text-slate-300">
-                Snapshotted On-Chain Deal Terms
-              </div>
-              <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[10px] text-slate-400">
-                <span>Fee: {formatBps(props.protocolConfig.protocolFeeBps)}</span>
-                <span>
-                  Dispute Timeout: {formatDuration(props.protocolConfig.disputeTimeoutMs)}
-                </span>
-                <span>Treasury: {shortenHex(props.protocolConfig.feeTreasury, 10, 6)}</span>
-              </div>
-            </div>
-          </div>
-
-          <div className="rounded-xl border border-slate-800 bg-[#0b1017] p-3.5">
-            <label className="flex cursor-pointer items-center justify-between">
-              <div>
-                <div className="text-xs font-semibold text-slate-200">
-                  ContractsLibrary Linear Vesting Indemnity Holdback
-                </div>
-                <div className="text-[11px] text-slate-400">
-                  Atomically lock a % of final release in linear vesting for post-close warranty protection.
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={enableHoldback}
-                onChange={(e) => setEnableHoldback(e.target.checked)}
-                className="h-4 w-4 accent-indigo-500"
-              />
-            </label>
 
             {enableHoldback && (
-              <div className="mt-3 grid grid-cols-1 gap-3 border-t border-slate-800 pt-3 sm:grid-cols-2">
+              <>
                 <div>
-                  <label className="mb-1 block text-[11px] font-medium text-slate-400">
-                    Holdback Reserve ({formatBps(holdbackBps)} of final payout)
+                  <label className="mb-1 block text-xs text-zinc-600">
+                    Vesting holdback ({formatBps(holdbackBps)})
                   </label>
                   <input
-                    type="range"
+                    type="number"
                     min={100}
                     max={5000}
                     step={100}
                     value={holdbackBps}
                     onChange={(e) => setHoldbackBps(Number(e.target.value))}
-                    className="w-full accent-indigo-500"
+                    className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs tabular-nums text-zinc-950 focus:border-zinc-950 focus:outline-none"
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-[11px] font-medium text-slate-400">
-                    Vesting Duration (days)
-                  </label>
+                  <label className="mb-1 block text-xs text-zinc-600">Vesting duration (days)</label>
                   <input
                     type="number"
                     min={1}
                     max={365}
                     value={holdbackDurationDays}
-                    onChange={(e) =>
-                      setHoldbackDurationDays(Math.max(1, Number(e.target.value) || 1))
-                    }
-                    className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-1.5 font-mono text-xs tabular-nums text-slate-100 focus:border-indigo-500 focus:outline-none"
+                    onChange={(e) => setHoldbackDurationDays(Number(e.target.value))}
+                    className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs tabular-nums text-zinc-950 focus:border-zinc-950 focus:outline-none"
                   />
                 </div>
-              </div>
+              </>
             )}
           </div>
 
-          <label className="flex cursor-pointer items-center justify-between rounded-xl border border-indigo-500/30 bg-indigo-500/10 p-3.5">
-            <div>
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-indigo-100">
-                <ShieldCheck className="h-4 w-4 text-indigo-400" />
-                Enforce Midnight Depth-4 Merkle ZK-KYC / OFAC Gate
-              </div>
-              <div className="mt-0.5 text-[11px] text-indigo-200/80">
-                Requires 2-of-3 Midnight withdraw-0 attestations on Fund, Approve, and Auto-Release without exposing counterparty PII on Cardano.
-              </div>
-            </div>
-            <input
-              type="checkbox"
-              checked={requireMidnightKyc}
-              onChange={(e) => setRequireMidnightKyc(e.target.checked)}
-              className="h-4 w-4 accent-indigo-500"
-            />
-          </label>
+          <div className="flex flex-wrap gap-6 pt-1 text-xs text-zinc-700">
+            <label className="inline-flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={enableHoldback}
+                onChange={(e) => setEnableHoldback(e.target.checked)}
+                className="accent-zinc-950"
+              />
+              <span>Linear vesting holdback</span>
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-2">
+              <input
+                type="checkbox"
+                checked={requireMidnightKyc}
+                onChange={(e) => setRequireMidnightKyc(e.target.checked)}
+                className="accent-zinc-950"
+              />
+              <span>Require Midnight ZK-KYC</span>
+            </label>
+          </div>
         </section>
-      </div>
 
-      {/* Right 5 Columns: Sticky Receipt & Escrow.com Fee Savings Calculator */}
-      <div className="space-y-4 lg:col-span-5">
-        <div className="sticky top-32 space-y-4">
-          <section className="rounded-2xl border border-emerald-500/30 bg-[#0f151e] p-5">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Calculator className="h-4 w-4 text-emerald-400" />
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-emerald-300">
-                  Escrow.com vs. 3scrow Fee Savings
-                </h2>
-              </div>
-              <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-300">
-                Save {feeComparison.savingsPercentLabel}
-              </span>
-            </div>
+        {/* Progressive Disclosure: Private NDA & Entity Details */}
+        <section className="py-6">
+          <button
+            type="button"
+            onClick={() => setShowNdaFields((v) => !v)}
+            className="flex w-full items-center justify-between text-xs font-medium text-zinc-700 hover:text-zinc-950"
+          >
+            <span>Confidential NDA &amp; entity details (encrypted off-chain)</span>
+            <ChevronDown
+              className={`h-4 w-4 text-zinc-400 transition-transform ${showNdaFields ? "rotate-180" : ""}`}
+            />
+          </button>
 
-            <div className="mt-4 space-y-3 font-mono text-xs tabular-nums">
-              <div className="space-y-1">
-                <div className="flex justify-between text-slate-400">
-                  <span>Escrow.com ({formatBps(feeComparison.escrowComFeeBps)})</span>
-                  <span className="line-through decoration-red-400/70">
-                    {formatUsd(feeComparison.escrowComFeeUnits)}
-                  </span>
+          {showNdaFields && (
+            <div className="mt-4 space-y-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <div>
+                  <label className="mb-1 block text-xs text-zinc-600">Buyer entity</label>
+                  <input
+                    type="text"
+                    value={buyerLegalName}
+                    onChange={(e) => setBuyerLegalName(e.target.value)}
+                    className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
+                  />
                 </div>
-                <div className="h-2 w-full rounded-full bg-slate-800">
-                  <div className="h-full w-full rounded-full bg-slate-600" />
+                <div>
+                  <label className="mb-1 block text-xs text-zinc-600">Seller entity</label>
+                  <input
+                    type="text"
+                    value={sellerLegalName}
+                    onChange={(e) => setSellerLegalName(e.target.value)}
+                    className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
+                  />
                 </div>
-              </div>
-
-              <div className="space-y-1">
-                <div className="flex justify-between text-emerald-300">
-                  <span>3scrow On-Chain ({formatBps(feeComparison.threescrowFeeBps)})</span>
-                  <span className="font-semibold">
-                    {formatUsd(feeComparison.threescrowFeeUnits)}
-                  </span>
-                </div>
-                <div className="h-2 w-full rounded-full bg-slate-800">
-                  <div
-                    className="h-full rounded-full bg-emerald-500"
-                    style={{
-                      width: `${Math.max(
-                        6,
-                        Math.round(
-                          (feeComparison.threescrowFeeBps /
-                            Math.max(1, feeComparison.escrowComFeeBps)) *
-                            100,
-                        ),
-                      )}%`,
-                    }}
+                <div>
+                  <label className="mb-1 block text-xs text-zinc-600">Governing law</label>
+                  <input
+                    type="text"
+                    value={governingLaw}
+                    onChange={(e) => setGoverningLaw(e.target.value)}
+                    className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
                   />
                 </div>
               </div>
-
-              <div className="flex items-baseline justify-between rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-3.5 py-2.5">
-                <span className="font-sans text-xs font-medium text-emerald-100">
-                  Direct Settlement Savings
-                </span>
-                <span className="text-base font-bold text-emerald-300">
-                  {formatUsd(feeComparison.savingsUnits)}
-                </span>
+              <div>
+                <label className="mb-1 block text-xs text-zinc-600">Description</label>
+                <input
+                  type="text"
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs text-zinc-600">NDA text</label>
+                <textarea
+                  rows={3}
+                  value={ndaText}
+                  onChange={(e) => setNdaText(e.target.value)}
+                  className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
+                />
               </div>
             </div>
-          </section>
+          )}
+        </section>
+      </div>
 
-          <section className="rounded-2xl border border-slate-800/90 bg-[#0f151e] p-5">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-              Atomic Settlement Summary
-            </h2>
-
-            <div className="mt-3.5 space-y-2 font-mono text-xs tabular-nums">
-              <div className="flex justify-between text-slate-300">
-                <span>Deal Principal ({milestones.length} milestones)</span>
-                <span className="font-semibold text-slate-50">
-                  {formatTokenAmount(totalUnits, stablecoinSymbol)}
-                </span>
-              </div>
-              <div className="flex justify-between text-slate-400">
-                <span>Protocol Treasury ({formatBps(props.protocolConfig.protocolFeeBps)})</span>
-                <span>-{formatTokenAmount(totalSplitPreview.protocolFee, stablecoinSymbol)}</span>
-              </div>
-              {enableBroker && (
-                <div className="flex justify-between text-slate-400">
-                  <span>Broker Commission ({formatBps(brokerFeeBps)})</span>
-                  <span>-{formatTokenAmount(totalSplitPreview.brokerFee, stablecoinSymbol)}</span>
-                </div>
-              )}
-              {enableHoldback && (
-                <div className="flex justify-between text-indigo-300">
-                  <span>Linear Vesting Holdback ({holdbackDurationDays}d)</span>
-                  <span>
-                    {formatTokenAmount(totalSplitPreview.holdbackAmount, stablecoinSymbol)}
-                  </span>
-                </div>
-              )}
-              <div className="flex justify-between border-t border-slate-800 pt-2.5 text-sm font-semibold text-emerald-300">
-                <span>Seller Immediate Total</span>
-                <span>
-                  {formatTokenAmount(totalSplitPreview.sellerTotalImmediate, stablecoinSymbol)}
-                </span>
-              </div>
+      {/* Right: Sticky Flat Payout Ledger */}
+      <aside className="lg:col-span-4 lg:border-l lg:border-zinc-200 lg:pl-8">
+        <div className="sticky top-24 space-y-6">
+          <div>
+            <div className="text-xs text-zinc-500">Total contract value</div>
+            <div className="mt-1 font-mono text-2xl font-medium tracking-tight tabular-nums text-zinc-950">
+              {formatTokenAmount(totalUnits, stablecoinSymbol)}
             </div>
+          </div>
 
-            <div className="mt-4 space-y-1.5 rounded-xl border border-slate-800 bg-[#090d12] p-3 text-[11px] text-slate-400">
-              <div className="flex items-center gap-1.5 font-medium text-slate-200">
-                <CheckCircle2 className="h-3.5 w-3.5 text-indigo-400" />
-                Midnight Selective Disclosure Boundary
-              </div>
-              <p className="leading-relaxed">
-                Cardano stores only <code className="text-slate-200">deal_id</code>,{" "}
-                <code className="text-slate-200">terms_hash</code>, per-milestone{" "}
-                <code className="text-slate-200">spec_hash</code>, and{" "}
-                <code className="text-slate-200">deadline</code>. NDA prose, legal names, and deliverables remain encrypted under per-party AES-256-GCM viewing keys alongside committed party hashes.
-              </p>
+          <dl className="space-y-2 border-y border-zinc-200 py-4 font-mono text-xs tabular-nums">
+            <div className="flex justify-between text-zinc-600">
+              <dt>Protocol ({formatBps(props.protocolConfig.protocolFeeBps)})</dt>
+              <dd>{formatTokenAmount(totalSplitPreview.protocolFee, stablecoinSymbol)}</dd>
             </div>
-
-            {(formError || deadlineViolation) && (
-              <div className="mt-3 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-200">
-                {formError ?? deadlineViolation}
+            {enableBroker && (
+              <div className="flex justify-between text-zinc-600">
+                <dt>Broker ({formatBps(brokerFeeBps)})</dt>
+                <dd>{formatTokenAmount(totalSplitPreview.brokerFee, stablecoinSymbol)}</dd>
               </div>
             )}
+            {enableHoldback && totalSplitPreview.holdbackAmount > 0n && (
+              <div className="flex justify-between text-zinc-600">
+                <dt>Vesting ({formatBps(holdbackBps)})</dt>
+                <dd>{formatTokenAmount(totalSplitPreview.holdbackAmount, stablecoinSymbol)}</dd>
+              </div>
+            )}
+            <div className="flex justify-between border-t border-zinc-100 pt-2 font-medium text-zinc-950">
+              <dt>Seller immediate</dt>
+              <dd>{formatTokenAmount(totalSplitPreview.sellerTotalImmediate, stablecoinSymbol)}</dd>
+            </div>
+          </dl>
 
-            <button
-              type="submit"
-              disabled={isSubmitting || deadlineViolation !== null}
-              className="mt-4 flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-xs font-semibold text-white transition hover:bg-emerald-500 disabled:opacity-60"
-            >
-              {isSubmitting ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  Encrypting Terms &amp; Building Escrow Deal…
-                </>
-              ) : (
-                <>
-                  <Lock className="h-4 w-4" />
-                  {props.appMode === "live"
-                    ? "Encrypt NDA & Mint Deal on Preprod"
-                    : "Encrypt NDA & Create Sandbox Deal"}
-                </>
-              )}
-            </button>
-          </section>
+          <div className="flex justify-between text-xs text-zinc-500">
+            <span>Savings vs. Escrow.com</span>
+            <span className="font-mono font-medium tabular-nums text-emerald-700">
+              {formatUsd(feeComparison.savingsUnits)}
+            </span>
+          </div>
+
+          <button
+            type="submit"
+            disabled={isBusy || totalUnits <= 0n || deadlineViolation !== null}
+            className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 py-2.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {isBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            <span>{props.appMode === "live" ? "Create deal on Preprod" : "Create sandbox deal"}</span>
+          </button>
         </div>
-      </div>
+      </aside>
     </form>
   );
 }

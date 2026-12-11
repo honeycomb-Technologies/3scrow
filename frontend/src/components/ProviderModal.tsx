@@ -1,13 +1,5 @@
 import { useState } from "react";
-import {
-  CheckCircle2,
-  Lock,
-  RefreshCw,
-  RotateCcw,
-  Server,
-  Shield,
-  X,
-} from "lucide-react";
+import { RefreshCw, X } from "lucide-react";
 import type { MidnightLiveDiagnostics, MidnightMode } from "3scrow-midnight";
 
 import {
@@ -92,283 +84,177 @@ export function ProviderModal(props: ProviderModalProps) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/30 p-4 backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
-      aria-label="Provider and Network Settings"
+      aria-label="Provider settings"
     >
-      <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-800 bg-[#0f151e] shadow-2xl">
-        <div className="flex items-center justify-between border-b border-slate-800 px-6 py-4">
-          <div className="flex items-center gap-2.5">
-            <Server className="h-5 w-5 text-emerald-400" />
-            <div>
-              <h2 className="text-sm font-semibold text-slate-100">
-                Cardano Preprod &amp; Midnight Provider Settings
-              </h2>
-              <p className="text-xs text-slate-400">
-                Supply your own Demeter, Blockfrost, or Koios Preprod key at runtime or via{" "}
-                <code className="text-slate-300">frontend/.env.local</code>.
-              </p>
-            </div>
-          </div>
+      <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto border border-zinc-200 bg-white shadow-lg">
+        <div className="flex items-center justify-between border-b border-zinc-200 px-6 py-4">
+          <h2 className="text-sm font-semibold text-zinc-950">Provider settings</h2>
           <button
             type="button"
             onClick={props.onClose}
-            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
-            aria-label="Close modal"
+            className="p-1 text-zinc-400 transition hover:text-zinc-950"
+            aria-label="Close"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="space-y-6 p-6">
-          {/* Cardano Preprod Provider Selection */}
-          <section className="space-y-3">
+        <div className="divide-y divide-zinc-200 px-6">
+          {/* Cardano Preprod Provider */}
+          <section className="space-y-4 py-5">
             <div className="flex items-center justify-between">
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                1. Cardano Preprod Provider
-              </h3>
-              <span
-                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
-                  previewEndpoint.configured
-                    ? "bg-emerald-500/15 text-emerald-300"
-                    : "bg-amber-500/15 text-amber-300"
-                }`}
-              >
-                <span
-                  className={`h-1.5 w-1.5 rounded-full ${
-                    previewEndpoint.configured ? "bg-emerald-400" : "bg-amber-400"
-                  }`}
-                />
-                {previewEndpoint.configured ? "Ready" : "Key Required"}
+              <span className="text-xs font-medium text-zinc-900">Cardano Preprod</span>
+              <span className="font-mono text-[11px] text-zinc-400">
+                {previewEndpoint.configured ? "Configured" : "Key required"}
               </span>
             </div>
 
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-              {(
-                [
-                  {
-                    id: "demeter",
-                    title: "Demeter.run",
-                    sub: "Blockfrost-m1 Preprod key",
-                  },
-                  {
-                    id: "blockfrost",
-                    title: "Blockfrost",
-                    sub: "Preprod project_id",
-                  },
-                  {
-                    id: "koios",
-                    title: "Koios Preprod",
-                    sub: "Public or Bearer token",
-                  },
-                ] as const
-              ).map((option) => (
+            <div className="flex items-center gap-5 border-b border-zinc-100 pb-2 text-xs">
+              {(["demeter", "blockfrost", "koios"] as const).map((kind) => (
                 <button
-                  key={option.id}
+                  key={kind}
                   type="button"
-                  onClick={() => setCardanoKind(option.id)}
-                  className={`rounded-xl border p-3 text-left transition ${
-                    cardanoKind === option.id
-                      ? "border-emerald-500/60 bg-emerald-500/10"
-                      : "border-slate-800 bg-[#090d12] hover:border-slate-700"
+                  onClick={() => setCardanoKind(kind)}
+                  className={`capitalize transition ${
+                    cardanoKind === kind
+                      ? "font-medium text-zinc-950 underline underline-offset-8"
+                      : "text-zinc-400 hover:text-zinc-800"
                   }`}
                 >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-semibold text-slate-100">
-                      {option.title}
-                    </span>
-                    {cardanoKind === option.id && (
-                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
-                    )}
-                  </div>
-                  <div className="mt-1 text-[11px] text-slate-400">{option.sub}</div>
+                  {kind}
                 </button>
               ))}
             </div>
 
             {cardanoKind === "demeter" && (
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-300">
-                  Demeter API Key or Full URL (<code className="text-slate-400">VITE_DEMETER_API_KEY</code>)
-                </label>
+                <label className="block text-xs text-zinc-600">Demeter API key or URL</label>
                 <input
                   type="password"
                   value={demeterKey}
                   onChange={(e) => setDemeterKey(e.target.value)}
                   placeholder="dmtr_blockfrost1..."
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none"
+                  className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
                 />
               </div>
             )}
 
             {cardanoKind === "blockfrost" && (
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-300">
-                  Blockfrost Preprod Project ID (<code className="text-slate-400">VITE_BLOCKFROST_PROJECT_ID</code>)
-                </label>
+                <label className="block text-xs text-zinc-600">Blockfrost project ID</label>
                 <input
                   type="password"
                   value={blockfrostId}
                   onChange={(e) => setBlockfrostId(e.target.value)}
-                  placeholder="preprodXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none"
+                  placeholder="preprod..."
+                  className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
                 />
               </div>
             )}
 
             {cardanoKind === "koios" && (
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-300">
-                  Koios Bearer API Key — Optional (<code className="text-slate-400">VITE_KOIOS_API_KEY</code>)
+                <label className="block text-xs text-zinc-600">
+                  Koios bearer token (optional)
                 </label>
                 <input
                   type="password"
                   value={koiosKey}
                   onChange={(e) => setKoiosKey(e.target.value)}
-                  placeholder="Leave blank for public Koios Preprod endpoint"
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-emerald-500 focus:outline-none"
+                  placeholder="Leave blank for public Preprod"
+                  className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
                 />
               </div>
             )}
 
-            <div className="rounded-lg border border-slate-800/80 bg-[#090d12] px-3 py-2 font-mono text-[11px] text-slate-400">
-              <span className="text-slate-500">Resolved endpoint: </span>
-              <span className="break-all text-slate-200">{previewEndpoint.url}</span>
+            <div className="truncate font-mono text-[11px] text-zinc-400">
+              {previewEndpoint.url}
             </div>
           </section>
 
-          {/* Midnight Privacy Layer Settings */}
-          <section className="space-y-3 border-t border-slate-800 pt-5">
+          {/* Midnight Privacy Runtime */}
+          <section className="space-y-4 py-5">
             <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Lock className="h-4 w-4 text-indigo-400" />
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                  2. Midnight Privacy &amp; ZK Proof Engine
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={handleProbe}
-                disabled={probing}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/60 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-60"
-              >
-                <RefreshCw className={`h-3 w-3 ${probing ? "animate-spin" : ""}`} />
-                Probe Proof Server
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2.5">
-              {(
-                [
-                  {
-                    id: "local-sim",
-                    title: "Local Simulation (Zero-Setup)",
-                    sub: "Real AES-256-GCM + Blake2b + 2-of-3 Ed25519 attestations",
-                  },
-                  {
-                    id: "live",
-                    title: "Live Midnight Preprod",
-                    sub: "Probes local proof server :6300 + Blockfrost Midnight",
-                  },
-                ] as const
-              ).map((option) => (
-                <button
-                  key={option.id}
-                  type="button"
-                  onClick={() => setMidnightMode(option.id)}
-                  className={`rounded-xl border p-3 text-left transition ${
-                    midnightMode === option.id
-                      ? "border-indigo-500/60 bg-indigo-500/10"
-                      : "border-slate-800 bg-[#090d12] hover:border-slate-700"
-                  }`}
-                >
-                  <div className="text-xs font-semibold text-slate-100">{option.title}</div>
-                  <div className="mt-1 text-[11px] text-slate-400">{option.sub}</div>
-                </button>
-              ))}
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-slate-300">
-                  Proof Server URL
-                </label>
-                <input
-                  type="text"
-                  value={proofServerUrl}
-                  onChange={(e) => setProofServerUrl(e.target.value)}
-                  placeholder="http://localhost:6300"
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-2 font-mono text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-slate-300">
-                  Midnight Blockfrost Project ID (Optional)
-                </label>
-                <input
-                  type="password"
-                  value={midnightBfId}
-                  onChange={(e) => setMidnightBfId(e.target.value)}
-                  placeholder="midnight-preprod project_id"
-                  className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-2 font-mono text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
-                />
+              <span className="text-xs font-medium text-zinc-900">Midnight privacy engine</span>
+              <div className="flex items-center gap-3 text-xs">
+                {(["local-sim", "live"] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => setMidnightMode(mode)}
+                    className={`transition ${
+                      midnightMode === mode
+                        ? "font-medium text-zinc-950 underline underline-offset-4"
+                        : "text-zinc-400 hover:text-zinc-800"
+                    }`}
+                  >
+                    {mode === "local-sim" ? "Local" : "Proof server"}
+                  </button>
+                ))}
               </div>
             </div>
 
-            <div className="space-y-1">
-              <label className="block text-xs font-medium text-slate-300">
-                Midnight Gate Attestor Seed (matches deployed Preprod withdraw-0 validator)
-              </label>
-              <input
-                type="text"
-                value={attestorSeed}
-                onChange={(e) => setAttestorSeed(e.target.value)}
-                className="w-full rounded-lg border border-slate-700 bg-[#090d12] px-3 py-2 font-mono text-xs text-slate-100 focus:border-indigo-500 focus:outline-none"
-              />
-            </div>
-
-            {props.midnightDiagnostics && (
-              <div className="rounded-xl border border-slate-800 bg-[#090d12] p-3 text-[11px]">
-                <div className="flex items-center justify-between font-medium text-slate-300">
-                  <span className="flex items-center gap-1.5">
-                    <Shield className="h-3.5 w-3.5 text-indigo-400" />
-                    Midnight Diagnostics
-                  </span>
-                  <span className="font-mono text-[10px] text-slate-500">
-                    {props.midnightDiagnostics.contractCircuits.length} Compact circuits
-                  </span>
+            {midnightMode === "live" && (
+              <div className="space-y-3">
+                <div className="space-y-1">
+                  <label className="block text-xs text-zinc-600">Proof server URL</label>
+                  <input
+                    type="text"
+                    value={proofServerUrl}
+                    onChange={(e) => setProofServerUrl(e.target.value)}
+                    placeholder="http://localhost:6300"
+                    className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
+                  />
                 </div>
-                <div className="mt-2 space-y-1 font-mono text-slate-400">
-                  <div>
-                    Proof Server:{" "}
-                    <span
-                      className={
-                        props.midnightDiagnostics.proofServerReachable
-                          ? "text-emerald-300"
-                          : "text-slate-300"
-                      }
-                    >
-                      {props.midnightDiagnostics.proofServerStatusText}
+                <div className="space-y-1">
+                  <label className="block text-xs text-zinc-600">
+                    Blockfrost Midnight key (optional)
+                  </label>
+                  <input
+                    type="password"
+                    value={midnightBfId}
+                    onChange={(e) => setMidnightBfId(e.target.value)}
+                    placeholder="preprod..."
+                    className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
+                  />
+                </div>
+                <div className="flex items-center justify-between text-xs">
+                  <button
+                    type="button"
+                    onClick={() => void handleProbe()}
+                    disabled={probing}
+                    className="inline-flex items-center gap-1.5 text-zinc-600 hover:text-zinc-950"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${probing ? "animate-spin" : ""}`} />
+                    <span>Check proof server</span>
+                  </button>
+                  {props.midnightDiagnostics && (
+                    <span className="font-mono text-[11px] text-zinc-500">
+                      {props.midnightDiagnostics.proofServerReachable
+                        ? "Reachable"
+                        : "Offline"}
                     </span>
-                  </div>
-                  <div>
-                    Indexer:{" "}
-                    <span className="text-slate-300">
-                      {props.midnightDiagnostics.blockfrostConfigured
-                        ? props.midnightDiagnostics.indexerReachable
-                          ? "Connected"
-                          : "Configured (probe unreachable from browser CORS)"
-                        : "Local simulation (no Blockfrost Midnight key set)"}
-                    </span>
-                  </div>
+                  )}
                 </div>
               </div>
             )}
+
+            <div className="space-y-1">
+              <label className="block text-xs text-zinc-600">Attestor seed (dev / demo)</label>
+              <input
+                type="password"
+                value={attestorSeed}
+                onChange={(e) => setAttestorSeed(e.target.value)}
+                className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
+              />
+            </div>
           </section>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800 bg-[#0b1017] px-6 py-4">
+        <div className="flex items-center justify-between border-t border-zinc-200 px-6 py-3.5">
           {props.hasCustomOverride ? (
             <button
               type="button"
@@ -376,31 +262,28 @@ export function ProviderModal(props: ProviderModalProps) {
                 props.onReset();
                 props.onClose();
               }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-2 text-xs font-medium text-slate-300 transition hover:bg-slate-800"
+              className="text-xs text-zinc-500 transition hover:text-zinc-950"
             >
-              <RotateCcw className="h-3.5 w-3.5" />
-              Revert to .env Defaults
+              Reset to env defaults
             </button>
           ) : (
-            <span className="text-[11px] text-slate-500">
-              Saved locally in browser storage; never transmitted to third parties.
-            </span>
+            <span />
           )}
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-3">
             <button
               type="button"
               onClick={props.onClose}
-              className="rounded-lg border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-300 transition hover:bg-slate-800"
+              className="px-3 py-1.5 text-xs text-zinc-600 transition hover:text-zinc-950"
             >
               Cancel
             </button>
             <button
               type="button"
               onClick={handleSave}
-              className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-emerald-500"
+              className="rounded-md bg-zinc-950 px-4 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800"
             >
-              Save Provider Settings
+              Save
             </button>
           </div>
         </div>
