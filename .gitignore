@@ -33,6 +33,8 @@ midnight/dist/
 midnight/build/
 frontend/node_modules/
 frontend/dist/
+frontend/dist-cf/
+frontend/.wrangler/
 frontend/.env.local
 on-chain/plutus.json
 blueprint/plutus.json

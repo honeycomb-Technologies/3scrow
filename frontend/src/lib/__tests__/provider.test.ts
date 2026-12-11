@@ -42,6 +42,15 @@ describe("Cardano & Midnight runtime provider configuration", () => {
     ).toBe("https://dmtr_key.cardano-preprod.blockfrost-m1.demeter.run/api/v0");
   });
 
+  it("normalizes relative hosted proxy paths without masking them as secrets", () => {
+    expect(resolveDemeterUrl("/api/preprod")).toBe("/api/preprod/api/v0");
+    expect(resolveDemeterUrl("/api/preprod/api/v0/")).toBe("/api/preprod/api/v0");
+    const proxyEndpoint = resolveCardanoEndpoint({ kind: "demeter", apiKey: "/api/preprod/api/v0" });
+    expect(proxyEndpoint.configured).toBe(true);
+    expect(proxyEndpoint.requiresKey).toBe(false);
+    expect(proxyEndpoint.maskedKey).toBeNull();
+  });
+
   it("throws when Demeter key is blank", () => {
     expect(() => resolveDemeterUrl("   ")).toThrow();
   });

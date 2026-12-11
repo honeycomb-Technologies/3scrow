@@ -67,6 +67,17 @@ export function resolveDemeterUrl(apiKeyOrUrl: string): string {
   if (clean.length === 0) {
     throw new Error("Demeter API key or endpoint URL is required");
   }
+  if (clean.startsWith("/")) {
+    const trimmed = clean.replace(/\/+$/, "");
+    const withVersion = trimmed.endsWith("/api/v0") ? trimmed : `${trimmed}/api/v0`;
+    const origin =
+      typeof globalThis.location !== "undefined" &&
+      typeof globalThis.location.origin === "string" &&
+      /^https?:\/\//i.test(globalThis.location.origin)
+        ? globalThis.location.origin
+        : "";
+    return `${origin}${withVersion}`;
+  }
   if (/^https?:\/\//i.test(clean)) {
     const trimmed = clean.replace(/\/+$/, "");
     return trimmed.endsWith("/api/v0") ? trimmed : `${trimmed}/api/v0`;
@@ -90,13 +101,14 @@ export function resolveCardanoEndpoint(
           maskedKey: null,
         };
       }
+      const isRelativeProxy = key.startsWith("/");
       return {
         kind: "demeter",
-        label: "Demeter Preprod",
+        label: isRelativeProxy ? "Demeter Preprod (Hosted Proxy)" : "Demeter Preprod",
         url: resolveDemeterUrl(key),
         configured: true,
-        requiresKey: true,
-        maskedKey: maskSecret(key),
+        requiresKey: !isRelativeProxy,
+        maskedKey: isRelativeProxy ? null : maskSecret(key),
       };
     }
     case "blockfrost": {

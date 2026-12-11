@@ -6,6 +6,8 @@ Non-custodial, stablecoin-powered Escrow.com alternative built on **Cardano** (`
 
 - **Team:** Honeycomb Technologies (`BurgessTG`)
 - **Repository:** https://github.com/honeycomb-Technologies/3scrow
+- **Live Hosted App (Cardano Preprod):** https://3scrow.honeycomb-tech.workers.dev
+- **Business Phase Pitch PDF:** [`docs/3scrow_business_pitch.pdf`](docs/3scrow_business_pitch.pdf)
 - **Event:** Cardano DevX Hackathon (10-15 December 2026)
 
 ## Architecture
@@ -59,7 +61,7 @@ just test
 1. `on-chain`: 1,014 Aiken checks (900 randomized fuzz checks + 81 `escrow_vault`, 23 `midnight_gate`, and 10 `multisig_arbiter` unit and exploit tests).
 2. `midnight`: 14 Vitest tests executing all 5 compiled Compact circuits live on `@midnight-ntwrk/compact-runtime@0.21.0`, depth-4 Merkle KYC proofs, AES-256-GCM selective disclosure, and Cardano Blake2b/Ed25519 parity vectors.
 3. `off-chain`: 22 Vitest unit tests covering Plutus Data codecs, exact split math, browser safety, and provider loaders.
-4. `frontend`: 20 Vitest tests covering Demeter/Blockfrost/Koios provider URLs, HTTP 429 retry and parameter caching, fee comparison math, attestor seed matching, and deployment manifest validation.
+4. `frontend`: 21 Vitest tests covering Demeter/Blockfrost/Koios provider URLs, hosted proxy path handling, HTTP 429 retry and parameter caching, fee comparison math, attestor seed matching, and deployment manifest validation.
 5. `devnet`: Ephemeral Yaci DevKit live Plutus V3 E2E suite executing real on-chain transactions (Settings launch, SmartWallet treasury + fee sweep, 2-of-2 `multisig_arbiter` dispute resolution, Midnight depth-4 Merkle KYC withdraw-0, 2-milestone + broker + `Linear Vesting` holdback happy path, `cancelUnfunded`, `mutualOverride`, and paused-settings isolation).
 
 ### Run the Preprod Frontend (One Command)
@@ -80,13 +82,23 @@ You can also enter or switch Demeter, Blockfrost, or Koios Preprod API keys at r
 
 ### Optional: Local Midnight Standalone Devnet (Halo2 ZK Proofs)
 
-`just build`, `just test`, and `just frontend` run without Docker. To compile full Halo2 ZKIR prover/verifier keys and execute all five Compact circuits against a local Midnight standalone devnet (`midnight-node` `CFG_PRESET=dev`, `indexer-standalone`, and `proof-server:9.0.2` bound to `127.0.0.1`):
+`just build`, `just test`, and `just frontend` run without Docker. To compile full Halo2 ZKIR prover/verifier keys and execute all five Compact circuits against a local Midnight standalone devnet (`midnight-node:2.1.101` `CFG_PRESET=dev`, `indexer-standalone:4.4.101`, and `proof-server:9.0.2` bound to `127.0.0.1`):
 
 ```bash
 just -f midnight/Justfile build-zk
 just -f midnight/Justfile devnet-up
 just -f midnight/Justfile deploy-devnet
 ```
+
+Verified Midnight Ledger 9 standalone devnet proof log ([`midnight/deployments/devnet.json`](midnight/deployments/devnet.json)):
+
+- Contract address: `ea873f28486c055e56a82b7afb2e9b873a5ede9fdcaee3cd974a8425330d451e`
+- Deploy tx: `002e988e486965328fb17fc3b6f89b0ba2c43f93d0fea76fd2d5fdf73fa51dacd2`
+- `commitDealTerms`: `005debcb5b101c18ccd2f515327d4413b4785ecbc00e31dbb87ea1614359e3ed45`
+- `proveCompliance` (depth-4 Merkle Halo2 ZK): `00ab2ab16b0e78e5dade09da0aef8c4f1e42be7a2a62cdf771dd500b5034db4ee3`
+- `commitDelivery`: `00d5709f5a16f0611d6dafddee993bce08c768f690d6ec0f0c2d48c44d418eb227`
+- `submitDisputeEvidence`: `00418c18a84299ae979ab1c9b1d79165decf182eca0ca6c1b11afd59d80f807a63`
+- `commitVerdict`: `00810534d4a3b8d1d3beba6d32ee1c75d1052d7aef7163097de6c0c0bbd7a3f74c`
 
 ### Deploy to Cardano Preprod
 

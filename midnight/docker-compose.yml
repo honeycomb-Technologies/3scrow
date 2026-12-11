@@ -1,6 +1,6 @@
 services:
   midnight-node:
-    image: midnightntwrk/midnight-node:latest
+    image: midnightntwrk/midnight-node:2.1.101
     container_name: 3scrow-midnight-node
     environment:
       - CFG_PRESET=dev
@@ -11,7 +11,7 @@ services:
     restart: unless-stopped
 
   indexer-standalone:
-    image: midnightntwrk/indexer-standalone:latest
+    image: midnightntwrk/indexer-standalone:4.4.101
     container_name: 3scrow-midnight-indexer
     depends_on:
       - midnight-node
@@ -31,7 +31,7 @@ services:
   proof-server:
     image: midnightntwrk/proof-server:9.0.2
     container_name: 3scrow-midnight-proof-server
-    command: ["midnight-proof-server", "--network", "undeployed"]
+    command: ["midnight-proof-server"]
     ports:
       - "127.0.0.1:6300:6300"
     volumes:

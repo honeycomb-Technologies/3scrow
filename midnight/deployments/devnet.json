@@ -1,0 +1,14 @@
+{
+  "network": "undeployed",
+  "proofServerVersion": "9.0.2",
+  "contractAddress": "ea873f28486c055e56a82b7afb2e9b873a5ede9fdcaee3cd974a8425330d451e",
+  "deployTxId": "002e988e486965328fb17fc3b6f89b0ba2c43f93d0fea76fd2d5fdf73fa51dacd2",
+  "circuits": {
+    "commitDealTerms": "005debcb5b101c18ccd2f515327d4413b4785ecbc00e31dbb87ea1614359e3ed45",
+    "proveCompliance": "00ab2ab16b0e78e5dade09da0aef8c4f1e42be7a2a62cdf771dd500b5034db4ee3",
+    "commitDelivery": "00d5709f5a16f0611d6dafddee993bce08c768f690d6ec0f0c2d48c44d418eb227",
+    "submitDisputeEvidence": "00418c18a84299ae979ab1c9b1d79165decf182eca0ca6c1b11afd59d80f807a63",
+    "commitVerdict": "00810534d4a3b8d1d3beba6d32ee1c75d1052d7aef7163097de6c0c0bbd7a3f74c"
+  },
+  "recordedAtIso": "2026-12-11T13:23:26.360Z"
+}
