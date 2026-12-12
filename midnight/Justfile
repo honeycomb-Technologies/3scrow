@@ -31,6 +31,9 @@ deploy-devnet: _install
     @if [ ! -f build/escrow_privacy/keys/proveCompliance.prover ]; then compact compile contracts/escrow_privacy.compact build/escrow_privacy; fi
     @npx tsx scripts/deploy-devnet.ts
 
+checkout-proof deal_id terms_digest output:
+    @node --import tsx scripts/checkout-proof.ts {{quote(deal_id)}} {{quote(terms_digest)}} {{quote(output)}}
+
 # Start the local Midnight Preprod Proof Server only (Ledger 9 / proof-server 9.0.2)
 proof-server:
     docker run --rm -p 127.0.0.1:6300:6300 midnightntwrk/proof-server:9.0.2 -- midnight-proof-server

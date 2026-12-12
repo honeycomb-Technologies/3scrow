@@ -8,17 +8,25 @@
  */
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { deployContract } from "@midnightntwrk/midnight-js-contracts";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { ContractState } from "@midnight-ntwrk/compact-runtime";
+import {
+  deployContract,
+  type Ledger9CircuitId,
+  type Ledger9ContractProviders,
+} from "@midnightntwrk/midnight-js-contracts";
 import { httpClientProofProvider } from "@midnightntwrk/midnight-js-http-client-proof-provider";
-import { indexerPublicDataProvider } from "@midnightntwrk/midnight-js-indexer-public-data-provider";
+import {
+  indexerPublicDataProvider,
+  type IndexerPublicDataProvider,
+} from "@midnightntwrk/midnight-js-indexer-public-data-provider";
 import { NodeZkConfigProvider } from "@midnightntwrk/midnight-js-node-zk-config-provider";
 import { CompiledContract } from "@midnightntwrk/midnight-js-protocol/v9/compact-js";
 import {
   createMidnightProviderFromHandlers,
   createWalletProviderFromHandlers,
+  SucceedEntirely,
   type ContractPrivateStates,
-  type MidnightProviders,
   type PrivateStateProvider,
 } from "@midnightntwrk/midnight-js-types";
 import type { SigningKey } from "@midnightntwrk/midnight-js-protocol/v9/compact-runtime";
@@ -33,12 +41,18 @@ import { ShieldedWallet } from "@midnightntwrk/wallet-sdk-shielded";
 import {
   createKeystore,
   PublicKey,
+  type UnshieldedKeystore,
   UnshieldedWallet,
 } from "@midnightntwrk/wallet-sdk-unshielded-wallet";
+import type { Contract, KycCredentialWitness, Witnesses } from "../build/escrow_privacy/contract/index.js";
 import {
   buildKycMerkleTree,
+  bytesToHex,
+  computeCompactComplianceNullifier,
+  computeCompactDealTermsCommitment,
   computePartyCommitment,
   parseFixedHex,
+  randomHex,
 } from "../dist/index.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -59,16 +73,10 @@ interface EscrowPrivateState {
   termsSecret: Uint8Array;
   evidenceSecret: Uint8Array;
   arbiterSecret: Uint8Array;
-  kyc: {
-    subjectSecret: Uint8Array;
-    isActive: boolean;
-    isSanctioned: boolean;
-    jurisdictionCode: bigint;
-    leafSalt: Uint8Array;
-    merkleSiblings: Uint8Array[];
-    merklePathBits: boolean[];
-  };
+  kyc: KycCredentialWitness;
 }
+
+type EscrowContract = Contract<EscrowPrivateState>;
 
 function createInitialPrivateState(): EscrowPrivateState {
   const zero = new Uint8Array(32);
@@ -159,7 +167,19 @@ async function assertEndpointReachable(label: string, url: string): Promise<stri
   return (await res.text()).trim();
 }
 
-async function main(): Promise<void> {
+interface CheckoutRequest {
+  dealId: string;
+  termsDigestHex: string;
+}
+
+export async function runDevnet(checkout?: CheckoutRequest) {
+  const endpoints = [PROOF_SERVER_URL, INDEXER_HTTP_URL, INDEXER_WS_URL, NODE_WS_URL];
+  if (checkout && (
+    NETWORK_ID !== "undeployed" ||
+    endpoints.some((url) => new URL(url).hostname !== "127.0.0.1")
+  )) {
+    throw new Error("Checkout proofs require the local Midnight standalone devnet.");
+  }
   const proverKeyPath = path.join(ARTIFACT_DIR, "keys", "proveCompliance.prover");
   if (!existsSync(proverKeyPath)) {
     throw new Error(
@@ -169,7 +189,6 @@ async function main(): Promise<void> {
 
   console.log("[1/5] Checking Midnight standalone devnet health...");
   const proofVersion = await assertEndpointReachable("Proof server", `${PROOF_SERVER_URL}/version`);
-  console.log(`  Proof server (${PROOF_SERVER_URL}): ${proofVersion}`);
   const indexerReady = await fetch(INDEXER_HTTP_URL, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -179,7 +198,6 @@ async function main(): Promise<void> {
   if (!indexerReady.ok) {
     throw new Error(`Indexer returned HTTP ${indexerReady.status} at ${INDEXER_HTTP_URL}`);
   }
-  console.log(`  Indexer (${INDEXER_HTTP_URL}): HTTP ${indexerReady.status}`);
 
   console.log("[2/5] Initializing Ledger 9 WalletFacade on devnet...");
   const masterSeed = Buffer.from(GENESIS_DEV_SEED, "hex");
@@ -209,61 +227,48 @@ async function main(): Promise<void> {
     unshielded: (cfg) => UnshieldedWallet(cfg).startWithPublicKey(PublicKey.fromKeyStore(keystore)),
     dust: (cfg) => DustWallet(cfg).startWithSeed(seeds.dust),
   });
-  await facade.start(seeds);
-  const synced = await facade.waitForSyncedState();
-  const coinPubKey = synced.shielded.coinPublicKey.toHexString();
-  const encPubKey = synced.shielded.encryptionPublicKey.toHexString();
-  console.log(`  Synced wallet coinPublicKey: ${coinPubKey.slice(0, 16)}...`);
-
-  console.log("[3/5] Loading compiled escrow_privacy.compact with Halo2 ZKIR keys...");
-  const contractModule = (await import(
-    path.join(ARTIFACT_DIR, "contract", "index.js")
-  )) as {
-    Contract: new (witnesses: Record<string, unknown>) => unknown;
-    ledger: (state: unknown) => {
-      dealTerms: { member(k: Uint8Array): boolean; lookup(k: Uint8Array): Uint8Array };
-      dealCompliance: { lookup(k: Uint8Array): bigint };
-      deliveryCommitments: { lookup(k: Uint8Array): Uint8Array };
-      evidenceRoots: { lookup(k: Uint8Array): Uint8Array };
-      disputeVerdicts: { lookup(k: Uint8Array): Uint8Array };
-    };
-  };
-
-  let activePrivateState = createInitialPrivateState();
-  const witnesses = {
-    localTermsSecret: ({ privateState }: { privateState: EscrowPrivateState }) => [
-      privateState,
-      activePrivateState.termsSecret,
-    ],
-    localKycCredential: ({ privateState }: { privateState: EscrowPrivateState }) => [
-      privateState,
-      activePrivateState.kyc,
-    ],
-    localEvidenceSecret: ({ privateState }: { privateState: EscrowPrivateState }) => [
-      privateState,
-      activePrivateState.evidenceSecret,
-    ],
-    localArbiterSecret: ({ privateState }: { privateState: EscrowPrivateState }) => [
-      privateState,
-      activePrivateState.arbiterSecret,
-    ],
-  };
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const compiledContract = (CompiledContract as any)
-    .make("escrow_privacy", contractModule.Contract)
-    .pipe(
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (CompiledContract as any).withWitnesses(witnesses),
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (CompiledContract as any).withCompiledFileAssets(ARTIFACT_DIR),
-    );
-
-  const zkConfigProvider = new NodeZkConfigProvider(ARTIFACT_DIR);
   const publicDataProvider = indexerPublicDataProvider({
     queryURL: INDEXER_HTTP_URL,
     subscriptionURL: INDEXER_WS_URL,
   });
+  try {
+    await facade.start(seeds);
+    return await prove(facade, keystore, publicDataProvider, proofVersion, checkout);
+  } finally {
+    await Promise.all([publicDataProvider.dispose(), facade.stop()]);
+  }
+}
+
+async function prove(
+  facade: WalletFacade,
+  keystore: UnshieldedKeystore,
+  publicDataProvider: IndexerPublicDataProvider,
+  proofVersion: string,
+  checkout?: CheckoutRequest,
+) {
+  const synced = await facade.waitForSyncedState();
+  const coinPubKey = synced.shielded.coinPublicKey.toHexString();
+  const encPubKey = synced.shielded.encryptionPublicKey.toHexString();
+
+  console.log("[3/5] Loading compiled escrow_privacy.compact with Halo2 ZKIR keys...");
+  const contractModule = await import("../build/escrow_privacy/contract/index.js");
+
+  const activePrivateState = createInitialPrivateState();
+  const witnesses: Witnesses<EscrowPrivateState> = {
+    localTermsSecret: ({ privateState }) => [privateState, activePrivateState.termsSecret],
+    localKycCredential: ({ privateState }) => [privateState, activePrivateState.kyc],
+    localEvidenceSecret: ({ privateState }) => [privateState, activePrivateState.evidenceSecret],
+    localArbiterSecret: ({ privateState }) => [privateState, activePrivateState.arbiterSecret],
+  };
+
+  const compiledContract = CompiledContract
+    .make("escrow_privacy", contractModule.Contract<EscrowPrivateState>)
+    .pipe(
+      CompiledContract.withWitnesses(witnesses),
+      CompiledContract.withCompiledFileAssets(ARTIFACT_DIR),
+    );
+
+  const zkConfigProvider = new NodeZkConfigProvider<Ledger9CircuitId<EscrowContract>>(ARTIFACT_DIR);
   const proofProvider = httpClientProofProvider({
     url: PROOF_SERVER_URL,
     zkConfigProvider,
@@ -292,7 +297,7 @@ async function main(): Promise<void> {
     },
   });
 
-  const providers: MidnightProviders = {
+  const providers: Ledger9ContractProviders<EscrowContract> = {
     privateStateProvider: createMemoryPrivateStateProvider(),
     publicDataProvider,
     zkConfigProvider,
@@ -306,23 +311,26 @@ async function main(): Promise<void> {
   };
 
   console.log("[4/5] Deploying escrow_privacy.compact to Midnight devnet...");
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const deployed = await (deployContract as any)(providers, {
+  const deployed = await deployContract<EscrowContract>(providers, {
     compiledContract,
     privateStateId: "escrow-privacy-devnet",
-    initialPrivateState: activePrivateState,
+    initialPrivateState: createInitialPrivateState(),
   });
   const contractAddress: string = deployed.deployTxData.public.contractAddress;
   const deployTxId: string = deployed.deployTxData.public.txId;
   console.log(`  Contract deployed: ${contractAddress}`);
   console.log(`  Deploy tx: ${deployTxId}`);
 
-  console.log("[5/5] Proving all 5 Compact circuits via proof-server:9.0.2...");
-  const dealIdHex = "aa".repeat(32);
-  const termsDigestHex = "bb".repeat(32);
-  const buyerSecret = "11".repeat(32);
-  const sellerSecret = "22".repeat(32);
-  const arbiterSecret = "33".repeat(32);
+  console.log(checkout
+    ? "[5/5] Proving deal terms and both sample credentials..."
+    : "[5/5] Proving all 5 Compact circuits...");
+  const dealIdHex = checkout?.dealId ?? "aa".repeat(32);
+  const termsDigestHex = checkout?.termsDigestHex ?? "bb".repeat(32);
+  const dealId = parseFixedHex(dealIdHex, 32, "dealId");
+  const buyerSecret = randomHex(32);
+  const sellerSecret = randomHex(32);
+  const arbiterSecret = randomHex(32);
+  const termsSecret = randomHex(32);
   const buyerCommit = parseFixedHex(computePartyCommitment(buyerSecret), 32, "buyerCommit");
   const sellerCommit = parseFixedHex(computePartyCommitment(sellerSecret), 32, "sellerCommit");
   const arbiterCommit = parseFixedHex(computePartyCommitment(arbiterSecret), 32, "arbiterCommit");
@@ -332,23 +340,20 @@ async function main(): Promise<void> {
       isActive: true,
       isSanctioned: false,
       jurisdictionCode: 840,
-      leafSaltHex: "41".repeat(32),
+      leafSaltHex: randomHex(32),
     },
     {
       subjectSecretHex: sellerSecret,
       isActive: true,
       isSanctioned: false,
       jurisdictionCode: 826,
-      leafSaltHex: "42".repeat(32),
+      leafSaltHex: randomHex(32),
     },
   ]);
 
-  activePrivateState = {
-    ...activePrivateState,
-    termsSecret: parseFixedHex("55".repeat(32), 32, "termsSecret"),
-  };
+  activePrivateState.termsSecret = parseFixedHex(termsSecret, 32, "termsSecret");
   const txTerms = await deployed.callTx.commitDealTerms(
-    parseFixedHex(dealIdHex, 32, "dealId"),
+    dealId,
     parseFixedHex(termsDigestHex, 32, "termsDigest"),
     buyerCommit,
     sellerCommit,
@@ -356,53 +361,83 @@ async function main(): Promise<void> {
   );
   console.log(`  commitDealTerms tx: ${txTerms.public.txId}`);
 
-  const buyerCred = kycTree.buildCredential(0);
-  activePrivateState = {
-    ...activePrivateState,
-    kyc: {
-      subjectSecret: parseFixedHex(buyerCred.subjectSecretHex, 32, "subjectSecret"),
-      isActive: buyerCred.isActive,
-      isSanctioned: buyerCred.isSanctioned,
-      jurisdictionCode: BigInt(buyerCred.jurisdictionCode),
-      leafSalt: parseFixedHex(buyerCred.leafSaltHex, 32, "leafSalt"),
-      merkleSiblings: buyerCred.merkleSiblingsHex.map((s, i) => parseFixedHex(s, 32, `sib[${i}]`)),
-      merklePathBits: [...buyerCred.merklePathBits],
-    },
+  const proveParty = async (roleBit: 1 | 2) => {
+    const credential = kycTree.buildCredential(roleBit - 1);
+    activePrivateState.kyc = {
+      subjectSecret: parseFixedHex(credential.subjectSecretHex, 32, "subjectSecret"),
+      isActive: credential.isActive,
+      isSanctioned: credential.isSanctioned,
+      jurisdictionCode: BigInt(credential.jurisdictionCode),
+      leafSalt: parseFixedHex(credential.leafSaltHex, 32, "leafSalt"),
+      merkleSiblings: credential.merkleSiblingsHex.map((s, i) => parseFixedHex(s, 32, `sib[${i}]`)),
+      merklePathBits: [...credential.merklePathBits],
+    };
+    return deployed.callTx.proveCompliance(
+      dealId,
+      BigInt(roleBit),
+      parseFixedHex(kycTree.issuerRootHex, 32, "issuerRoot"),
+    );
   };
-  const txKyc = await deployed.callTx.proveCompliance(
-    parseFixedHex(dealIdHex, 32, "dealId"),
-    1n,
-    parseFixedHex(kycTree.issuerRootHex, 32, "issuerRoot"),
-  );
+  const txKyc = await proveParty(1);
   console.log(`  proveCompliance (Halo2 ZK) tx: ${txKyc.public.txId}`);
 
-  activePrivateState = {
-    ...activePrivateState,
-    evidenceSecret: parseFixedHex(sellerSecret, 32, "sellerSecret"),
-  };
+  if (checkout) {
+    const sellerTx = await proveParty(2);
+    const txs = [deployed.deployTxData, txTerms, txKyc, sellerTx];
+    if (txs.some((tx) => tx.public.status !== SucceedEntirely)) {
+      throw new Error("A Midnight proof transaction failed.");
+    }
+    const read = await publicDataProvider.queryContractState(contractAddress, {
+      type: "blockHash",
+      blockHash: sellerTx.public.blockHash,
+    });
+    if (!read) throw new Error("The confirmed Midnight contract is unavailable.");
+    const ledger = contractModule.ledger(read.contractState.deserialize({ v9: ContractState }).data);
+    const termsHash = computeCompactDealTermsCommitment(dealIdHex, termsDigestHex, termsSecret);
+    const buyerNullifier = computeCompactComplianceNullifier(dealIdHex, "buyer", buyerSecret);
+    const sellerNullifier = computeCompactComplianceNullifier(dealIdHex, "seller", sellerSecret);
+    if (
+      ledger.dealCompliance.lookup(dealId) !== 3n ||
+      bytesToHex(ledger.dealTerms.lookup(dealId)) !== termsHash ||
+      !ledger.kycNullifiers.lookup(parseFixedHex(buyerNullifier, 32, "buyerNullifier")) ||
+      !ledger.kycNullifiers.lookup(parseFixedHex(sellerNullifier, 32, "sellerNullifier"))
+    ) {
+      throw new Error("The confirmed Midnight state does not match the checkout.");
+    }
+    return {
+      network: NETWORK_ID,
+      contractAddress,
+      deployTxId,
+      termsTxId: txTerms.public.txId,
+      buyerTxId: txKyc.public.txId,
+      sellerTxId: sellerTx.public.txId,
+      dealId: dealIdHex,
+      termsDigestHex,
+      termsHash,
+      issuerRootHex: kycTree.issuerRootHex,
+      buyerNullifier,
+      sellerNullifier,
+    };
+  }
+
+  activePrivateState.evidenceSecret = parseFixedHex(sellerSecret, 32, "sellerSecret");
   const txDelivery = await deployed.callTx.commitDelivery(
-    parseFixedHex(dealIdHex, 32, "dealId"),
+    dealId,
     0n,
     parseFixedHex("cc".repeat(32), 32, "artifactDigest"),
   );
   console.log(`  commitDelivery tx: ${txDelivery.public.txId}`);
 
-  activePrivateState = {
-    ...activePrivateState,
-    evidenceSecret: parseFixedHex(buyerSecret, 32, "buyerSecret"),
-  };
+  activePrivateState.evidenceSecret = parseFixedHex(buyerSecret, 32, "buyerSecret");
   const txEvidence = await deployed.callTx.submitDisputeEvidence(
-    parseFixedHex(dealIdHex, 32, "dealId"),
+    dealId,
     parseFixedHex("dd".repeat(32), 32, "ciphertextHash"),
   );
   console.log(`  submitDisputeEvidence tx: ${txEvidence.public.txId}`);
 
-  activePrivateState = {
-    ...activePrivateState,
-    arbiterSecret: parseFixedHex(arbiterSecret, 32, "arbiterSecret"),
-  };
+  activePrivateState.arbiterSecret = parseFixedHex(arbiterSecret, 32, "arbiterSecret");
   const txVerdict = await deployed.callTx.commitVerdict(
-    parseFixedHex(dealIdHex, 32, "dealId"),
+    dealId,
     2500n,
     7500n,
     parseFixedHex("ee".repeat(32), 32, "rulingDigest"),
@@ -427,12 +462,11 @@ async function main(): Promise<void> {
   mkdirSync(path.dirname(DEPLOYMENT_OUT), { recursive: true });
   writeFileSync(DEPLOYMENT_OUT, `${JSON.stringify(record, null, 2)}\n`);
   console.log(`Saved Midnight devnet proof record to ${DEPLOYMENT_OUT}`);
-
-  publicDataProvider.dispose();
-  await facade.stop();
 }
 
-main().catch((err) => {
-  console.error("Midnight devnet deploy failed:", err instanceof Error ? err.message : err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  runDevnet().catch(() => {
+    console.error("Midnight devnet deployment failed. Check the local stack and Halo2 keys.");
+    process.exit(1);
+  });
+}
