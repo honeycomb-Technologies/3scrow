@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { BlockfrostProvider, KoiosProvider } from "@meshsdk/core";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   BLOCKFROST_PREPROD_URL,
@@ -152,6 +153,34 @@ describe("Cardano & Midnight runtime provider configuration", () => {
     }, { minIntervalMs: 0, retryDelaysMs: [0] });
     await expect(provider.submitTx()).rejects.toThrow("Failed to fetch");
     expect(attempts).toBe(1);
+  });
+
+  it("recovers from a silently failed address page and rejects a false zero", async () => {
+    const provider = new BlockfrostProvider("https://example.invalid/api/v0");
+    const output = { input: { txHash: "a".repeat(64), outputIndex: 0 }, output: { address: "vault", amount: [] } };
+    const list = vi.spyOn(provider, "fetchAddressUTxOs").mockResolvedValue([]);
+    const get = vi.spyOn(provider, "get").mockResolvedValue([{}]);
+    hardenBrowserProvider(provider, { minIntervalMs: 0 });
+    list.mockResolvedValueOnce([]).mockResolvedValueOnce([output]);
+    await expect(provider.fetchAddressUTxOs("vault")).resolves.toEqual([output]);
+    await expect(provider.fetchAddressUTxOs("vault")).rejects.toThrow(/inconsistent/);
+    get.mockRejectedValueOnce(new Error("offline"));
+    await expect(provider.fetchAddressUTxOs("vault")).rejects.toThrow(/verify/);
+    get.mockResolvedValueOnce([]);
+    await expect(provider.fetchAddressUTxOs("vault")).resolves.toEqual([]);
+  });
+
+  it("confirms an empty Koios address independently of asset-specific reads", async () => {
+    const provider = new KoiosProvider("preprod");
+    vi.spyOn(provider, "fetchAddressUTxOs").mockResolvedValue([]);
+    const post = vi.spyOn(provider, "post").mockResolvedValue([{ utxo_set: [] }]);
+    hardenBrowserProvider(provider, { minIntervalMs: 0 });
+    await expect(provider.fetchAddressUTxOs("vault", "asset")).resolves.toEqual([]);
+    expect(post).not.toHaveBeenCalled();
+    await expect(provider.fetchAddressUTxOs("vault")).resolves.toEqual([]);
+    expect(post).toHaveBeenCalledWith("address_info", { _addresses: ["vault"] });
+    post.mockResolvedValueOnce([{ utxo_set: [{}] }]);
+    await expect(provider.fetchAddressUTxOs("vault")).rejects.toThrow(/inconsistent/);
   });
 
   it("retries transient HTTP 429 provider responses and caches protocol parameters", async () => {

@@ -159,6 +159,33 @@ const BROWSER_RETRY_DELAYS_MS = [1_000, 2_500, 5_000] as const;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Mesh returns [] on a failed page as well as an empty address. Verify empty
+// vault and vesting reads before using them as balances or confirming a spend.
+function verifyEmptyReads(provider: BlockfrostProvider | KoiosProvider) {
+  const fetchOutputs = provider.fetchAddressUTxOs.bind(provider);
+  const probe = provider instanceof KoiosProvider
+    ? async (address: string) => {
+        const rows = await provider.post("address_info", { _addresses: [address] });
+        return Array.isArray(rows) && rows.every(row => Array.isArray(row.utxo_set) && !row.utxo_set.length);
+      }
+    : async (address: string) => {
+        const rows = await provider.get(`addresses/${address}/utxos?count=1`);
+        return Array.isArray(rows) && rows.length === 0;
+      };
+  provider.fetchAddressUTxOs = async (address, asset) => {
+    const outputs = await fetchOutputs(address, asset);
+    if (asset !== undefined || outputs.length > 0) return outputs;
+    try {
+      if (await probe(address)) return [];
+    } catch {
+      throw new Error("Could not verify the Preprod address balance.");
+    }
+    const retry = await fetchOutputs(address);
+    if (!retry.length) throw new Error("The provider returned inconsistent Preprod balances.");
+    return retry;
+  };
+}
+
 function isTransientHttpError(error: unknown): boolean {
   const msg =
     error instanceof Error
@@ -252,6 +279,9 @@ export function hardenBrowserProvider<T extends object>(
     };
   }
 
+  if (provider instanceof BlockfrostProvider || provider instanceof KoiosProvider) {
+    verifyEmptyReads(provider);
+  }
   return provider;
 }
 

@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { chromium } from "playwright-core";
 import { preview } from "vite";
 
 const publicUrl = "https://3scrow.honeycomb-tech.workers.dev/";
+const { vesting } = JSON.parse(readFileSync(new URL("../public/preprod.deployment.json", import.meta.url)));
 const checkout = {
   Create: "925ecffebb0c9c919416e7ace7bddef0d4f79f51746317b87c8e6339a72002ba",
   Fund: "ef7084f74a01442416bdd7143e8c06dce9fd1225b7f333b4cebc15ac514a591a",
@@ -24,6 +26,7 @@ try {
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     let offline = false;
+    let vestingOffline = false;
     let awaitingBlock = false;
     let queries = 0;
     await page.route("**/*", async route => {
@@ -37,7 +40,9 @@ try {
       if (awaitingBlock && request.url().endsWith("/txs/" + checkout.Fund)) {
         return route.fulfill({ status: 404, json: { error: "Not indexed yet" } });
       }
-      if (offline) return route.fulfill({ status: 403, json: { error: "Unavailable" } });
+      if (offline || (vestingOffline && request.url().includes(vesting.address))) {
+        return route.fulfill({ status: 403, json: { error: "Unavailable" } });
+      }
       queries++;
       if (published) return route.continue();
       const response = await page.request.get(publicUrl + request.url().slice(origin.length));
@@ -140,6 +145,13 @@ try {
         await visible("Transaction confirmed on Preprod");
         await pending.waitFor({ state: "detached" });
         assert.equal(await page.evaluate(() => localStorage.getItem("3scrow.preprod.pendingTx")), null);
+        vestingOffline = true;
+        await button("Sync").click();
+        await page.getByRole("alert").waitFor({ timeout: 15000 });
+        assert.equal(await page.getByText("Escrow overview").count(), 0);
+        vestingOffline = false;
+        await button("Retry").click();
+        await visible("Escrow overview");
       }
       offline = true;
       await page.reload();
