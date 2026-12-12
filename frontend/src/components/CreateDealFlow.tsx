@@ -17,6 +17,8 @@ import {
 } from "../lib/fees.js";
 
 export interface CreateDealFlowProps {
+  readonly kycAvailable: boolean;
+  readonly walletConnected: boolean;
   readonly protocolConfig: EscrowConfig;
   readonly busyAction: string | null;
   readonly onSubmitDeal: (form: CreateDealFormInput) => Promise<string>;
@@ -148,6 +150,8 @@ const section = "space-y-5 border-t border-zinc-200 py-6";
 const heading = "text-lg font-medium tracking-tight";
 
 export function CreateDealFlow({
+  kycAvailable,
+  walletConnected,
   protocolConfig,
   busyAction,
   onSubmitDeal,
@@ -158,6 +162,8 @@ export function CreateDealFlow({
   const { milestones, stablecoinSymbol } = form;
   const preview = previewDeal(form, protocolConfig.protocolFeeBps);
   const isBusy = busyAction === "create-deal";
+  const canSubmit = walletConnected && !busyAction && !protocolConfig.paused &&
+    !("error" in preview) && (!form.requireMidnightKyc || kycAvailable);
 
   function update(patch: Partial<CreateDealFormInput>) {
     setFormError(null);
@@ -175,7 +181,7 @@ export function CreateDealFlow({
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
-    if (busyAction || protocolConfig.paused || "error" in preview) return;
+    if (!canSubmit) return;
     if (!form.title.trim() || !form.governingLaw.trim()) {
       setFormError("Enter a deal title and governing law.");
       return;
@@ -478,17 +484,23 @@ export function CreateDealFlow({
           <label className={toggle}>
             <input
               type="checkbox"
+              aria-describedby="kyc-help"
+              disabled={!kycAvailable && !form.requireMidnightKyc}
               checked={form.requireMidnightKyc}
               className="size-4 accent-zinc-950"
               onChange={(e) => update({ requireMidnightKyc: e.target.checked })}
             />
-            Require Midnight identity checks (KYC)
+            Require Midnight test identity checks (KYC)
           </label>
-          {form.requireMidnightKyc && (
-            <p className="text-sm text-zinc-600">
-              Funding and release require matching Preprod attestors and test credentials.
-            </p>
-          )}
+          <p id="kyc-help" className="text-xs leading-5 text-zinc-600">
+            {kycAvailable
+              ? "Test attestors match Preprod. Use this browser for funding and release so the sample credentials stay available."
+              : "Test KYC is unavailable here. Funding and release require matching test attestors in a local setup. Changing wallets won’t enable it."}{" "}
+            <a className="text-blue-700 hover:underline" target="_blank" rel="noreferrer"
+              href="https://preprod.cardanoscan.io/transaction/c5bf075805c2b0f6aedd405f442bfc94a3e4c3e8ad1ef56032af39aaf495bae7">
+              View KYC funding on Preprod ↗
+            </a>
+          </p>
         </section>
 
         <details className={section}>
@@ -591,7 +603,7 @@ export function CreateDealFlow({
           )}
           <button
             type="submit"
-            disabled={!!busyAction || protocolConfig.paused || "error" in preview}
+            disabled={!canSubmit}
             className="inline-flex min-h-11 w-full items-center justify-center gap-2 bg-zinc-950 px-4 py-3 text-sm font-medium text-white hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
           >
             {isBusy ? (
@@ -606,8 +618,9 @@ export function CreateDealFlow({
             )}
           </button>
           <p className="text-xs leading-5 text-zinc-600">
-            Your wallet will request a refundable tADA deposit plus a network fee.
-            Fund the deal separately after creation.
+            {walletConnected
+              ? "Your wallet will request a refundable tADA deposit plus a network fee. Fund the deal after creation confirms."
+              : "Connect the buyer’s Preprod wallet to create this deal."}
           </p>
         </div>
       </aside>

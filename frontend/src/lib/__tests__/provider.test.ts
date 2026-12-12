@@ -123,7 +123,9 @@ describe("Cardano & Midnight runtime provider configuration", () => {
       storage,
     );
 
-    const loaded = loadRuntimeSettings(env, storage);
+    expect(storage.getItem("3scrow:runtime-settings:v1")).not.toContain("custom-seed");
+    const loaded = loadRuntimeSettings({ ...env, VITE_MIDNIGHT_ATTESTOR_SEED: "local-only" }, storage);
+    expect(loaded.settings.midnight.attestorSeed).toBe("local-only");
     expect(loaded.hasCustomOverride).toBe(true);
     expect(loaded.settings.cardano).toEqual({
       kind: "demeter",
@@ -138,6 +140,18 @@ describe("Cardano & Midnight runtime provider configuration", () => {
 
     clearRuntimeSettings(storage);
     expect(loadRuntimeSettings(env, storage).hasCustomOverride).toBe(false);
+  });
+
+  it("never resubmits a signed transaction after an ambiguous provider error", async () => {
+    let attempts = 0;
+    const provider = hardenBrowserProvider({
+      async submitTx() {
+        attempts++;
+        throw new Error("Failed to fetch");
+      },
+    }, { minIntervalMs: 0, retryDelaysMs: [0] });
+    await expect(provider.submitTx()).rejects.toThrow("Failed to fetch");
+    expect(attempts).toBe(1);
   });
 
   it("retries transient HTTP 429 provider responses and caches protocol parameters", async () => {

@@ -59,11 +59,13 @@ describe("New deal form", () => {
   const parties = getDemoParties();
   const protocolConfig = buildDemoProtocolConfig(getPreDeployDefaults(), parties);
 
-  function render(busyAction: string | null = null) {
+  function render(busyAction: string | null = null, kycAvailable = false) {
     return renderToStaticMarkup(
       <CreateDealFlow
         protocolConfig={protocolConfig}
         busyAction={busyAction}
+        kycAvailable={kycAvailable}
+        walletConnected
         onSubmitDeal={async () => ""}
       />,
     );
@@ -77,6 +79,15 @@ describe("New deal form", () => {
     expect(form).not.toContain('checked=""');
     expect(form).not.toContain("50,000.00");
     expect(form).toMatch(/type="submit"[^>]+disabled=""/);
+  });
+
+  it("only offers test KYC with matching attestors", () => {
+    const unavailable = render();
+    expect(unavailable).toMatch(/aria-describedby="kyc-help"[^>]*disabled/);
+    expect(unavailable).toContain("Test KYC is unavailable");
+    const ready = render(null, true);
+    expect(ready).not.toMatch(/aria-describedby="kyc-help"[^>]*disabled/);
+    expect(ready).toContain("Test attestors match Preprod");
   });
 
   it("indicates wallet processing during creation", () => {

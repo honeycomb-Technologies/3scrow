@@ -21,6 +21,7 @@ import {
 
 export interface DisputeRoomProps {
   readonly walletState: WalletConnectionState;
+  readonly attestorGate: string | null;
   readonly deals: readonly UnifiedDeal[];
   readonly selectedDealId: string | null;
   readonly onSelectDeal: (dealId: string) => void;
@@ -137,6 +138,8 @@ export function DisputeRoom(props: DisputeRoomProps) {
   const canAct = (role: DemoRole) => canActAs(activeDeal, role, props.walletState, props.deploymentState);
   const canSubmit = canAct("buyer") || canAct("seller");
   const canRule = canAct("arbiter");
+  const gate = activeDeal.datum.midnightGate;
+  const canAttest = gate.kind === "script" && gate.hash === props.attestorGate;
   const split = calcDisputeSplit(
     activeDeal.remainingStablecoin,
     activeDeal.datum.protocolFeeBps,
@@ -299,7 +302,7 @@ export function DisputeRoom(props: DisputeRoomProps) {
               )}
               <button
                 type="button"
-                disabled={!canSubmit || busyEvidence || !evidenceSummary.trim() || !evidenceNarrative.trim()}
+                disabled={!canSubmit || props.busyAction !== null || !evidenceSummary.trim() || !evidenceNarrative.trim()}
                 onClick={() => {
                   const payload = {
                     summary: evidenceSummary,
@@ -321,12 +324,13 @@ export function DisputeRoom(props: DisputeRoomProps) {
         {/* Right: Arbiter Ruling */}
         <section className="space-y-6 lg:col-span-5 lg:border-l lg:border-zinc-200 lg:pl-8">
           <h2 className="text-xs font-medium uppercase tracking-wider text-zinc-500">
-            {isDisputed && canRule && activeDeal.privateVault ? "Proposed ruling" : "Arbitration"}
+            {isDisputed && canRule && canAttest && activeDeal.privateVault ? "Proposed ruling" : "Arbitration"}
           </h2>
-          {!isDisputed || !canRule || !activeDeal.privateVault ? (
+          {!isDisputed || !canRule || !canAttest || !activeDeal.privateVault ? (
             <p className="text-sm text-zinc-600">
               {!isDisputed ? "This deal has no open dispute."
                 : !canRule ? "Connect an arbiter wallet to issue a ruling."
+                : !canAttest ? "Rulings require a local setup with matching Preprod attestors."
                 : "Open this deal in the browser holding its private keys to issue a ruling."}
             </p>
           ) : (
@@ -381,7 +385,7 @@ export function DisputeRoom(props: DisputeRoomProps) {
 
               <button
                 type="button"
-                disabled={busyResolve || !verdictRationale.trim()}
+                disabled={props.busyAction !== null || !verdictRationale.trim()}
                 onClick={() =>
                   void props.onResolveDispute(activeDeal.dealId, {
                     buyerBps,

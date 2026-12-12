@@ -15,12 +15,18 @@
 ## Inspect the vault or sign a deal
 
 1. Open the [hosted app](https://3scrow.honeycomb-tech.workers.dev). **View vault** opens the script address on Cardanoscan. Each deal links to the transaction that created its current output.
-2. **Selected settlements** reads the original transaction outputs for two completed deals. The protocol fee appears separately from the seller's net payment. Current vesting balances reflect any subsequent claims.
+2. **Preprod settlements** checks the eight latest vault transactions and keeps three featured deals visible. Use the four links under **VESPR Preprod checkout** to trace the deal on Cardanoscan. The protocol fee appears separately from the seller's net payment. Current vesting balances reflect any subsequent claims.
 3. To sign, connect a funded CIP-30 wallet on **Cardano Preprod**. Confirm Preprod in the wallet because Preview uses the same test network ID. Keep tADA available for deposits, fees and collateral. **Test funds** can mint tUSDCx on Preprod.
-4. As buyer, select **New deal**, enter seller and arbiter test addresses, define the milestone and submit. Wait for confirmation, then fund the deal. The seller can mark delivery and the buyer can approve release. Use **Sync** to refresh the current outputs.
+4. As buyer, select **New deal**, enter seller and arbiter test addresses, define the milestone and submit. Wait for confirmation, then fund the deal. The seller can mark delivery and the buyer can approve release. While a transaction is pending, the app pauses new signatures and checks for confirmation. Use **Sync** to check immediately. To switch roles, disconnect, select the other account in the wallet and reconnect.
 5. For a mutual settlement, choose **Mutual split** and sign. The other party must select the same deal and split, paste the partially signed transaction and review the payouts and fee before co-signing. Use two distinct payment keys. The first signer supplies the wallet inputs and collateral.
 
-The deployed arbiter uses one member and one signature. The Yaci integration test uses a two-member panel and requires both signatures. Private attestations require the configured test attestors and a local witness. Keep KYC off for a basic two-wallet test.
+The deployed arbiter uses one member and one signature. The Yaci integration test uses a two-member panel and requires both signatures. The hosted app supports a two-wallet checkout with test KYC off.
+
+### What Midnight verifies
+
+VESPR and Lace sign Cardano transactions. A separate two-of-three attestor group authorizes sample KYC and arbiter verdicts. The [1,000 tUSDCx funding](https://preprod.cardanoscan.io/transaction/c5bf075805c2b0f6aedd405f442bfc94a3e4c3e8ad1ef56032af39aaf495bae7) and [final release](https://preprod.cardanoscan.io/transaction/f1c3bc8d20d5fe125494277a513f17583bc11812d3ec2a0966203e91290aacfa) both executed the deployed gate. Cardano verifies signatures. A separate local Midnight Ledger 9 run proves all five Compact circuits, including sample credential membership. These checks use test identities.
+
+The public build excludes the matching signing material. Changing wallets cannot enable KYC. For a local test, use the deployment's test attestors in a private local build and keep the deal witness in the originating browser. The UI disables unavailable actions and preserves KYC requirements on existing deals. Never publish a local build or enter a wallet recovery phrase in the app.
 
 ## Architecture
 
@@ -74,7 +80,7 @@ The required-devnet flag makes missing Yaci support a failure. Without that flag
 - Aiken runs 1,014 checks including 900 randomized cases.
 - Midnight runs 17 tests covering the five Compact circuits, cryptographic vectors, selective disclosure and proof status.
 - MeshJS runs 35 unit tests including deployment network and reference script checks.
-- The frontend runs 66 tests covering providers, the Worker proxy, fee math, form validation, local privacy, deployment parsing, vesting origin and co-sign verification.
+- Frontend tests cover settlement discovery, pending confirmations, wallet switches, providers, the Worker proxy, fees, forms, local privacy, deployment parsing, vesting and co-signing.
 - Yaci executes Settings launch, a treasury sweep, arbitration, sample KYC, milestone payouts, vesting, cancellation, mutual settlement and both arbiter timeout outcomes.
 
 ### Run the frontend
@@ -83,7 +89,7 @@ From the repository root, run `just frontend`. With no configured provider, the 
 
 Use disposable test credentials. Vite embeds local `VITE_*` values in ordinary builds. The app saves provider overrides and private deal records in browser storage. Use the browser that created the deal for private actions. Clearing its storage loses those keys. Older records can lack the witness needed to verify the original terms. A KYC-gated Preprod deal requires matching test attestors.
 
-After building the hosted frontend, run `npm --prefix frontend run test:browser` to check desktop and phone layouts against read-only Preprod data through the public Worker. Append `-- --published` to test the published site. The tests also simulate provider failure, a refused wallet connection and a mainnet wallet. They never sign or submit. Set `CHROMIUM_PATH` if Chromium is outside `/usr/bin/chromium`.
+After building the hosted frontend, run `npm --prefix frontend run test:browser` to check desktop and phone layouts against read-only Preprod data through the public Worker. Append `-- --published` to test the published site. The tests also check the VESPR receipts, recovery after a delayed confirmation, KYC availability, a provider failure, a changed account, a refused connection and a mainnet wallet. They never sign or submit. Set `CHROMIUM_PATH` if Chromium is outside `/usr/bin/chromium`.
 
 ### Build the hosted frontend
 
@@ -141,7 +147,16 @@ Unparameterized blueprint validator hashes (`blueprint/plutus.json`): `escrow_va
 
 ### Verified live Preprod transactions
 
-**Browser wallet check, 11 December 2026 Pacific time.** Two project-controlled Mesh wallet accounts signed through a local CIP-30 adapter in Chromium. The buyer [created the deal](https://preprod.cardanoscan.io/transaction/bc3ae8b35b88d47eefe91ef2d86dcf4d3ef5aac97d4bd30793b283cf61ff592b) and [funded 25 tUSDCx](https://preprod.cardanoscan.io/transaction/bcf53b56c4ccf8866710d961ed4b17d6998b5b857f937aadc3f6a1515d6f17d1). The seller reviewed and co-signed the [50/50 settlement](https://preprod.cardanoscan.io/transaction/ee8862a79a3a6a0618916650f0beaba3701e3c1a698d75b889754112c1b8c10a). The confirmed outputs paid 12.50 to the buyer, 12.45 to the seller and 0.05 to the protocol. The buyer and fee collector used the same address with distinct payout tags. The transaction burned the deal beacon. The three transactions cost 1.402315 tADA in network fees.
+**VESPR Preprod checkout, 11 December 2026 Pacific time.** Two VESPR wallets signed on the public website with KYC off. Deal `d8126b6026cd13eeb1f316badf093b062d95395145ac34792ec35618f9b1524c` locked 5 tUSDCx. The seller received 4.98 tUSDCx, the protocol received 0.02 tUSDCx and the buyer recovered the 5 tADA deposit. The protocol fee and buyer refund went to the same address under separate payout tags. The four transactions cost 1.865153 tADA in network fees.
+
+| Action | Wallet | Block | Fee in tADA |
+| --- | --- | ---: | ---: |
+| Create | Buyer | [5519204](https://preprod.cardanoscan.io/transaction/925ecffebb0c9c919416e7ace7bddef0d4f79f51746317b87c8e6339a72002ba) | 0.474567 |
+| Fund | Buyer | [5519212](https://preprod.cardanoscan.io/transaction/ef7084f74a01442416bdd7143e8c06dce9fd1225b7f333b4cebc15ac514a591a) | 0.469108 |
+| Deliver | Seller | [5519219](https://preprod.cardanoscan.io/transaction/561afa0b386c20655a017df09c9c0b1afeb189fcffbf3758397e68c667e32c2e) | 0.470653 |
+| Release | Buyer | [5519225](https://preprod.cardanoscan.io/transaction/277f9c8d836c5efa348d9a0a1c06ec56b037225e1be348feb65cf0deb1ba778a) | 0.450825 |
+
+**Mesh browser adapter check, 11 December 2026 Pacific time.** Two project-controlled Mesh wallet accounts signed through a local CIP-30 adapter in Chromium. The buyer [created the deal](https://preprod.cardanoscan.io/transaction/bc3ae8b35b88d47eefe91ef2d86dcf4d3ef5aac97d4bd30793b283cf61ff592b) and [funded 25 tUSDCx](https://preprod.cardanoscan.io/transaction/bcf53b56c4ccf8866710d961ed4b17d6998b5b857f937aadc3f6a1515d6f17d1). The seller reviewed and co-signed the [50/50 settlement](https://preprod.cardanoscan.io/transaction/ee8862a79a3a6a0618916650f0beaba3701e3c1a698d75b889754112c1b8c10a). The confirmed outputs paid 12.50 to the buyer, 12.45 to the seller and 0.05 to the protocol. The buyer and fee collector used the same address with distinct payout tags. The transaction burned the deal beacon. The three transactions cost 1.402315 tADA in network fees.
 
 1. **Completed full lifecycle (Deal 1, `1,000 tUSDCx`, 2% broker, 20% 7-day holdback, Midnight KYC):** Deal ID `c2a2e32b2f1a061dd3013796a5e1cdf15161669fe77f91dbde260a8796614152`.
    - Create deal: [`c7a52ad76a492d4c536a36492d0a08e45ffe916f94e861d49f084c643c909a0a`](https://preprod.cardanoscan.io/transaction/c7a52ad76a492d4c536a36492d0a08e45ffe916f94e861d49f084c643c909a0a)

@@ -73,8 +73,9 @@ export function Header(props: HeaderProps) {
             <Settings2 size={17}/>
           </button>
           {wallet.status === "connected" ? (
-            <button type="button" onClick={props.onDisconnectWallet} title="Disconnect wallet"
+            <button type="button" onClick={props.onDisconnectWallet} title={`Disconnect ${wallet.walletName} to switch accounts`}
               aria-label="Disconnect wallet" className="flex items-center gap-2 py-2 font-mono">
+              <span className="hidden sm:inline">{wallet.walletName}</span>
               {shortenHex(wallet.address, 6, 4)} <LogOut size={15}/>
             </button>
           ) : (
@@ -95,9 +96,14 @@ export function Header(props: HeaderProps) {
                       {w.name}
                     </button>
                   ))}
+                  {props.detectedWallets.length > 0 && (
+                    <p className="border-t border-zinc-200 pt-3 text-xs font-normal leading-5 text-zinc-600">
+                      To switch accounts, select the new account in your wallet before reconnecting.
+                    </p>
+                  )}
                   {!props.detectedWallets.length && (
                     <p className="pt-3 font-normal leading-relaxed text-zinc-600">
-                      No wallet detected. You can view all deals here. To sign, connect Lace or Eternl on Cardano Preprod.
+                      No wallet detected. You can view all deals here. To sign, connect a Cardano Preprod wallet such as VESPR, Lace or Eternl.
                     </p>
                   )}
                 </div>

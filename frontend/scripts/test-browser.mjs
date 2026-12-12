@@ -3,6 +3,12 @@ import { chromium } from "playwright-core";
 import { preview } from "vite";
 
 const publicUrl = "https://3scrow.honeycomb-tech.workers.dev/";
+const checkout = {
+  Create: "925ecffebb0c9c919416e7ace7bddef0d4f79f51746317b87c8e6339a72002ba",
+  Fund: "ef7084f74a01442416bdd7143e8c06dce9fd1225b7f333b4cebc15ac514a591a",
+  Deliver: "561afa0b386c20655a017df09c9c0b1afeb189fcffbf3758397e68c667e32c2e",
+  Release: "277f9c8d836c5efa348d9a0a1c06ec56b037225e1be348feb65cf0deb1ba778a",
+};
 const published = process.argv.includes("--published");
 const server = published ? null : await preview({
   mode: "hosted",
@@ -18,6 +24,7 @@ try {
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     let offline = false;
+    let awaitingBlock = false;
     let queries = 0;
     await page.route("**/*", async route => {
       const request = route.request();
@@ -27,6 +34,9 @@ try {
         return route.abort();
       }
       if (!request.url().startsWith(origin + "api/")) return route.continue();
+      if (awaitingBlock && request.url().endsWith("/txs/" + checkout.Fund)) {
+        return route.fulfill({ status: 404, json: { error: "Not indexed yet" } });
+      }
       if (offline) return route.fulfill({ status: 403, json: { error: "Unavailable" } });
       queries++;
       if (published) return route.continue();
@@ -41,7 +51,11 @@ try {
         },
         declined: {
           name: "Declined wallet", icon: "", apiVersion: "1.0.0",
-          enable: async () => { throw new Error("Consent declined"); },
+          enable: async () => { throw { code: -3, info: "Consent declined" }; },
+        },
+        changed: {
+          name: "Changed wallet", icon: "", apiVersion: "1.0.0",
+          enable: async () => ({ getNetworkId: async () => { throw { code: -4, info: "AccountChange" }; } }),
         },
       };
     });
@@ -56,6 +70,15 @@ try {
     try {
       await page.goto(origin);
       await visible("Escrow overview");
+      await visible("VESPR Preprod checkout");
+      await visible("5.00 tUSDCx");
+      await visible("Seller 4.98");
+      await visible("Protocol 0.02");
+      await visible("Deposit returned 5.00 tADA");
+      for (const [name, hash] of Object.entries(checkout)) {
+        assert.equal(await page.getByRole("link", { name, exact: true }).getAttribute("href"),
+          "https://preprod.cardanoscan.io/transaction/" + hash);
+      }
       await visible("25.00 tUSDCx");
       await visible("1,000.00 tUSDCx");
       await visible("Seller 12.45");
@@ -77,6 +100,8 @@ try {
         assert.equal(await page.getByLabel(label).inputValue(), "");
       }
       assert.ok(await button(/Create deal on Preprod/).isDisabled());
+      assert.ok(await page.getByRole("checkbox", { name: /Midnight/ }).isDisabled());
+      await page.getByText(/Test KYC is unavailable/).waitFor();
       await layout("create");
       await nav("Privacy");
       await layout("privacy");
@@ -84,6 +109,7 @@ try {
       await layout("disputes");
       await button("Provider settings").first().click();
       await page.getByRole("dialog").waitFor();
+      await page.getByText(/Test KYC and arbiter rulings/).waitFor();
       await page.keyboard.press("Escape");
       await button("Connect wallet").click();
       await button(/Mainnet wallet/i).click();
@@ -92,7 +118,29 @@ try {
       await button("Connect wallet").click();
       await button(/Declined wallet/i).click();
       await visible("Wallet connection failed");
+      await visible("Wallet connection refused. Allow access and reconnect.");
       await layout("wallet refusal");
+      await button("Dismiss").click();
+      await button("Connect wallet").click();
+      await button(/Changed wallet/i).click();
+      await visible("Wallet account or network changed. Select your Preprod account and reconnect.");
+      await layout("changed wallet");
+      if (width === 1366) {
+        awaitingBlock = true;
+        await page.evaluate(hash => {
+          localStorage.setItem("3scrow.preprod.pendingTx", JSON.stringify({ hash, submittedAtMs: Date.now() }));
+        }, checkout.Fund);
+        await page.reload();
+        await visible("Escrow overview");
+        const pending = page.getByText(/Waiting for Preprod confirmation/);
+        await pending.waitFor();
+        assert.equal(await button("Stop waiting").count(), 0);
+        awaitingBlock = false;
+        await button("Sync").click();
+        await visible("Transaction confirmed on Preprod");
+        await pending.waitFor({ state: "detached" });
+        assert.equal(await page.evaluate(() => localStorage.getItem("3scrow.preprod.pendingTx")), null);
+      }
       offline = true;
       await page.reload();
       await page.getByRole("alert").waitFor();

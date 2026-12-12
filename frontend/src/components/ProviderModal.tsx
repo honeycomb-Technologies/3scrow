@@ -2,7 +2,6 @@ import { useState, useEffect, useRef } from "react";
 import { RefreshCw, X } from "lucide-react";
 import type { MidnightLiveDiagnostics, MidnightMode } from "3scrow-midnight";
 
-import { checkAttestorSeedMatch } from "../lib/midnight-store.js";
 import {
   type CardanoProviderKind,
   resolveCardanoEndpoint,
@@ -18,7 +17,7 @@ export interface ProviderModalProps {
   readonly onReset: () => void;
   readonly midnightDiagnostics: MidnightLiveDiagnostics | null;
   readonly onProbeMidnight: () => Promise<void>;
-  readonly expectedAttestorPks?: readonly string[];
+  readonly attestorsReady: boolean;
 }
 
 export function ProviderModal(props: ProviderModalProps) {
@@ -43,9 +42,6 @@ export function ProviderModal(props: ProviderModalProps) {
   );
   const [proofServerUrl, setProofServerUrl] = useState(
     props.settings.midnight.proofServerUrl,
-  );
-  const [attestorSeed, setAttestorSeed] = useState(
-    props.settings.midnight.attestorSeed,
   );
   const [probing, setProbing] = useState(false);
 
@@ -76,7 +72,7 @@ export function ProviderModal(props: ProviderModalProps) {
         mode: midnightMode,
         blockfrostProjectId: midnightBfId.trim(),
         proofServerUrl: proofServerUrl.trim() || "http://localhost:6300",
-        attestorSeed: attestorSeed.trim() || "3scrow-preprod-attestors-v1",
+        attestorSeed: props.settings.midnight.attestorSeed,
       },
     });
     props.onClose();
@@ -255,30 +251,11 @@ export function ProviderModal(props: ProviderModalProps) {
               </div>
             )}
 
-            <div className="space-y-1">
-              <div className="flex items-center justify-between">
-                <label className="block text-xs text-zinc-600">Preprod attestor seed</label>
-                {props.expectedAttestorPks && props.expectedAttestorPks.length > 0 && (
-                  <span
-                    className={`font-mono text-[11px] ${
-                      checkAttestorSeedMatch(attestorSeed, props.expectedAttestorPks)
-                        ? "text-emerald-700"
-                        : "text-amber-600"
-                    }`}
-                  >
-                    {checkAttestorSeedMatch(attestorSeed, props.expectedAttestorPks)
-                      ? "Matches Preprod gate"
-                      : "Mismatch with Preprod gate"}
-                  </span>
-                )}
-              </div>
-              <input
-                type="password"
-                value={attestorSeed}
-                onChange={(e) => setAttestorSeed(e.target.value)}
-                className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
-              />
-            </div>
+            <p className="text-xs leading-5 text-zinc-600">
+              {props.attestorsReady
+                ? "Local test attestors match the deployed Midnight gate."
+                : "Test KYC and arbiter rulings require a local setup with matching Preprod attestors. Your wallet only signs Cardano transactions."}
+            </p>
           </section>
         </div>
 

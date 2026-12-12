@@ -233,7 +233,11 @@ The Preprod bootstrapper accepts Cardano Preprod or a local Yaci devnet with net
 
 ## 6. Browser data and privacy limits
 
-The website reads current Preprod settings, escrow outputs with a matching beacon and unspent vesting outputs linked to the vault. A provider failure must display an unavailable state. The dashboard separates test assets by policy and distinguishes current balances from historical settlement payouts. For each selected settlement it reads the tagged transaction outputs and any amount sent to vesting. It excludes wallet change.
+The website reads current Preprod settings, escrow outputs with a matching beacon and unspent vesting outputs linked to the vault. A provider failure must display an unavailable state. The dashboard separates test assets by policy and distinguishes current balances from historical settlement payouts. On each successful sync the dashboard checks the last eight vault transactions plus three featured settlements. It verifies a confirmed spend of the vault output, disappearance of its deal beacon, matching terminal payout tags and recipients, and any matching vesting output. Payouts must reconcile to the locked asset amount. Wallet change is excluded.
+
+The website serializes signing requests. A submitted transaction stays pending across refreshes when browser storage is available. Confirmation requires a matching block transaction with successful execution and a refreshed vault without the spent output. On a long delay, users can inspect the transaction before clearing it manually. A wallet account or network change requires reconnection. The standard website approval flow waits for a recorded delivery. The validator also permits a buyer to authorize earlier release.
+
+A new deal can require sample KYC only when the configured test attestors match the deployed gate and current settings. Gated funding, approvals and automatic release also require the local deal witness. The hosted build excludes the private attestor configuration. Wallet selection does not change attestation availability.
 
 The Preprod app supports the deployed USDCx and tUSDCx policies. USDM is outside the current Preprod allowlist. The browser checks sample Merkle credentials and generates test attestations locally. Cardano verifies attestor signatures. It does not verify Halo2 proofs directly. Only the separate Midnight Ledger 9 devnet run exercises the proof server. A health check establishes connectivity alone.
 

@@ -228,7 +228,6 @@ export function hardenBrowserProvider<T extends object>(
     "fetchBlockInfo",
     "fetchAssetAddresses",
     "fetchAssetMetadata",
-    "submitTx",
   ] as const;
 
   const record = provider as Record<string, (...args: unknown[]) => Promise<unknown>>;
@@ -332,7 +331,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function parseRuntimeSettings(raw: unknown): RuntimeSettings | null {
+function parseRuntimeSettings(raw: unknown, attestorSeed: string): RuntimeSettings | null {
   if (!isRecord(raw) || !isRecord(raw.cardano) || !isRecord(raw.midnight)) {
     return null;
   }
@@ -370,12 +369,6 @@ export function parseRuntimeSettings(raw: unknown): RuntimeSettings | null {
     raw.midnight.proofServerUrl.trim().length > 0
       ? raw.midnight.proofServerUrl.trim()
       : DEFAULT_MIDNIGHT_PREPROD_ENDPOINTS.proofServerUrl;
-  const attestorSeed =
-    typeof raw.midnight.attestorSeed === "string" &&
-    raw.midnight.attestorSeed.trim().length > 0
-      ? raw.midnight.attestorSeed.trim()
-      : DEFAULT_ATTESTOR_SEED;
-
   return {
     cardano,
     midnight: {
@@ -413,7 +406,7 @@ export function loadRuntimeSettings(
   try {
     const raw = store.getItem(RUNTIME_SETTINGS_STORAGE_KEY);
     if (!raw) return { settings: fromEnv, hasCustomOverride: false };
-    const parsed = parseRuntimeSettings(JSON.parse(raw));
+    const parsed = parseRuntimeSettings(JSON.parse(raw), fromEnv.midnight.attestorSeed);
     if (parsed === null) return { settings: fromEnv, hasCustomOverride: false };
     return { settings: parsed, hasCustomOverride: true };
   } catch {
@@ -427,7 +420,11 @@ export function saveRuntimeSettings(
 ): void {
   const store = getBrowserStorage(storage);
   if (!store) return;
-  store.setItem(RUNTIME_SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+  const { mode, blockfrostProjectId, proofServerUrl } = settings.midnight;
+  store.setItem(RUNTIME_SETTINGS_STORAGE_KEY, JSON.stringify({
+    cardano: settings.cardano,
+    midnight: { mode, blockfrostProjectId, proofServerUrl },
+  }));
 }
 
 export function clearRuntimeSettings(storage?: KeyValueStorage | null): void {

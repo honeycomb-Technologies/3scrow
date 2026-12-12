@@ -1,3 +1,14 @@
+import {
+  checkWallet,
+  createActionGate,
+  initialActionState,
+  observeTransaction,
+  slowAfterMs,
+  stillUnspent,
+  WalletChangedError,
+  walletError,
+  type PendingTx,
+} from "./wallet-actions.js";
 import { reviewMutualSplit, type CosignSplit, type PendingPartial } from "./cosign.js";
 import { originatedInVault } from "./vesting-origin.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -14,6 +25,7 @@ import {
   decodeProtocolSettingsUtxo,
   deriveMidnightGate,
   deriveMultisigArbiter,
+  type Credential,
   type EscrowConfig,
   EscrowContract,
   findSettingsUtxo,
@@ -52,7 +64,7 @@ import type {
 import { canActAs } from "./deal-actions.js";
 import { formatTokenAmount } from "./fees.js";
 import {
-  checkAttestorSeedMatch,
+  canAttest,
   createPrivacyEngine,
   digestAttachment,
   getKycAttestation,
@@ -134,6 +146,10 @@ export interface UseEscrowAppReturn {
   readonly setSelectedDealId: (dealId: string | null) => void;
   readonly isLoadingChain: boolean;
   readonly busyAction: string | null;
+  readonly pendingTx: PendingTx | null;
+  readonly confirmationSlow: boolean;
+  readonly clearPendingTx: () => void;
+  readonly syncVersion: number;
   readonly chainError: string | null;
   readonly activityLog: readonly ActivityEntry[];
   readonly dismissActivity: (id: string) => void;
@@ -208,7 +224,13 @@ export function useEscrowApp(): UseEscrowAppReturn {
 
   const [selectedDealId, setSelectedDealId] = useState<string | null>(null);
   const [isLoadingChain, setIsLoadingChain] = useState<boolean>(false);
-  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [action, setAction] = useState(initialActionState);
+  const [gate] = useState(() => createActionGate(action, setAction));
+  const pendingTx = action.kind === "confirming" ? action.tx : null;
+  const [slowHash, setSlowHash] = useState<string | null>(null);
+  const confirmationSlow = !!pendingTx && slowHash === pendingTx.hash;
+  const [syncVersion, setSyncVersion] = useState(0);
+  const walletRef = useRef<BrowserWallet | null>(null);
   const [chainError, setChainError] = useState<string | null>(null);
   const [activityLog, setActivityLog] = useState<ActivityEntry[]>([]);
   const [pendingPartialTx, setPendingPartialTx] = useState<PendingPartial | null>(null);
@@ -351,6 +373,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
           throw new Error("Cannot verify this wallet on Preprod. Check the wallet network.");
         }
         const credential = credentialFromAddress(address);
+        walletRef.current = wallet;
         setWalletState({
           status: "connected",
           walletId,
@@ -369,8 +392,9 @@ export function useEscrowApp(): UseEscrowAppReturn {
           isLiveTx: false,
         });
       } catch (error) {
+        walletRef.current = null;
         setWalletState({ status: "disconnected" });
-        const message = error instanceof Error ? error.message : String(error);
+        const { message } = walletError(error);
         pushActivity({
           kind: "error",
           title: "Wallet connection failed",
@@ -383,6 +407,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
   );
 
   const disconnectWallet = useCallback(() => {
+    walletRef.current = null;
     setWalletState({ status: "disconnected" });
     pushActivity({
       kind: "info",
@@ -437,9 +462,54 @@ export function useEscrowApp(): UseEscrowAppReturn {
   const connectedWallet =
     walletState.status === "connected" ? walletState.wallet : null;
 
+  const activeAddress = walletState.status === "connected" ? walletState.address : "";
+
+  const actionError = useCallback((error: unknown) => {
+    const { message, disconnect } = walletError(error);
+    if (disconnect && walletRef.current === connectedWallet) {
+      walletRef.current = null;
+      setWalletState({ status: "disconnected" });
+    }
+    return message;
+  }, [connectedWallet]);
+
+  const verifyWallet = useCallback(async () => {
+    if (!connectedWallet || walletRef.current !== connectedWallet) throw new WalletChangedError();
+    await checkWallet(connectedWallet, activeAddress);
+    if (walletRef.current !== connectedWallet) throw new WalletChangedError();
+  }, [connectedWallet, activeAddress]);
+
+  const refreshWallet = useCallback(async () => {
+    if (!connectedWallet) return;
+    try {
+      await verifyWallet();
+      const balances = await refreshWalletBalances(connectedWallet);
+      setWalletState(prev => prev.status === "connected" && prev.wallet === connectedWallet
+        ? { ...prev, balances } : prev);
+    } catch (error) {
+      if (walletRef.current !== connectedWallet) return;
+      pushActivity({
+        kind: "error",
+        title: "Wallet refresh failed",
+        detail: actionError(error),
+        isLiveTx: false,
+      });
+    }
+  }, [connectedWallet, verifyWallet, refreshWalletBalances, pushActivity, actionError]);
+
+  useEffect(() => {
+    if (!connectedWallet) return;
+    const onFocus = () => void refreshWallet();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [connectedWallet, refreshWallet]);
+
   const refreshGeneration = useRef(0);
-  const refreshLiveState = useCallback(async () => {
+  const refreshing = useRef(false);
+  const refreshLiveState = useCallback(async (confirmationOnly = false) => {
+    if (confirmationOnly && refreshing.current) return;
     const generation = ++refreshGeneration.current;
+    refreshing.current = false;
     if (deploymentState.status !== "loaded") {
       setLiveDeals([]);
       setLiveHoldbacks([]);
@@ -454,9 +524,13 @@ export function useEscrowApp(): UseEscrowAppReturn {
       return;
     }
 
+    refreshing.current = true;
     setIsLoadingChain(true);
     try {
       const provider = createCardanoProvider(runtimeSettings.cardano);
+      const pending = gate.pending;
+      const status = pending ? await observeTransaction(provider, pending) : "pending";
+      if (generation !== refreshGeneration.current || (confirmationOnly && status === "pending")) return;
       const { deployment } = deploymentState;
       const settingsRef = {
         policyId: deployment.settings.policyId,
@@ -538,30 +612,40 @@ export function useEscrowApp(): UseEscrowAppReturn {
         }),
       );
 
-      if (connectedWallet) {
-        const balances = await refreshWalletBalances(connectedWallet);
-        setWalletState((prev) => {
-          if (prev.status !== "connected" || prev.wallet !== connectedWallet) return prev;
-          if (
-            prev.balances.lovelace === balances.lovelace &&
-            prev.balances.tUsdcx === balances.tUsdcx &&
-            prev.balances.usdcx === balances.usdcx
-          ) {
-            return prev;
-          }
-          return { ...prev, balances };
+      setSyncVersion(value => value + 1);
+      if (pending && status !== "pending" &&
+        (status === "failed" || !stillUnspent(pending, [...mappedDeals, ...vestingList])) &&
+        gate.clear(pending.hash)) {
+        pushActivity({
+          ...(status === "failed" ? {
+            kind: "error",
+            title: "Contract execution failed",
+            detail: "Check the Preprod transaction and collateral before trying again.",
+          } : {
+            kind: "success",
+            title: "Transaction confirmed on Preprod",
+            detail: "The updated vault is now visible.",
+            ...pending.success,
+          }),
+          txHash: pending.hash,
+          isLiveTx: true,
         });
       }
+      void refreshWallet();
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (generation === refreshGeneration.current) setChainError(message);
+      if (generation === refreshGeneration.current) setChainError(walletError(error).message);
     } finally {
-      if (generation === refreshGeneration.current) setIsLoadingChain(false);
+      if (generation === refreshGeneration.current) {
+        refreshing.current = false;
+        setIsLoadingChain(false);
+      }
     }
   }, [
     connectedWallet,
     deploymentState,
-    refreshWalletBalances,
+    gate,
+    pushActivity,
+    refreshWallet,
     runtimeSettings.cardano,
   ]);
 
@@ -575,35 +659,30 @@ export function useEscrowApp(): UseEscrowAppReturn {
     }
   }, [deploymentState.status, refreshLiveState]);
 
-  const submitted = activityLog.find(entry => entry.txHash && entry.kind === "success")?.txHash;
   useEffect(() => {
-    if (!submitted) return;
-    const provider = createCardanoProvider(runtimeSettings.cardano);
+    if (!pendingTx) return;
+    const delay = Math.max(0, pendingTx.submittedAtMs + slowAfterMs - Date.now());
+    const warning = window.setTimeout(() => setSlowHash(pendingTx.hash), delay);
     let stopped = false;
-    let attempts = 0;
     let timer: number;
-    const confirm = async () => {
-      try {
-        const tx = await provider.fetchTxInfo(submitted);
-        if (stopped) return;
-        if (tx.hash === submitted && tx.block) {
-          if (tx.validContract === false) {
-            pushActivity({ kind: "error", title: "Contract execution failed", detail: "Check the Preprod transaction.", txHash: submitted, isLiveTx: true });
-          }
-          void refreshLiveState();
-          return;
-        }
-      } catch {
-        // The indexer may not have the submitted transaction yet.
-      }
-      if (!stopped && ++attempts < 12) timer = window.setTimeout(confirm, 10_000);
+    const poll = async () => {
+      if (!document.hidden) await refreshLiveState(true);
+      const slow = Date.now() - pendingTx.submittedAtMs >= slowAfterMs;
+      if (!stopped) timer = window.setTimeout(poll, slow ? 30_000 : 10_000);
     };
-    timer = window.setTimeout(confirm, 10_000);
+    timer = window.setTimeout(poll, 10_000);
     return () => {
       stopped = true;
+      window.clearTimeout(warning);
       window.clearTimeout(timer);
     };
-  }, [submitted, refreshLiveState, runtimeSettings.cardano, pushActivity]);
+  }, [pendingTx, refreshLiveState]);
+
+  const clearPendingTx = useCallback(() => {
+    if (pendingTx && confirmationSlow && gate.clear(pendingTx.hash)) {
+      void refreshLiveState();
+    }
+  }, [pendingTx, confirmationSlow, gate, refreshLiveState]);
 
   const protocolConfig = liveConfig;
   const deals = liveDeals;
@@ -617,24 +696,16 @@ export function useEscrowApp(): UseEscrowAppReturn {
   }, [deals, selectedDealId]);
 
   const activeBalances = walletState.status === "connected" ? walletState.balances : { lovelace: 0n, tUsdcx: 0n, usdcx: 0n };
-  const activeAddress = walletState.status === "connected" ? walletState.address : "";
-
-  const assertLiveAttestorSeedMatches = useCallback(() => {
+  const assertLiveAttestorSeedMatches = useCallback((credential: Credential) => {
     if (deploymentState.status !== "loaded") throw new Error("Preprod deployment is unavailable.");
-    const matched = checkAttestorSeedMatch(
-      runtimeSettings.midnight.attestorSeed,
-      deploymentState.deployment.midnightGate.attestorPks,
-    );
-    if (!matched) {
-      throw new Error(
-        "The configured attestor does not match this Preprod deployment.",
-      );
+    if (!canAttest(runtimeSettings.midnight.attestorSeed, deploymentState.deployment, credential)) {
+      throw new Error("This step needs a matching Midnight test attestor. Switching Cardano wallets will not enable it.");
     }
   }, [deploymentState, runtimeSettings.midnight.attestorSeed]);
 
   const buildFreshKycAttestation = useCallback(
     async (engine: MidnightPrivacyEngine, deal: UnifiedDeal, role: "buyer" | "seller") => {
-      assertLiveAttestorSeedMatches();
+      assertLiveAttestorSeedMatches(deal.datum.midnightGate);
       return getKycAttestation(engine, deal, role);
     },
     [assertLiveAttestorSeedMatches],
@@ -643,7 +714,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
   const mintFaucet = useCallback(
     async (amountUsd: number) => {
       const units = BigInt(Math.round(amountUsd)) * 1_000_000n;
-      setBusyAction("faucet");
+      if (!gate.begin("faucet")) return;
       try {
 
         if (walletState.status !== "connected") {
@@ -666,19 +737,14 @@ export function useEscrowApp(): UseEscrowAppReturn {
           network: "preprod",
           amount: units,
         });
+        await verifyWallet();
         await built.sign();
-        await built.submit();
-
-        pushActivity({
-          kind: "success",
+        await gate.submit(built, {
           title: `Minted ${formatTokenAmount(units, "tUSDCx")} on Preprod`,
-          detail: "Submitted test_stablecoin Plutus V3 mint transaction.",
-          txHash: built.txHash,
-          isLiveTx: true,
+          detail: "Test tokens are available in the connected wallet.",
         });
-        void refreshLiveState();
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const message = actionError(error);
         pushActivity({
           kind: "error",
           title: "Faucet mint failed",
@@ -686,15 +752,15 @@ export function useEscrowApp(): UseEscrowAppReturn {
           isLiveTx: true,
         });
       } finally {
-        setBusyAction(null);
+        gate.finish();
       }
     },
-    [pushActivity, refreshLiveState, runtimeSettings.cardano, walletState],
+    [pushActivity, actionError, gate, verifyWallet, runtimeSettings.cardano, walletState],
   );
 
   const createDeal = useCallback(
     async (form: CreateDealFormInput): Promise<string> => {
-      setBusyAction("create-deal");
+      if (!gate.begin("create-deal")) throw new Error("Wait for the pending transaction.");
       try {
         const stablecoin =
           form.stablecoinSymbol === "USDCx"
@@ -758,7 +824,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
         if (walletState.status !== "connected") {
           throw new Error("Connect a Preprod CIP-30 wallet before creating a live deal.");
         }
-        if (form.requireMidnightKyc) assertLiveAttestorSeedMatches();
+        if (form.requireMidnightKyc) assertLiveAttestorSeedMatches(protocolConfig.midnightGate);
         const { escrow } = createLiveEscrowClient(walletState.wallet);
         const utxos = await walletState.wallet.getUtxos();
         const seedUtxo = pickSeedUtxo(utxos);
@@ -807,33 +873,29 @@ export function useEscrowApp(): UseEscrowAppReturn {
           seedUtxo,
         });
 
+        await verifyWallet();
         await created.built.sign();
-        await created.built.submit();
+        await gate.submit(created.built, {
+          title: "Deal creation confirmed on Preprod",
+          detail: `${terms.title} · ${formatTokenAmount(totalAmount, form.stablecoinSymbol)} · Beacon NFT minted.`,
+          midnightProofStatus: committed.proofStatus,
+        });
 
         persistVault(dealId, vault);
         setSelectedDealId(dealId);
         setActiveTab("dashboard");
-        pushActivity({
-          kind: "success",
-          title: "Deal creation submitted on Preprod",
-          detail: `${terms.title} · ${formatTokenAmount(totalAmount, form.stablecoinSymbol)} · Beacon NFT minted.`,
-          txHash: created.built.txHash,
-          isLiveTx: true,
-          midnightProofStatus: committed.proofStatus,
-        });
-        void refreshLiveState();
         return dealId;
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const message = actionError(error);
         pushActivity({
           kind: "error",
           title: "Create deal failed",
           detail: message,
           isLiveTx: true,
         });
-        throw error;
+        throw new Error(message);
       } finally {
-        setBusyAction(null);
+        gate.finish();
       }
     },
     [
@@ -845,7 +907,9 @@ export function useEscrowApp(): UseEscrowAppReturn {
       persistVault,
       protocolConfig,
       pushActivity,
-      refreshLiveState,
+      actionError,
+      gate,
+      verifyWallet,
       walletState,
     ],
   );
@@ -861,7 +925,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
 
   const fundDeal = useCallback(
     async (dealId: string) => {
-      setBusyAction(`fund:${dealId}`);
+      if (!gate.begin(`fund:${dealId}`)) return;
       try {
         const engine = getActiveEngine();
         const deal = findDeal(dealId);
@@ -876,31 +940,26 @@ export function useEscrowApp(): UseEscrowAppReturn {
         const { built } = await escrow.fundEscrow(deal.parsedUtxo, {
           midnightAttestation: kycResult?.attestation,
         });
+        await verifyWallet();
         await built.sign();
-        await built.submit();
-
-        if (kycResult?.newlyProved) persistVault(dealId, kycResult.vault);
-
-        pushActivity({
-          kind: "success",
-          title: "Funding submitted on Preprod",
+        await gate.submit(built, {
+          title: "Funding confirmed on Preprod",
           detail: deal.datum.requireMidnightKyc
             ? "Preprod funds locked with a sample KYC attestation."
             : "Funds locked inside Cardano Escrow Vault.",
-          txHash: built.txHash,
-          isLiveTx: true,
           midnightProofStatus: kycResult?.attestation.proofStatus,
-        });
-        void refreshLiveState();
+        }, deal);
+
+        if (kycResult?.newlyProved) persistVault(dealId, kycResult.vault);
       } catch (error) {
         pushActivity({
           kind: "error",
           title: "Fund escrow failed",
-          detail: error instanceof Error ? error.message : String(error),
+          detail: actionError(error),
           isLiveTx: true,
         });
       } finally {
-        setBusyAction(null);
+        gate.finish();
       }
     },
     [
@@ -911,14 +970,16 @@ export function useEscrowApp(): UseEscrowAppReturn {
       getActiveEngine,
       persistVault,
       pushActivity,
-      refreshLiveState,
+      actionError,
+      gate,
+      verifyWallet,
       walletState,
     ],
   );
 
   const cancelUnfundedDeal = useCallback(
     async (dealId: string) => {
-      setBusyAction(`cancel:${dealId}`);
+      if (!gate.begin(`cancel:${dealId}`)) return;
       try {
         const deal = findDeal(dealId);
 
@@ -927,33 +988,29 @@ export function useEscrowApp(): UseEscrowAppReturn {
         }
         const { escrow } = createLiveEscrowClient(walletState.wallet);
         const built = await escrow.cancelUnfunded(deal.parsedUtxo);
+        await verifyWallet();
         await built.sign();
-        await built.submit();
-        pushActivity({
-          kind: "success",
+        await gate.submit(built, {
           title: "Unfunded deal cancelled on Preprod",
           detail: "State-Thread NFT burned and min-ADA returned.",
-          txHash: built.txHash,
-          isLiveTx: true,
-        });
-        void refreshLiveState();
+        }, deal);
       } catch (error) {
         pushActivity({
           kind: "error",
           title: "Cancel deal failed",
-          detail: error instanceof Error ? error.message : String(error),
+          detail: actionError(error),
           isLiveTx: true,
         });
       } finally {
-        setBusyAction(null);
+        gate.finish();
       }
     },
-    [createLiveEscrowClient, findDeal, pushActivity, refreshLiveState, walletState],
+    [createLiveEscrowClient, findDeal, pushActivity, actionError, gate, verifyWallet, walletState],
   );
 
   const markDelivered = useCallback(
     async (dealId: string, artifactNote: string) => {
-      setBusyAction(`deliver:${dealId}`);
+      if (!gate.begin(`deliver:${dealId}`)) return;
       try {
         const engine = getActiveEngine();
         const deal = findDeal(dealId);
@@ -978,8 +1035,15 @@ export function useEscrowApp(): UseEscrowAppReturn {
         }
         const { escrow } = createLiveEscrowClient(walletState.wallet);
         const { built } = await escrow.markDelivered(deal.parsedUtxo, deliveryHashHex);
+        await verifyWallet();
         await built.sign();
-        await built.submit();
+        await gate.submit(built, {
+          title: "Delivery recorded on Preprod",
+          detail: delivery
+            ? "Buyer inspection is now active."
+            : "Cardano recorded the delivery digest. This browser has no private keys for a Midnight commitment.",
+          midnightProofStatus: deliveryAttestation?.proofStatus,
+        }, deal);
 
         if (deal.privateVault && deliveryAttestation) {
           persistVault(dealId, {
@@ -991,27 +1055,15 @@ export function useEscrowApp(): UseEscrowAppReturn {
             },
           });
         }
-
-        pushActivity({
-          kind: "success",
-          title: "Delivery recorded on Preprod",
-          detail: delivery
-            ? "Buyer inspection is now active."
-            : "Cardano recorded the delivery digest. This browser has no private keys for a Midnight commitment.",
-          txHash: built.txHash,
-          isLiveTx: true,
-          midnightProofStatus: deliveryAttestation?.proofStatus,
-        });
-        void refreshLiveState();
       } catch (error) {
         pushActivity({
           kind: "error",
           title: "Mark delivered failed",
-          detail: error instanceof Error ? error.message : String(error),
+          detail: actionError(error),
           isLiveTx: true,
         });
       } finally {
-        setBusyAction(null);
+        gate.finish();
       }
     },
     [
@@ -1020,14 +1072,16 @@ export function useEscrowApp(): UseEscrowAppReturn {
       getActiveEngine,
       persistVault,
       pushActivity,
-      refreshLiveState,
+      actionError,
+      gate,
+      verifyWallet,
       walletState,
     ],
   );
 
   const approveMilestone = useCallback(
     async (dealId: string) => {
-      setBusyAction(`approve-m:${dealId}`);
+      if (!gate.begin(`approve-m:${dealId}`)) return;
       try {
         const engine = getActiveEngine();
         const deal = findDeal(dealId);
@@ -1044,28 +1098,23 @@ export function useEscrowApp(): UseEscrowAppReturn {
         const { built } = await escrow.approveMilestone(deal.parsedUtxo, {
           midnightAttestation: kycResult?.attestation,
         });
+        await verifyWallet();
         await built.sign();
-        await built.submit();
-        if (kycResult?.newlyProved) persistVault(dealId, kycResult.vault);
-
-        pushActivity({
-          kind: "success",
+        await gate.submit(built, {
           title: `Milestone ${deal.datum.currentMilestone + 1} released on Preprod`,
-          detail: "Atomic PayoutTag payouts delivered to Seller, Broker, and Fee Collector.",
-          txHash: built.txHash,
-          isLiveTx: true,
+          detail: "The milestone payouts were distributed.",
           midnightProofStatus: kycResult?.attestation.proofStatus,
-        });
-        void refreshLiveState();
+        }, deal);
+        if (kycResult?.newlyProved) persistVault(dealId, kycResult.vault);
       } catch (error) {
         pushActivity({
           kind: "error",
           title: "Approve milestone failed",
-          detail: error instanceof Error ? error.message : String(error),
+          detail: actionError(error),
           isLiveTx: true,
         });
       } finally {
-        setBusyAction(null);
+        gate.finish();
       }
     },
     [
@@ -1076,14 +1125,16 @@ export function useEscrowApp(): UseEscrowAppReturn {
       getActiveEngine,
       persistVault,
       pushActivity,
-      refreshLiveState,
+      actionError,
+      gate,
+      verifyWallet,
       walletState,
     ],
   );
 
   const approveFinal = useCallback(
     async (dealId: string) => {
-      setBusyAction(`approve-final:${dealId}`);
+      if (!gate.begin(`approve-final:${dealId}`)) return;
       try {
         const engine = getActiveEngine();
         const deal = findDeal(dealId);
@@ -1098,30 +1149,25 @@ export function useEscrowApp(): UseEscrowAppReturn {
         const { built, holdbackDatum } = await escrow.approveFinal(deal.parsedUtxo, {
           midnightAttestation: kycResult?.attestation,
         });
+        await verifyWallet();
         await built.sign();
-        await built.submit();
-        if (kycResult?.newlyProved) persistVault(dealId, kycResult.vault);
-
-        pushActivity({
-          kind: "success",
+        await gate.submit(built, {
           title: holdbackDatum
-            ? "Final release + Linear Vesting submitted on Preprod"
-            : "Final release submitted on Preprod",
+            ? "Final release + Linear Vesting confirmed on Preprod"
+            : "Final release confirmed on Preprod",
           detail: "Beacon NFT burned and atomic payouts dispatched.",
-          txHash: built.txHash,
-          isLiveTx: true,
           midnightProofStatus: kycResult?.attestation.proofStatus,
-        });
-        void refreshLiveState();
+        }, deal);
+        if (kycResult?.newlyProved) persistVault(dealId, kycResult.vault);
       } catch (error) {
         pushActivity({
           kind: "error",
           title: "Approve final failed",
-          detail: error instanceof Error ? error.message : String(error),
+          detail: actionError(error),
           isLiveTx: true,
         });
       } finally {
-        setBusyAction(null);
+        gate.finish();
       }
     },
     [
@@ -1132,14 +1178,16 @@ export function useEscrowApp(): UseEscrowAppReturn {
       getActiveEngine,
       persistVault,
       pushActivity,
-      refreshLiveState,
+      actionError,
+      gate,
+      verifyWallet,
       walletState,
     ],
   );
 
   const autoRelease = useCallback(
     async (dealId: string) => {
-      setBusyAction(`auto-release:${dealId}`);
+      if (!gate.begin(`auto-release:${dealId}`)) return;
       try {
         const engine = getActiveEngine();
         const deal = findDeal(dealId);
@@ -1155,31 +1203,26 @@ export function useEscrowApp(): UseEscrowAppReturn {
         const { built } = await escrow.autoRelease(deal.parsedUtxo, {
           midnightAttestation: kycResult?.attestation,
         });
+        await verifyWallet();
         await built.sign();
-        await built.submit();
-
-        if (kycResult?.newlyProved) persistVault(dealId, kycResult.vault);
-
-        pushActivity({
-          kind: "success",
-          title: "Auto-Release submitted on Preprod",
+        await gate.submit(built, {
+          title: "Auto-Release confirmed on Preprod",
           detail: deal.datum.requireMidnightKyc
             ? "Inspection ended. Funds released with a sample KYC attestation."
-            : "Inspection window expired; funds released to Seller.",
-          txHash: built.txHash,
-          isLiveTx: true,
+            : "The inspection window ended and the seller received payment.",
           midnightProofStatus: kycResult?.attestation.proofStatus,
-        });
-        void refreshLiveState();
+        }, deal);
+
+        if (kycResult?.newlyProved) persistVault(dealId, kycResult.vault);
       } catch (error) {
         pushActivity({
           kind: "error",
           title: "Auto-Release failed",
-          detail: error instanceof Error ? error.message : String(error),
+          detail: actionError(error),
           isLiveTx: true,
         });
       } finally {
-        setBusyAction(null);
+        gate.finish();
       }
     },
     [
@@ -1190,7 +1233,9 @@ export function useEscrowApp(): UseEscrowAppReturn {
       getActiveEngine,
       persistVault,
       pushActivity,
-      refreshLiveState,
+      actionError,
+      gate,
+      verifyWallet,
       walletState,
     ],
   );
@@ -1235,7 +1280,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
       dealId: string,
       payload: EvidenceInput,
     ) => {
-      setBusyAction(`dispute:${dealId}`);
+      if (!gate.begin(`dispute:${dealId}`)) return;
       try {
         const engine = getActiveEngine();
         const deal = findDeal(dealId);
@@ -1259,28 +1304,24 @@ export function useEscrowApp(): UseEscrowAppReturn {
         const { built } = await escrow.raiseDispute(deal.parsedUtxo, evidenceRootHex, {
           raisedBy: submittedBy,
         });
+        await verifyWallet();
         await built.sign();
-        await built.submit();
-
-        persistVault(dealId, nextVault);
-        pushActivity({
-          kind: "success",
+        await gate.submit(built, {
           title: "Dispute opened on Preprod",
           detail: "Evidence root recorded on Preprod. The encrypted sample stays in this browser.",
-          txHash: built.txHash,
-          isLiveTx: true,
           midnightProofStatus: evidenceResult.proofStatus,
-        });
-        void refreshLiveState();
+        }, deal);
+
+        persistVault(dealId, nextVault);
       } catch (error) {
         pushActivity({
           kind: "error",
           title: "Raise dispute failed",
-          detail: error instanceof Error ? error.message : String(error),
+          detail: actionError(error),
           isLiveTx: true,
         });
       } finally {
-        setBusyAction(null);
+        gate.finish();
       }
     },
     [
@@ -1290,7 +1331,9 @@ export function useEscrowApp(): UseEscrowAppReturn {
       getActiveEngine,
       persistVault,
       pushActivity,
-      refreshLiveState,
+      actionError,
+      gate,
+      verifyWallet,
       walletState,
     ],
   );
@@ -1300,7 +1343,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
       dealId: string,
       payload: EvidenceInput,
     ) => {
-      setBusyAction(`evidence:${dealId}`);
+      if (!gate.begin(`evidence:${dealId}`)) return;
       try {
         const engine = getActiveEngine();
         const deal = findDeal(dealId);
@@ -1323,11 +1366,11 @@ export function useEscrowApp(): UseEscrowAppReturn {
         pushActivity({
           kind: "error",
           title: "Evidence encryption failed",
-          detail: error instanceof Error ? error.message : String(error),
+          detail: actionError(error),
           isLiveTx: false,
         });
       } finally {
-        setBusyAction(null);
+        gate.finish();
       }
     },
     [
@@ -1336,6 +1379,8 @@ export function useEscrowApp(): UseEscrowAppReturn {
       getActiveEngine,
       persistVault,
       pushActivity,
+      actionError,
+      gate,
     ],
   );
 
@@ -1344,7 +1389,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
       dealId: string,
       params: { readonly buyerBps: number; readonly sellerBps: number; readonly rationale: string },
     ) => {
-      setBusyAction(`resolve:${dealId}`);
+      if (!gate.begin(`resolve:${dealId}`)) return;
       try {
         const engine = getActiveEngine();
         const deal = findDeal(dealId);
@@ -1365,7 +1410,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
           ruledAtIso: new Date().toISOString(),
         };
 
-        assertLiveAttestorSeedMatches();
+        assertLiveAttestorSeedMatches(deal.datum.midnightGate);
         const vault = await openDealVault(engine, deal);
         const { verdictHashHex, attestation } = await engine.commitVerdict({
           dealId,
@@ -1432,6 +1477,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
           midnightAttestation: attestation,
           ...(arbiterAuthorizer ? { arbiterAuthorizer } : {}),
         });
+        await verifyWallet();
         await built.sign();
         if (built.missing.length > 0) {
           setPendingPartialTx({
@@ -1448,7 +1494,11 @@ export function useEscrowApp(): UseEscrowAppReturn {
           });
           return;
         }
-        await built.submit();
+        await gate.submit(built, {
+          title: "Dispute verdict executed on Preprod",
+          detail: "Preprod received the signed split and verdict attestation.",
+          midnightProofStatus: attestation.proofStatus,
+        }, deal);
 
         persistVault(dealId, {
           ...vault,
@@ -1459,25 +1509,15 @@ export function useEscrowApp(): UseEscrowAppReturn {
             verdictCommitmentHex: attestation.midnightCommitmentHex,
           },
         });
-
-        pushActivity({
-          kind: "success",
-          title: "Dispute verdict executed on Preprod",
-          detail: "Preprod received the signed split and verdict attestation.",
-          txHash: built.txHash,
-          isLiveTx: true,
-          midnightProofStatus: attestation.proofStatus,
-        });
-        void refreshLiveState();
       } catch (error) {
         pushActivity({
           kind: "error",
           title: "Resolve dispute failed",
-          detail: error instanceof Error ? error.message : String(error),
+          detail: actionError(error),
           isLiveTx: true,
         });
       } finally {
-        setBusyAction(null);
+        gate.finish();
       }
     },
     [
@@ -1488,7 +1528,9 @@ export function useEscrowApp(): UseEscrowAppReturn {
       getActiveEngine,
       persistVault,
       pushActivity,
-      refreshLiveState,
+      actionError,
+      gate,
+      verifyWallet,
       walletState,
     ],
   );
@@ -1498,14 +1540,12 @@ export function useEscrowApp(): UseEscrowAppReturn {
       dealId: string,
       params: { readonly buyerBps: number; readonly sellerBps: number },
     ) => {
-      setBusyAction(`mutual:${dealId}`);
+      if (!gate.begin(`mutual:${dealId}`)) return;
       try {
         const deal = findDeal(dealId);
 
         if (walletState.status !== "connected" || !deal.parsedUtxo ||
-          ![deal.datum.buyer, deal.datum.seller].some(party => credentialsEqual(party, walletState.credential)) ||
-          await walletState.wallet.getNetworkId() !== 0 ||
-          !credentialsEqual(credentialFromAddress(await walletState.wallet.getChangeAddress()), walletState.credential)) {
+          ![deal.datum.buyer, deal.datum.seller].some(party => credentialsEqual(party, walletState.credential))) {
           throw new Error("Reconnect the buyer or seller Preprod wallet to sign the split.");
         }
         const { escrow } = createLiveEscrowClient(walletState.wallet);
@@ -1513,6 +1553,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
           buyerBps: params.buyerBps,
           sellerBps: params.sellerBps,
         });
+        await verifyWallet();
         await built.sign();
         if (built.missing.length > 0) {
           setPendingPartialTx({
@@ -1532,24 +1573,19 @@ export function useEscrowApp(): UseEscrowAppReturn {
           return;
         }
         setPendingPartialTx(null);
-        await built.submit();
-        pushActivity({
-          kind: "success",
-          title: "Mutual Override submitted on Preprod",
+        await gate.submit(built, {
+          title: "Mutual Override confirmed on Preprod",
           detail: "Co-signed settlement dispatched.",
-          txHash: built.txHash,
-          isLiveTx: true,
-        });
-        void refreshLiveState();
+        }, deal);
       } catch (error) {
         pushActivity({
           kind: "error",
           title: "Mutual Override failed",
-          detail: error instanceof Error ? error.message : String(error),
+          detail: actionError(error),
           isLiveTx: true,
         });
       } finally {
-        setBusyAction(null);
+        gate.finish();
       }
     },
     [
@@ -1557,14 +1593,16 @@ export function useEscrowApp(): UseEscrowAppReturn {
       deploymentState.defaults,
       findDeal,
       pushActivity,
-      refreshLiveState,
+      actionError,
+      gate,
+      verifyWallet,
       walletState,
     ],
   );
 
   const cosignAndSubmitPartialTx = useCallback<CosignSplit>(
     async request => {
-      setBusyAction(`cosign:${request.dealId}`);
+      if (!gate.begin(`cosign:${request.dealId}`)) return;
       try {
         const selected = findDeal(request.dealId);
         const hex = request.partialTxHex.trim();
@@ -1583,38 +1621,30 @@ export function useEscrowApp(): UseEscrowAppReturn {
           restored, selected, current, credential, escrow.getScripts().policyId, request,
         );
         if (!request.reviewedHash) return review;
-        if (await wallet.getNetworkId() !== 0 ||
-          !credentialsEqual(credentialFromAddress(await wallet.getChangeAddress()), credential)) {
-          throw new Error("Wallet changed. Reconnect and review the settlement again.");
-        }
+        await verifyWallet();
         await restored.sign({ signers: wallet, partial: false });
-        await restored.submit();
+        await gate.submit(restored, {
+          title: "Co-signed transaction confirmed on Preprod",
+          detail: "The settlement was co-signed and confirmed.",
+        }, selected);
         setPendingPartialTx(null);
-        pushActivity({
-          kind: "success",
-          title: "Co-signed transaction submitted on Preprod",
-          detail: "All required witnesses verified and transaction dispatched.",
-          txHash: restored.txHash,
-          isLiveTx: true,
-        });
-        void refreshLiveState();
       } catch (error) {
         pushActivity({
           kind: "error",
           title: "Co-sign failed",
-          detail: error instanceof Error ? error.message : String(error),
+          detail: actionError(error),
           isLiveTx: true,
         });
       } finally {
-        setBusyAction(null);
+        gate.finish();
       }
     },
-    [createLiveEscrowClient, findDeal, pushActivity, refreshLiveState, walletState],
+    [createLiveEscrowClient, findDeal, pushActivity, actionError, gate, verifyWallet, walletState],
   );
 
   const timeoutRefund = useCallback(
     async (dealId: string) => {
-      setBusyAction(`timeout:${dealId}`);
+      if (!gate.begin(`timeout:${dealId}`)) return;
       try {
         const deal = findDeal(dealId);
 
@@ -1623,25 +1653,21 @@ export function useEscrowApp(): UseEscrowAppReturn {
         }
         const { escrow } = createLiveEscrowClient(walletState.wallet);
         const built = await escrow.timeoutRefund(deal.parsedUtxo);
+        await verifyWallet();
         await built.sign();
-        await built.submit();
-        pushActivity({
-          kind: "success",
-          title: "Timeout Refund submitted on Preprod",
+        await gate.submit(built, {
+          title: "Timeout Refund confirmed on Preprod",
           detail: "Full remaining balance returned to Buyer.",
-          txHash: built.txHash,
-          isLiveTx: true,
-        });
-        void refreshLiveState();
+        }, deal);
       } catch (error) {
         pushActivity({
           kind: "error",
           title: "Timeout Refund failed",
-          detail: error instanceof Error ? error.message : String(error),
+          detail: actionError(error),
           isLiveTx: true,
         });
       } finally {
-        setBusyAction(null);
+        gate.finish();
       }
     },
     [
@@ -1649,14 +1675,16 @@ export function useEscrowApp(): UseEscrowAppReturn {
       deploymentState.defaults,
       findDeal,
       pushActivity,
-      refreshLiveState,
+      actionError,
+      gate,
+      verifyWallet,
       walletState,
     ],
   );
 
   const arbiterTimeoutFallback = useCallback(
     async (dealId: string) => {
-      setBusyAction(`arbiter-timeout:${dealId}`);
+      if (!gate.begin(`arbiter-timeout:${dealId}`)) return;
       try {
         const deal = findDeal(dealId);
         if (deal.datum.status.kind !== "Disputed") {
@@ -1676,27 +1704,23 @@ export function useEscrowApp(): UseEscrowAppReturn {
           : "buyer";
         const { escrow } = createLiveEscrowClient(walletState.wallet);
         const built = await escrow.arbiterTimeoutFallback(deal.parsedUtxo, { actor });
+        await verifyWallet();
         await built.sign();
-        await built.submit();
-        pushActivity({
-          kind: "success",
-          title: "Arbiter Timeout Fallback submitted on Preprod",
+        await gate.submit(built, {
+          title: "Arbiter Timeout Fallback confirmed on Preprod",
           detail: deal.datum.status.wasDelivered
             ? "Post-delivery 50/50 liveness fallback dispatched."
             : "Pre-delivery 100% buyer liveness refund dispatched.",
-          txHash: built.txHash,
-          isLiveTx: true,
-        });
-        void refreshLiveState();
+        }, deal);
       } catch (error) {
         pushActivity({
           kind: "error",
           title: "Arbiter Timeout Fallback failed",
-          detail: error instanceof Error ? error.message : String(error),
+          detail: actionError(error),
           isLiveTx: true,
         });
       } finally {
-        setBusyAction(null);
+        gate.finish();
       }
     },
     [
@@ -1704,14 +1728,16 @@ export function useEscrowApp(): UseEscrowAppReturn {
       deploymentState.defaults,
       findDeal,
       pushActivity,
-      refreshLiveState,
+      actionError,
+      gate,
+      verifyWallet,
       walletState,
     ],
   );
 
   const claimHoldback = useCallback(
     async (holdbackId: string) => {
-      setBusyAction(`vesting-claim:${holdbackId}`);
+      if (!gate.begin(`vesting-claim:${holdbackId}`)) return;
       try {
         const entry = holdbacks.find((h) => h.id === holdbackId);
         if (!entry) throw new Error("Vesting holdback not found");
@@ -1731,32 +1757,30 @@ export function useEscrowApp(): UseEscrowAppReturn {
           datum: entry.datum,
           validFrom,
         });
+        await verifyWallet();
         await built.sign();
-        await built.submit();
-        pushActivity({
-          kind: "success",
-          title: "Linear Vesting claim submitted on Preprod",
+        await gate.submit(built, {
+          title: "Linear Vesting claim confirmed on Preprod",
           detail: "ContractsLibrary linear_vesting claim executed.",
-          txHash: built.txHash,
-          isLiveTx: true,
-        });
-        void refreshLiveState();
+        }, entry);
       } catch (error) {
         pushActivity({
           kind: "error",
           title: "Vesting claim failed",
-          detail: error instanceof Error ? error.message : String(error),
+          detail: actionError(error),
           isLiveTx: true,
         });
       } finally {
-        setBusyAction(null);
+        gate.finish();
       }
     },
     [
       deploymentState.defaults,
       holdbacks,
       pushActivity,
-      refreshLiveState,
+      actionError,
+      gate,
+      verifyWallet,
       runtimeSettings.cardano,
       walletState,
     ],
@@ -1764,7 +1788,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
 
   const cancelHoldback = useCallback(
     async (holdbackId: string) => {
-      setBusyAction(`vesting-cancel:${holdbackId}`);
+      if (!gate.begin(`vesting-cancel:${holdbackId}`)) return;
       try {
         const entry = holdbacks.find((h) => h.id === holdbackId);
         if (!entry) throw new Error("Vesting holdback not found");
@@ -1782,31 +1806,29 @@ export function useEscrowApp(): UseEscrowAppReturn {
           datum: entry.datum,
           validFrom,
         });
+        await verifyWallet();
         await built.sign();
-        await built.submit();
-        pushActivity({
-          kind: "success",
-          title: "Vesting recovery cancel submitted on Preprod",
+        await gate.submit(built, {
+          title: "Vesting recovery cancel confirmed on Preprod",
           detail: "Unclaimed funds returned to locker.",
-          txHash: built.txHash,
-          isLiveTx: true,
-        });
-        void refreshLiveState();
+        }, entry);
       } catch (error) {
         pushActivity({
           kind: "error",
           title: "Vesting cancel failed",
-          detail: error instanceof Error ? error.message : String(error),
+          detail: actionError(error),
           isLiveTx: true,
         });
       } finally {
-        setBusyAction(null);
+        gate.finish();
       }
     },
     [
       holdbacks,
       pushActivity,
-      refreshLiveState,
+      actionError,
+      gate,
+      verifyWallet,
       runtimeSettings.cardano,
       walletState,
     ],
@@ -1834,7 +1856,11 @@ export function useEscrowApp(): UseEscrowAppReturn {
     selectedDealId,
     setSelectedDealId,
     isLoadingChain,
-    busyAction,
+    busyAction: action.kind === "busy" ? action.action : action.kind === "confirming" ? "confirming" : null,
+    pendingTx,
+    confirmationSlow,
+    clearPendingTx,
+    syncVersion,
     chainError,
     activityLog,
     dismissActivity,

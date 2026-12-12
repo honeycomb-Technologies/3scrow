@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { deriveDeterministicAttestorKeyPairs } from "3scrow-midnight";
+import { canAttest } from "../midnight-store.js";
 import type { EscrowDeployment } from "3scrow-off-chain";
 
 import {
@@ -181,4 +183,19 @@ describe("Deployment manifest parsing and loading", () => {
       ).symbol,
     ).toBe("USDCx");
   });
+});
+
+it("binds test attestations to the registered Preprod gate and its vault", () => {
+  const seed = "test-only";
+  const attestorPks = deriveDeterministicAttestorKeyPairs(3, seed).map(p => p.publicKeyHex);
+  const gate = { ...SAMPLE_LIVE_DEPLOYMENT.midnightGate, attestorPks };
+  const deployment = { ...SAMPLE_LIVE_DEPLOYMENT, midnightGate: gate };
+  const credential = { kind: "script", hash: gate.scriptHash } as const;
+  expect(canAttest(seed, deployment, credential)).toBe(true);
+  expect(canAttest("wrong", deployment, credential)).toBe(false);
+  expect(canAttest(seed, deployment, { ...credential, hash: "0".repeat(56) })).toBe(false);
+  for (const change of [{ registered: false }, { networkId: 1 as const }, { threshold: 3 },
+    { escrowScriptHash: "0".repeat(56) }]) {
+    expect(canAttest(seed, { ...deployment, midnightGate: { ...gate, ...change } }, credential)).toBe(false);
+  }
 });

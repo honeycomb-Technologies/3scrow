@@ -36,6 +36,7 @@ import {
 
 export interface DealDashboardProps {
   readonly walletState: WalletConnectionState;
+  readonly attestorGate: string | null;
   readonly deploymentState: DeploymentLoadState;
   readonly protocolConfig: EscrowConfig;
   readonly deals: readonly UnifiedDeal[];
@@ -150,6 +151,7 @@ export function DealDashboard(props: DealDashboardProps) {
     if (drawer?.kind !== "dispute") setDisputeAttachment(undefined);
   }, [drawer]);
 
+  const busy = props.busyAction !== null;
   const activeDeals = props.deals.filter((d) => !d.settledOutcome);
   const disputedDeals = activeDeals.filter((d) => d.datum.status.kind === "Disputed");
   function balances(entries: readonly (readonly [AssetClass, bigint])[]) {
@@ -274,8 +276,9 @@ export function DealDashboard(props: DealDashboardProps) {
                   const isFinalMilestone =
                     deal.datum.currentMilestone >= deal.datum.milestones.length - 1;
                   const activeMilestone = deal.datum.milestones[deal.datum.currentMilestone];
-                  const busyThis =
-                    props.busyAction !== null && props.busyAction.endsWith(`:${deal.dealId}`);
+                  const gate = deal.datum.midnightGate;
+                  const kycBlocked = deal.datum.requireMidnightKyc &&
+                    (!deal.privateVault || gate.kind !== "script" || gate.hash !== props.attestorGate);
 
                   const milestonePreview = activeMilestone
                     ? isFinalMilestone
@@ -474,10 +477,10 @@ export function DealDashboard(props: DealDashboardProps) {
                                           <button
                                             type="button"
                                             onClick={() => void props.onFundDeal(deal.dealId)}
-                                            disabled={busyThis || !isBuyer || timing.deadlinePassed}
+                                            disabled={busy || kycBlocked || !isBuyer || timing.deadlinePassed}
                                             className="inline-flex items-center gap-1.5 rounded-md bg-zinc-950 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-35"
                                           >
-                                            {busyThis && (
+                                            {props.busyAction === `fund:${deal.dealId}` && (
                                               <Loader2 className="h-3 w-3 animate-spin" />
                                             )}
                                             {deal.datum.requireMidnightKyc
@@ -489,7 +492,7 @@ export function DealDashboard(props: DealDashboardProps) {
                                             onClick={() =>
                                               void props.onCancelUnfunded(deal.dealId)
                                             }
-                                            disabled={busyThis || (!isBuyer && !isSeller)}
+                                            disabled={busy || (!isBuyer && !isSeller)}
                                             className="rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-700 transition hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-35"
                                           >
                                             Cancel
@@ -510,23 +513,23 @@ export function DealDashboard(props: DealDashboardProps) {
                                                     : { kind: "deliver", dealId: deal.dealId },
                                                 )
                                               }
-                                              disabled={busyThis || !isSeller || timing.deadlinePassed}
+                                              disabled={busy || !isSeller || timing.deadlinePassed}
                                               className="rounded-md bg-zinc-950 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-35"
                                             >
                                               Mark delivered
                                             </button>
                                           )}
 
-                                          {!isFinalMilestone ? (
+                                          {isDelivered && (!isFinalMilestone ? (
                                             <button
                                               type="button"
                                               onClick={() =>
                                                 void props.onApproveMilestone(deal.dealId)
                                               }
-                                              disabled={busyThis || !isBuyer}
+                                              disabled={busy || kycBlocked || !isBuyer}
                                               className="inline-flex items-center gap-1.5 rounded-md bg-zinc-950 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-35"
                                             >
-                                              {busyThis && (
+                                              {props.busyAction === `approve-m:${deal.dealId}` && (
                                                 <Loader2 className="h-3 w-3 animate-spin" />
                                               )}
                                               Approve milestone {deal.datum.currentMilestone + 1}
@@ -537,15 +540,15 @@ export function DealDashboard(props: DealDashboardProps) {
                                               onClick={() =>
                                                 void props.onApproveFinal(deal.dealId)
                                               }
-                                              disabled={busyThis || !isBuyer}
+                                              disabled={busy || kycBlocked || !isBuyer}
                                               className="inline-flex items-center gap-1.5 rounded-md bg-zinc-950 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-35"
                                             >
-                                              {busyThis && (
+                                              {props.busyAction === `approve-final:${deal.dealId}` && (
                                                 <Loader2 className="h-3 w-3 animate-spin" />
                                               )}
                                               Approve final release
                                             </button>
-                                          )}
+                                          ))}
 
                                           {timing.canAutoRelease && (
                                             <button
@@ -553,7 +556,7 @@ export function DealDashboard(props: DealDashboardProps) {
                                               onClick={() =>
                                                 void props.onAutoRelease(deal.dealId)
                                               }
-                                              disabled={busyThis || !isSeller}
+                                              disabled={busy || kycBlocked || !isSeller}
                                               className="rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-700 transition hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-35"
                                             >
                                               Auto-release
@@ -570,7 +573,7 @@ export function DealDashboard(props: DealDashboardProps) {
                                                   : { kind: "mutual", dealId: deal.dealId },
                                               )
                                             }
-                                            disabled={busyThis || (!isBuyer && !isSeller)}
+                                            disabled={busy || (!isBuyer && !isSeller)}
                                             className="rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-700 transition hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-35"
                                           >
                                             Mutual split
@@ -582,7 +585,7 @@ export function DealDashboard(props: DealDashboardProps) {
                                               onClick={() =>
                                                 void props.onTimeoutRefund(deal.dealId)
                                               }
-                                              disabled={busyThis || !isBuyer}
+                                              disabled={busy || !isBuyer}
                                               className="rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-700 transition hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-35"
                                             >
                                               Timeout refund
@@ -599,7 +602,7 @@ export function DealDashboard(props: DealDashboardProps) {
                                                   : { kind: "dispute", dealId: deal.dealId },
                                               )
                                             }
-                                            disabled={busyThis || !deal.privateVault || (!isBuyer && !isSeller)}
+                                            disabled={busy || !deal.privateVault || (!isBuyer && !isSeller)}
                                             title={deal.privateVault ? "Raise dispute" : "Requires the browser holding the private keys"}
                                             className="px-2 py-1.5 text-xs text-red-600 transition hover:text-red-700 disabled:cursor-not-allowed disabled:opacity-35"
                                           >
@@ -629,7 +632,7 @@ export function DealDashboard(props: DealDashboardProps) {
                                                   : { kind: "mutual", dealId: deal.dealId },
                                               )
                                             }
-                                            disabled={busyThis || (!isBuyer && !isSeller)}
+                                            disabled={busy || (!isBuyer && !isSeller)}
                                             className="rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-700 transition hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-35"
                                           >
                                             Mutual split
@@ -639,7 +642,7 @@ export function DealDashboard(props: DealDashboardProps) {
                                             onClick={() =>
                                               void props.onArbiterTimeoutFallback(deal.dealId)
                                             }
-                                            disabled={busyThis || (!isBuyer && !isSeller) || !timing.canFallback}
+                                            disabled={busy || (!isBuyer && !isSeller) || !timing.canFallback}
                                             className="border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-700 disabled:opacity-35"
                                           >
                                             Timeout fallback
@@ -648,9 +651,18 @@ export function DealDashboard(props: DealDashboardProps) {
                                       )}
                                     </div>
 
-                                    {props.walletState.status !== "connected" && (
-                                      <p className="text-xs text-zinc-500">
-                                        Connect the party wallet to sign transactions on Preprod.
+                                    <p className="text-xs leading-5 text-zinc-600">
+                                      {props.walletState.status !== "connected"
+                                        ? "Connect the buyer, seller or arbiter wallet to sign."
+                                        : isBuyer ? "Connected as buyer."
+                                        : isSeller ? "Connected as seller."
+                                        : isArbiter ? "Connected as arbiter."
+                                        : "This wallet cannot sign for this deal."}{" "}
+                                      {nextStep}.
+                                    </p>
+                                    {kycBlocked && deal.datum.status.kind !== "Disputed" && (
+                                      <p className="text-xs leading-5 text-zinc-600">
+                                        This deal requires test KYC. Fund or release it in the browser with the private deal data and matching Preprod attestors.
                                       </p>
                                     )}
 
@@ -667,7 +679,7 @@ export function DealDashboard(props: DealDashboardProps) {
                                           />
                                           <button
                                             type="button"
-                                            disabled={busyThis || timing.deadlinePassed || !deliveryNote.trim()}
+                                            disabled={busy || timing.deadlinePassed || !deliveryNote.trim()}
                                             onClick={async () => {
                                               await props.onMarkDelivered(
                                                 deal.dealId,
@@ -721,7 +733,7 @@ export function DealDashboard(props: DealDashboardProps) {
                                             </button>
                                             <button
                                               type="button"
-                                              disabled={busyThis || !disputeNarrative.trim() || !disputeSummary.trim()}
+                                              disabled={busy || !disputeNarrative.trim() || !disputeSummary.trim()}
                                               onClick={async () => {
                                                 await props.onRaiseDispute(deal.dealId, {
                                                   summary: disputeSummary,
@@ -1027,9 +1039,6 @@ export function DealDashboard(props: DealDashboardProps) {
                       ? holdback.currentLockedAmount - remainder
                       : 0n;
                   const pct = asset.total > 0n ? Number((vested * 100n) / asset.total) : 0;
-                  const busyHoldback =
-                    props.busyAction === `vesting-claim:${holdback.id}` ||
-                    props.busyAction === `vesting-cancel:${holdback.id}`;
 
                   return (
                     <tr key={holdback.id} className="hover:bg-zinc-50/70">
@@ -1079,7 +1088,7 @@ export function DealDashboard(props: DealDashboardProps) {
                           <button
                             type="button"
                             onClick={() => void props.onClaimHoldback(holdback.id)}
-                            disabled={busyHoldback || !beneficiary || claimableNow <= 0n}
+                            disabled={busy || !beneficiary || claimableNow <= 0n}
                             title="Only the seller can claim vested funds"
                             className="font-medium text-zinc-950 transition hover:underline disabled:cursor-not-allowed disabled:text-zinc-300"
                           >
@@ -1088,7 +1097,7 @@ export function DealDashboard(props: DealDashboardProps) {
                           <button
                             type="button"
                             onClick={() => void props.onCancelHoldback(holdback.id)}
-                            disabled={busyHoldback || !locker || now < holdback.datum.recoveryTime}
+                            disabled={busy || !locker || now < holdback.datum.recoveryTime}
                             title={`Buyer recovery after ${new Date(holdback.datum.recoveryTime).toLocaleString()}`}
                             className="text-zinc-500 transition hover:text-zinc-950 disabled:opacity-35"
                           >

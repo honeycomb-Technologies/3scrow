@@ -22,6 +22,7 @@ import {
   verifyKycMerkleProof,
   verifyMidnightAttestation,
 } from "3scrow-midnight";
+import type { Credential, EscrowDeployment } from "3scrow-off-chain";
 
 import type {
   AppMode,
@@ -114,6 +115,15 @@ export function checkAttestorSeedMatch(
   return expectedAttestorPks.every(
     (pk, idx) => derived[idx] === pk.trim().toLowerCase(),
   );
+}
+
+export function canAttest(seed: string, deployment: EscrowDeployment, credential: Credential): boolean {
+  const gate = deployment.midnightGate;
+  return gate.registered && gate.networkId === 0 &&
+    credential.kind === "script" && credential.hash === gate.scriptHash &&
+    gate.escrowScriptHash === deployment.escrowVault.scriptHash &&
+    gate.threshold === 2 && gate.attestorPks.length === 3 &&
+    checkAttestorSeedMatch(seed, gate.attestorPks);
 }
 
 export function deriveDealViewingKeys(

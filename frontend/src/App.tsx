@@ -1,5 +1,5 @@
 import { Settlements } from "./components/Settlements.js";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { ExternalLink, X } from "lucide-react";
 
 import { CreateDealFlow } from "./components/CreateDealFlow.js";
@@ -11,12 +11,20 @@ import { ObserverCompare } from "./components/ObserverCompare.js";
 import { ProviderModal } from "./components/ProviderModal.js";
 import { cardanoscanTxUrl, shortenHex } from "./lib/fees.js";
 import { useEscrowApp } from "./lib/useEscrowApp.js";
+import { canAttest } from "./lib/midnight-store.js";
 
 export function App() {
   const app = useEscrowApp();
   const [providerModalOpen, setProviderModalOpen] = useState(false);
 
   const latest = app.activityLog[0];
+  const deployment = app.deploymentState.status === "loaded" ? app.deploymentState.deployment : null;
+  const seed = app.runtimeSettings.midnight.attestorSeed;
+  const attestorGate = useMemo(() => {
+    if (!deployment) return null;
+    const hash = deployment.midnightGate.scriptHash;
+    return canAttest(seed, deployment, { kind: "script", hash }) ? hash : null;
+  }, [deployment, seed]);
   useEffect(() => {
     if (!latest || latest.kind === "error" || latest.isLiveTx) return;
     const timer = setTimeout(() => app.dismissActivity(latest.id), 6000);
@@ -62,6 +70,25 @@ export function App() {
         onRefresh={app.refreshLiveState}
       />
 
+      {app.pendingTx && (
+        <div role="status" className="border-b border-zinc-200">
+          <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 text-sm sm:px-8">
+            <span>Waiting for Preprod confirmation. No further signature needed.</span>
+            <a className="font-mono text-xs text-blue-700 hover:underline"
+              href={cardanoscanTxUrl(app.pendingTx.hash)} target="_blank" rel="noreferrer">
+              {shortenHex(app.pendingTx.hash, 10, 6)} ↗
+            </a>
+            {app.confirmationSlow && (
+              <div className="w-full text-xs text-zinc-600">
+                Check the transaction on Cardanoscan and select Sync. Only stop waiting if it failed or expired.{" "}
+                <button type="button" className="text-blue-700 underline" onClick={app.clearPendingTx}>
+                  Stop waiting
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
       <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-8 sm:px-8 sm:py-11">
         {app.deploymentState.status !== "loaded" || !app.protocolConfig || app.chainError ? (
           <section className="space-y-3">
@@ -81,6 +108,7 @@ export function App() {
         ) : app.activeTab === "dashboard" ? (
           <>
             <DealDashboard
+              attestorGate={attestorGate}
               walletState={app.walletState}
               deploymentState={app.deploymentState}
               protocolConfig={app.protocolConfig}
@@ -112,16 +140,20 @@ export function App() {
               onClaimHoldback={app.claimHoldback}
               onCancelHoldback={app.cancelHoldback}
             />
-            <Settlements config={app.runtimeSettings.cardano} defaults={app.deploymentState.defaults} />
+            <Settlements config={app.runtimeSettings.cardano} defaults={app.deploymentState.defaults}
+              vault={app.deploymentState.deployment.escrowVault} refreshKey={app.syncVersion} />
           </>
         ) : app.activeTab === "create" ? (
           <CreateDealFlow
+            kycAvailable={app.protocolConfig.midnightGate.kind === "script" && app.protocolConfig.midnightGate.hash === attestorGate}
+            walletConnected={app.walletState.status === "connected"}
             protocolConfig={app.protocolConfig}
             busyAction={app.busyAction}
             onSubmitDeal={app.createDeal}
           />
         ) : app.activeTab === "dispute" ? (
           <DisputeRoom
+            attestorGate={attestorGate}
             key={app.selectedDealId}
             walletState={app.walletState}
             deals={app.deals}
@@ -209,11 +241,7 @@ export function App() {
         onReset={app.resetRuntimeSettings}
         midnightDiagnostics={app.midnightDiagnostics}
         onProbeMidnight={app.refreshMidnightDiagnostics}
-        expectedAttestorPks={
-          app.deploymentState.status === "loaded"
-            ? app.deploymentState.deployment.midnightGate.attestorPks
-            : undefined
-        }
+        attestorsReady={attestorGate !== null}
       />}
     </div>
   );
