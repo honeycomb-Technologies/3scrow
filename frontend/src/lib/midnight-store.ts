@@ -429,21 +429,7 @@ export async function getKycAttestation(
   return { attestation, newlyProved: true, vault: updated };
 }
 
-export function hashMilestoneSpec(spec: {
-  readonly title: string;
-  readonly deliverables: string;
-  readonly acceptanceCriteria: string;
-}): string {
-  return blake2b256Hex(
-    utf8ToBytes(
-      JSON.stringify({
-        title: spec.title.trim(),
-        deliverables: spec.deliverables.trim(),
-        acceptanceCriteria: spec.acceptanceCriteria.trim(),
-      }),
-    ),
-  );
-}
+export { hashMilestoneSpec } from "3scrow-off-chain";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

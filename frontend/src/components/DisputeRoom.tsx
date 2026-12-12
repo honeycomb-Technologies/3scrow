@@ -268,7 +268,11 @@ export function DisputeRoom(props: DisputeRoomProps) {
             </p>
           )}
           {!activeDeal.settledOutcome && activeDeal.datum.status.kind !== "AwaitingFunding" && (!activeDeal.privateVault ? (
-            <p className="text-sm text-zinc-600">Open this deal in the browser holding its private keys to submit evidence.</p>
+            <p className="text-sm text-zinc-600">
+              {activeDeal.kycCheckout
+                ? "This signed KYC checkout does not include the private keys needed to submit dispute evidence."
+                : "Open this deal in the browser holding its private keys to submit evidence."}
+            </p>
           ) : (
             <div className="space-y-3 pt-2">
               <div className="text-xs font-medium text-zinc-900">

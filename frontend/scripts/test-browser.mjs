@@ -31,7 +31,6 @@ try {
     let queries = 0;
     await page.route("**/*", async route => {
       const request = route.request();
-      if (request.url().startsWith("https://fonts.googleapis.com/")) return route.abort();
       if (request.method() !== "GET" || !request.url().startsWith(origin)) {
         errors.push("Unexpected browser request");
         return route.abort();
@@ -106,7 +105,20 @@ try {
       }
       assert.ok(await button(/Create deal on Preprod/).isDisabled());
       assert.ok(await page.getByRole("checkbox", { name: /Midnight/ }).isDisabled());
-      await page.getByText(/Test KYC is unavailable/).waitFor();
+      await page.getByText(/Use Import KYC checkout/).waitFor();
+      const importCheckout = async buffer => {
+        const chooser = page.waitForEvent("filechooser");
+        await button("Import KYC checkout").click();
+        await (await chooser).setFiles({ name: "checkout.json", mimeType: "application/json", buffer });
+      };
+      await page.getByLabel("Deal title").fill("Unsaved transfer");
+      await importCheckout(Buffer.alloc(16 * 1024 + 1));
+      await page.getByRole("alert").filter({ hasText: "16 KiB" }).waitFor();
+      await importCheckout(Buffer.from("{invalid-checkout-data"));
+      await page.getByRole("alert").filter({ hasText: "Could not verify this checkout" }).waitFor();
+      assert.doesNotMatch(await page.locator("body").innerText(), /invalid-checkout-data/);
+      assert.equal(await page.getByLabel("Deal title").inputValue(), "Unsaved transfer");
+      assert.ok(await button("Create deal on Preprod").isDisabled());
       await layout("create");
       await nav("Privacy");
       await layout("privacy");
@@ -114,7 +126,7 @@ try {
       await layout("disputes");
       await button("Provider settings").first().click();
       await page.getByRole("dialog").waitFor();
-      await page.getByText(/Test KYC and arbiter rulings/).waitFor();
+      await page.getByText(/For test KYC, import a signed checkout/).waitFor();
       await page.keyboard.press("Escape");
       await button("Connect wallet").click();
       await button(/Mainnet wallet/i).click();

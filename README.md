@@ -2,7 +2,7 @@
 
 3scrow holds stablecoin payments in a Cardano escrow vault. A buyer funds a deal, a seller delivers milestones, and either party can open a dispute. The vault pays the agreed recipients and can hold back part of the final payment. Midnight Compact circuits support private deal commitments and sample compliance checks.
 
-**Test environments only.** The public app reads Cardano Preprod. Its balances are test tokens with no cash value. Anyone can inspect the vault without connecting a wallet. Use sample names, terms and files. The browser holds the role keys together and uses simulated credentials. The standalone Midnight devnet runs the Halo2 proofs.
+**Test environments only.** The public app reads Cardano Preprod. Its balances are test tokens with no cash value. Anyone can inspect the vault without connecting a wallet. Use sample names, terms and files. A signed checkout uses sample credentials proved on a local Midnight devnet. It does not establish anyone's real identity.
 
 ## Team
 
@@ -20,13 +20,37 @@
 4. As buyer, select **New deal**, enter seller and arbiter test addresses, define the milestone and submit. Wait for confirmation, then fund the deal. The seller can mark delivery and the buyer can approve release. While a transaction is pending, the app pauses new signatures and checks for confirmation. Use **Sync** to check immediately. To switch roles, disconnect, select the other account in the wallet and reconnect.
 5. For a mutual settlement, choose **Mutual split** and sign. The other party must select the same deal and split, paste the partially signed transaction and review the payouts and fee before co-signing. Use two distinct payment keys. The first signer supplies the wallet inputs and collateral.
 
-The deployed arbiter uses one member and one signature. The Yaci integration test uses a two-member panel and requires both signatures. The hosted app supports a two-wallet checkout with test KYC off.
+The deployed arbiter uses one member and one signature. The Yaci integration test uses a two-member panel and requires both signatures. The hosted app supports ordinary two-wallet deals and signed test KYC checkouts.
 
 ### What Midnight verifies
 
 VESPR and Lace sign Cardano transactions. A separate two-of-three attestor group authorizes sample KYC and arbiter verdicts. The [1,000 tUSDCx funding](https://preprod.cardanoscan.io/transaction/c5bf075805c2b0f6aedd405f442bfc94a3e4c3e8ad1ef56032af39aaf495bae7) and [final release](https://preprod.cardanoscan.io/transaction/f1c3bc8d20d5fe125494277a513f17583bc11812d3ec2a0966203e91290aacfa) both executed the deployed gate. Cardano verifies signatures. A separate local Midnight Ledger 9 run proves all five Compact circuits, including sample credential membership. These checks use test identities.
 
-The public build excludes the matching signing material. Changing wallets cannot enable KYC. For a local test, use the deployment's test attestors in a private local build and keep the deal witness in the originating browser. The UI disables unavailable actions and preserves KYC requirements on existing deals. Never publish a local build or enter a wallet recovery phrase in the app.
+The public build excludes the matching signing material. The issuer runs both sample credential checks locally and signs a checkout for one specific deal. The website checks those signatures against the deployed public keys. No wallet recovery phrase, private credential or attestor key belongs in the checkout file.
+
+### Use a signed test KYC checkout
+
+1. Connect the buyer's Preprod wallet. Select **New deal**, then **Import KYC checkout** and choose the signed JSON from the issuer. The browser checks the file locally.
+2. Review the fixed addresses, tUSDCx amount, delivery deadline and fees. KYC stays checked. Select **Create deal on Preprod** to review the refundable 5 tADA deposit and network fee in the wallet.
+3. After confirmation, open the deal and select **Fund with KYC**. Switch to the seller to **Mark delivered**. Switch back to the buyer to **Approve final release**. Each step needs a separate wallet signature.
+4. Keep the JSON until settlement. To restore access on another browser, import the same file again. If the buyer spends the selected input before creating the deal, request a fresh checkout.
+
+The signed file contains public test terms and proof references. It carries no private viewing keys, so this mode cannot submit encrypted dispute evidence. Ordinary deals use the originating browser's private vault for those actions.
+
+### Issue a signed checkout locally
+
+The issuer needs the test attestors for this deployment in the private local file described under [Deploy to Cardano Preprod](#deploy-to-cardano-preprod). The checkout command uses only their signing material. It does not require the Cardano mnemonic or a provider key. Use distinct public Preprod addresses. The buyer needs a spare tADA-only input of at least 6 tADA. Both parties need fees and collateral.
+
+Run from the repository root with Node 22.13 or newer. The last argument must be a new JSON path outside the public assets directory. Run the full Halo2 build after a normal build or test run, which skips key generation.
+
+```bash
+just build
+just -f midnight/Justfile build-zk
+just -f midnight/Justfile devnet-up
+node off-chain/scripts/issue-kyc-checkout.mjs "$BUYER_ADDRESS" "$SELLER_ADDRESS" 5 /tmp/checkout.json
+```
+
+The command reads public Preprod UTxOs, deploys a local Midnight contract and checks its confirmed state after both Halo2 proofs. It issues a single tUSDCx milestone with a seven-day delivery deadline, at least 48 hours for inspection, no broker and no holdback. The local issuer controls both test signatures. Production would need independent custody and a trusted credential issuer. Cardano funds move only after wallet approval.
 
 ## Architecture
 
@@ -78,8 +102,8 @@ CARDANO_INIT_REQUIRE_DEVNET=1 just test
 The required-devnet flag makes missing Yaci support a failure. Without that flag the devnet tests can skip. The standalone SDK run skips the integration file until the devnet starts. The last phase runs that file against the ephemeral node.
 
 - Aiken runs 1,014 checks including 900 randomized cases.
-- Midnight runs 17 tests covering the five Compact circuits, cryptographic vectors, selective disclosure and proof status.
-- MeshJS runs 35 unit tests including deployment network and reference script checks.
+- Midnight runs 19 tests covering the five Compact circuits, cryptographic vectors, selective disclosure, proof status and checkout inputs.
+- MeshJS runs 38 unit tests including deployment network, checkout signature and reference script checks.
 - Frontend tests cover settlement discovery, pending confirmations, wallet switches, providers, the Worker proxy, fees, forms, local privacy, deployment parsing, vesting and co-signing.
 - Yaci executes Settings launch, a treasury sweep, arbitration, sample KYC, milestone payouts, vesting, cancellation, mutual settlement and both arbiter timeout outcomes.
 

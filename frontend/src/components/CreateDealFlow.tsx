@@ -1,14 +1,16 @@
-import { useState } from "react";
-import { ArrowRight, Loader2, Plus, Trash2 } from "lucide-react";
+import { useRef, useState } from "react";
+import { ArrowRight, FileInput, Loader2, Plus, Trash2 } from "lucide-react";
 import {
   credentialFromAddress,
   MAX_BROKER_FEE_BPS,
   MAX_HOLDBACK_BPS,
   MAX_MILESTONES,
   type EscrowConfig,
+  type KycCheckout,
 } from "3scrow-off-chain";
 
-import type { CreateDealFormInput, MilestoneDraft } from "../lib/domain.js";
+import type { CreateDealFormInput, MilestoneDraft, UnifiedDeal } from "../lib/domain.js";
+import { KycCheckoutReview } from "./KycCheckoutReview.js";
 import {
   calcFinalSplit,
   formatBps,
@@ -18,11 +20,20 @@ import {
 
 export interface CreateDealFlowProps {
   readonly kycAvailable: boolean;
-  readonly walletConnected: boolean;
+  readonly activeAddress: string;
+  readonly deals: readonly UnifiedDeal[];
   readonly protocolConfig: EscrowConfig;
   readonly busyAction: string | null;
   readonly onSubmitDeal: (form: CreateDealFormInput) => Promise<string>;
+  readonly onImportCheckout: (text: string) => KycCheckout;
+  readonly onCreateCheckout: (checkout: KycCheckout) => Promise<string>;
+  readonly onOpenDeals: () => void;
 }
+
+type CheckoutImport =
+  | { kind: "reading" }
+  | { kind: "failed"; message: string }
+  | { kind: "ready"; checkout: KycCheckout };
 
 function newMilestone(deadlineDays: number): MilestoneDraft {
   return {
@@ -151,18 +162,57 @@ const heading = "text-lg font-medium tracking-tight";
 
 export function CreateDealFlow({
   kycAvailable,
-  walletConnected,
+  activeAddress,
+  deals,
   protocolConfig,
   busyAction,
   onSubmitDeal,
+  onImportCheckout,
+  onCreateCheckout,
+  onOpenDeals,
 }: CreateDealFlowProps) {
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [imported, setImported] = useState<CheckoutImport | null>(null);
   const minimumHours = Math.max(1, Math.ceil(protocolConfig.minInspectionMs / 3_600_000));
   const [form, setForm] = useState(() => initialDraft(minimumHours));
   const [formError, setFormError] = useState<string | null>(null);
+  if (imported?.kind === "ready") {
+    return (
+      <KycCheckoutReview
+        checkout={imported.checkout}
+        activeAddress={activeAddress}
+        existing={deals.some(d => d.dealId === imported.checkout.plan.dealId)}
+        protocolConfig={protocolConfig}
+        busyAction={busyAction}
+        onCreate={onCreateCheckout}
+        onOpenDeals={onOpenDeals}
+        onBack={() => setImported(null)}
+      />
+    );
+  }
+
+  async function readCheckout(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith(".json") || file.size > 16 * 1024) {
+      setImported({ kind: "failed", message: "Choose a signed JSON file up to 16 KiB." });
+      return;
+    }
+    setImported({ kind: "reading" });
+    try {
+      const checkout = onImportCheckout(await file.text());
+      setImported({ kind: "ready", checkout });
+    } catch {
+      setImported({ kind: "failed", message: "Could not verify this checkout. Choose the original signed Preprod JSON file." });
+    }
+  }
+
+  const walletConnected = Boolean(activeAddress);
   const { milestones, stablecoinSymbol } = form;
   const preview = previewDeal(form, protocolConfig.protocolFeeBps);
   const isBusy = busyAction === "create-deal";
-  const canSubmit = walletConnected && !busyAction && !protocolConfig.paused &&
+  const canSubmit = walletConnected && !busyAction && imported?.kind !== "reading" && !protocolConfig.paused &&
     !("error" in preview) && (!form.requireMidnightKyc || kycAvailable);
 
   function update(patch: Partial<CreateDealFormInput>) {
@@ -221,10 +271,27 @@ export function CreateDealFlow({
     <form onSubmit={handleSubmit} className="grid grid-cols-1 gap-8 lg:grid-cols-12 lg:gap-12">
       <div className="min-w-0 lg:col-span-8">
         <div className="pb-7">
-          <h1 className="text-3xl font-medium tracking-tight sm:text-4xl">New deal</h1>
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+            <h1 className="text-3xl font-medium tracking-tight sm:text-4xl">New deal</h1>
+            <input type="file" hidden ref={fileInput} accept=".json,application/json"
+              aria-label="Signed KYC checkout file" onChange={readCheckout} />
+            <button type="button" onClick={() => fileInput.current?.click()}
+              disabled={Boolean(busyAction) || imported?.kind === "reading"} aria-describedby="checkout-help"
+              className="inline-flex min-h-10 items-center gap-2 text-sm font-medium text-blue-700 hover:underline disabled:opacity-40">
+              <FileInput className="size-4" />
+              {imported?.kind === "reading" ? "Checking file…" : "Import KYC checkout"}
+            </button>
+          </div>
           <p className="mt-2 text-sm leading-6 text-zinc-600">
             Your connected wallet is the buyer. Use test data and Preprod addresses only.
           </p>
+          <p id="checkout-help" className="mt-1 text-xs leading-5 text-zinc-600">
+            For test KYC, import only the signed public JSON. Your browser checks it locally.
+            Never select a private key or recovery file.
+          </p>
+          {imported?.kind === "failed" && (
+            <p role="alert" className="mt-2 text-sm text-red-700">{imported.message}</p>
+          )}
         </div>
 
         <section className={section}>
@@ -495,7 +562,7 @@ export function CreateDealFlow({
           <p id="kyc-help" className="text-xs leading-5 text-zinc-600">
             {kycAvailable
               ? "Test attestors match Preprod. Use this browser for funding and release so the sample credentials stay available."
-              : "Test KYC is unavailable here. Funding and release require matching test attestors in a local setup. Changing wallets won’t enable it."}{" "}
+              : "Use Import KYC checkout above for signed terms. Custom deals need local test attestors to enable this option."}{" "}
             <a className="text-blue-700 hover:underline" target="_blank" rel="noreferrer"
               href="https://preprod.cardanoscan.io/transaction/c5bf075805c2b0f6aedd405f442bfc94a3e4c3e8ad1ef56032af39aaf495bae7">
               View KYC funding on Preprod ↗

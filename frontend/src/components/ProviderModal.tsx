@@ -254,7 +254,7 @@ export function ProviderModal(props: ProviderModalProps) {
             <p className="text-xs leading-5 text-zinc-600">
               {props.attestorsReady
                 ? "Local test attestors match the deployed Midnight gate."
-                : "Test KYC and arbiter rulings require a local setup with matching Preprod attestors. Your wallet only signs Cardano transactions."}
+                : "For test KYC, import a signed checkout under New deal. Arbiter rulings require matching local attestors. Your wallet signs the Cardano transactions."}
             </p>
           </section>
         </div>

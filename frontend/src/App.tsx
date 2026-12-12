@@ -146,10 +146,14 @@ export function App() {
         ) : app.activeTab === "create" ? (
           <CreateDealFlow
             kycAvailable={app.protocolConfig.midnightGate.kind === "script" && app.protocolConfig.midnightGate.hash === attestorGate}
-            walletConnected={app.walletState.status === "connected"}
+            activeAddress={app.activeAddress}
+            deals={app.deals}
             protocolConfig={app.protocolConfig}
             busyAction={app.busyAction}
             onSubmitDeal={app.createDeal}
+            onImportCheckout={app.importKycCheckout}
+            onCreateCheckout={app.createKycDeal}
+            onOpenDeals={() => app.setActiveTab("dashboard")}
           />
         ) : app.activeTab === "dispute" ? (
           <DisputeRoom

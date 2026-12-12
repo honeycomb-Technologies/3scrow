@@ -2,6 +2,7 @@ import type { BrowserWallet } from "@meshsdk/core";
 import type {
   Credential,
   EscrowDatum,
+  KycCheckout,
   ParsedEscrowUtxo,
   ParsedVestingHoldback,
   VestingDatum,
@@ -106,6 +107,7 @@ export interface UnifiedDeal {
   readonly parsedUtxo?: ParsedEscrowUtxo;
   readonly settledOutcome?: SettledOutcome;
   readonly privateVault: DealPrivateVault | null;
+  readonly kycCheckout?: KycCheckout;
 }
 
 export interface UnifiedVestingHoldback {

@@ -10,6 +10,7 @@ import {
 import { describeStablecoin, type DeploymentLoadState } from "../lib/deployment.js";
 import type { UnifiedDeal } from "../lib/domain.js";
 import { formatBps, formatDuration, formatTokenAmount, shortenHex } from "../lib/fees.js";
+import { KycProofDetails } from "./KycCheckoutReview.js";
 
 export interface ObserverCompareProps {
   readonly deals: readonly UnifiedDeal[];
@@ -157,7 +158,10 @@ export function ObserverCompare(props: ObserverCompareProps) {
       </div>
 
       <p className="max-w-2xl text-sm leading-relaxed text-zinc-600">
-        The public ledger records the deal amount and a hash of the terms. The browser that created the deal holds the viewing keys.
+        The public ledger records the deal amount and a hash of the terms.{" "}
+        {activeDeal.kycCheckout
+          ? "This browser has the signed checkout. The attestor keys stay with the issuer."
+          : "Private terms require the original viewing keys."}
       </p>
       <div className="grid grid-cols-1 gap-10 lg:grid-cols-2 lg:gap-0 lg:divide-x lg:divide-zinc-200">
         {/* Cardano Public State */}
@@ -191,14 +195,15 @@ export function ObserverCompare(props: ObserverCompareProps) {
         <section className="lg:pl-10">
           <div className="mb-3 flex items-center justify-between">
             <h2 className="text-xs font-medium uppercase tracking-wider text-zinc-500">
-              {activeDeal.privateVault ? `Midnight viewing key (${perspective})` : "Private terms"}
+              {activeDeal.kycCheckout ? "Signed test checkout"
+                : activeDeal.privateVault ? `Midnight viewing key (${perspective})` : "Private terms"}
             </h2>
             <span
               className={`text-xs font-medium ${
-                hashVerified ? "text-emerald-700" : "text-zinc-500"
+                hashVerified || activeDeal.kycCheckout ? "text-emerald-700" : "text-zinc-500"
               }`}
             >
-              {decrypted
+              {activeDeal.kycCheckout ? "Signatures verified" : decrypted
                 ? hashVerified
                   ? "Local digest verified"
                   : "Digest mismatch"
@@ -206,7 +211,16 @@ export function ObserverCompare(props: ObserverCompareProps) {
             </span>
           </div>
 
-          {decrypted ? (
+          {activeDeal.kycCheckout ? (
+            <div className="space-y-3 border-t border-zinc-200 py-3 text-sm">
+              <h3 className="font-medium">{activeDeal.kycCheckout.plan.title}</h3>
+              <p className="text-xs leading-5 text-zinc-600">
+                The local Midnight Ledger 9 devnet checked sample buyer and seller credentials with Halo2.
+                Cardano checks the attestor signatures.
+              </p>
+              <KycProofDetails checkout={activeDeal.kycCheckout} />
+            </div>
+          ) : decrypted ? (
             <dl className="divide-y divide-zinc-200 border-y border-zinc-200 text-xs">
               <div className="flex justify-between gap-4 py-3">
                 <dt className="text-zinc-500">Title</dt>

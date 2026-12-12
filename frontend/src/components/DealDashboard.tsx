@@ -263,7 +263,7 @@ export function DealDashboard(props: DealDashboardProps) {
                   );
                   const isExpanded = expandedDealId === deal.dealId;
                   const releasedCount = deal.datum.milestones.filter((m) => m.released).length;
-                  const title =
+                  const title = deal.kycCheckout?.plan.title ??
                     decryptedTitles[deal.dealId] ?? `Deal #${deal.dealId.slice(0, 8)}`;
 
                   const canAct = (role: DemoRole) => canActAs(deal, role, props.walletState, props.deploymentState);
@@ -277,7 +277,7 @@ export function DealDashboard(props: DealDashboardProps) {
                     deal.datum.currentMilestone >= deal.datum.milestones.length - 1;
                   const activeMilestone = deal.datum.milestones[deal.datum.currentMilestone];
                   const gate = deal.datum.midnightGate;
-                  const kycBlocked = deal.datum.requireMidnightKyc &&
+                  const kycBlocked = deal.datum.requireMidnightKyc && !deal.kycCheckout &&
                     (!deal.privateVault || gate.kind !== "script" || gate.hash !== props.attestorGate);
 
                   const milestonePreview = activeMilestone
@@ -603,7 +603,7 @@ export function DealDashboard(props: DealDashboardProps) {
                                               )
                                             }
                                             disabled={busy || !deal.privateVault || (!isBuyer && !isSeller)}
-                                            title={deal.privateVault ? "Raise dispute" : "Requires the browser holding the private keys"}
+                                            title={deal.privateVault ? "Raise dispute" : "Requires private dispute evidence"}
                                             className="px-2 py-1.5 text-xs text-red-600 transition hover:text-red-700 disabled:cursor-not-allowed disabled:opacity-35"
                                           >
                                             Dispute
@@ -662,7 +662,19 @@ export function DealDashboard(props: DealDashboardProps) {
                                     </p>
                                     {kycBlocked && deal.datum.status.kind !== "Disputed" && (
                                       <p className="text-xs leading-5 text-zinc-600">
-                                        This deal requires test KYC. Fund or release it in the browser with the private deal data and matching Preprod attestors.
+                                        Funding and release require test KYC.{" "}
+                                        <button type="button" onClick={props.onOpenCreate} className="text-blue-700 hover:underline">
+                                          Import the signed checkout under New deal
+                                        </button>{" "}
+                                        or use the original browser with matching local attestors.
+                                      </p>
+                                    )}
+                                    {deal.kycCheckout && (
+                                      <p className="text-xs leading-5 text-zinc-600">
+                                        Test KYC signatures verified for this deal.{" "}
+                                        <button type="button" onClick={() => props.onInspectPrivacy(deal.dealId)}
+                                          className="text-blue-700 hover:underline">View Midnight proof records</button>
+                                        {!deal.privateVault && " · Private dispute evidence unavailable"}
                                       </p>
                                     )}
 
