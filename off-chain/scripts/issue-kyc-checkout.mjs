@@ -1,25 +1,11 @@
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { parseEnv } from "node:util";
-import {
-  buildMidnightGateMessageHex, createThresholdAttestationSignatures, deriveDeterministicAttestorKeyPairs,
-} from "3scrow-midnight";
+import { existsSync, writeFileSync } from "node:fs";
+import { buildMidnightGateMessageHex } from "3scrow-midnight";
+import { deployment, localIssuer, outputs, proveLocally } from "./issuer.mjs";
 import {
   assertCheckoutPlan, assertCheckoutProof, assertCheckoutSettings, assetClassUnit, checkoutAttestation,
   checkoutDigest, checkoutTermsDigest, computeDealId, credentialFromAddress, decodeProtocolSettingsUtxo,
   DEFAULT_ESCROW_MIN_ADA, parseKycCheckout, parseStablecoinUnits,
 } from "../dist/index.js";
-
-const deployment = JSON.parse(readFileSync(new URL("../deployments/preprod.json", import.meta.url)));
-
-async function outputs(address) {
-  const url = `https://3scrow.honeycomb-tech.workers.dev/api/preprod/api/v0/addresses/${address}/utxos?count=100`;
-  const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(15_000) });
-  if (!response.ok) throw new Error(`Preprod read failed (HTTP ${response.status}).`);
-  return (await response.json()).filter(output => output.address === address);
-}
 
 async function prepare(buyerAddress, sellerAddress, amount) {
   for (const address of [buyerAddress, sellerAddress]) {
@@ -56,27 +42,12 @@ async function prepare(buyerAddress, sellerAddress, amount) {
   return plan;
 }
 
-function prove(plan) {
-  const output = join(mkdtempSync(join(tmpdir(), "3scrow-kyc-")), "proof.json");
-  execFileSync("just", ["-f", "midnight/Justfile", "checkout-proof", plan.dealId, checkoutTermsDigest(plan), output], {
-    cwd: new URL("../../", import.meta.url), timeout: 600_000,
-    env: { PATH: process.env.PATH, HOME: process.env.HOME },
-    stdio: ["ignore", "inherit", "inherit"],
-  });
-  const proof = JSON.parse(readFileSync(output));
+function issue(plan, issuer) {
+  const digest = checkoutTermsDigest(plan);
+  const secret = issuer.arbiterSecret(plan.dealId, digest);
+  const proof = proveLocally("checkout-proof-with-arbiter", [plan.dealId, digest], secret);
   assertCheckoutProof(plan, proof);
-  return proof;
-}
-
-function issue(plan, proof) {
-  const { attestorPks, threshold } = deployment.midnightGate;
-  const seed = parseEnv(readFileSync(new URL("../.env.local", import.meta.url), "utf8")).MIDNIGHT_ATTESTOR_SEED?.trim();
-  if (!seed) throw new Error("Local test attestors are missing.");
-  const keys = deriveDeterministicAttestorKeyPairs(attestorPks.length, seed);
-  if (!keys.every((key, i) => key.publicKeyHex === attestorPks[i])) {
-    throw new Error("The local test attestors do not match Preprod.");
-  }
-  const sign = hash => createThresholdAttestationSignatures(hash, keys, threshold);
+  const { sign } = issuer;
   const signatures = { checkout: sign(checkoutDigest(plan, proof)), buyer: [], seller: [] };
   const checkout = { plan, proof, signatures };
   for (const role of ["buyer", "seller"]) {
@@ -92,6 +63,6 @@ if (process.argv.length !== 6 || !path?.endsWith(".json") || existsSync(path)) {
 }
 const plan = await prepare(buyer, seller, amount);
 console.log(`Checking sample credentials for Preprod deal ${plan.dealId}`);
-const checkout = issue(plan, prove(plan));
+const checkout = issue(plan, localIssuer(deployment.midnightGate));
 writeFileSync(path, JSON.stringify(checkout, null, 2) + "\n", { mode: 0o600, flag: "wx" });
 console.log("Verified signed checkout saved. No Cardano transaction was submitted.");

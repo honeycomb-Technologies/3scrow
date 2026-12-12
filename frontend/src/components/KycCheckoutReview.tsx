@@ -126,7 +126,7 @@ export function KycCheckoutReview(props: CheckoutProps) {
           </label>
           <p className="text-xs leading-5 text-zinc-600">
             The local Midnight Ledger 9 devnet checked sample buyer and seller credentials with Halo2.
-            Cardano verifies the attestor signatures at funding and release. This checkout cannot submit private dispute evidence.
+            Cardano verifies the attestor signatures at funding and release. If a problem comes up, either party can open a dispute with an encrypted statement.
           </p>
           <KycProofDetails checkout={checkout} />
         </div>

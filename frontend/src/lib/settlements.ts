@@ -9,9 +9,11 @@ import type { PreDeployDefaults } from "./deployment.js";
 
 interface FeaturedSettlement {
   name: string;
+  dispute?: { dealId: string; opened: string };
   checkout?: {
     dealId: string;
     midnightTermsHash?: string;
+    signedRecord?: boolean;
     steps: { Create: string; Fund: string; Deliver: string };
   };
 }
@@ -22,6 +24,7 @@ export const featured = new Map<string, FeaturedSettlement>([
     checkout: {
       dealId: "14ff027db72a0bdd2657cc37ec80dbcd44512f3e4101490844cb6b0cce58aac4",
       midnightTermsHash: "6ea90ac523092d79b33c63dac7034e84c7316da00aa9fe9bbe67d21d03725a1b",
+      signedRecord: true,
       steps: {
         Create: "09a47905922f447a5977025455dc866f9af72b16289665013b88344d72763d3e",
         Fund: "3a31c88714a9f2fe8b4c5363f23d3cb5afbc1017c16f3960d10da56a86508542",
@@ -41,7 +44,25 @@ export const featured = new Map<string, FeaturedSettlement>([
     },
   }],
   ["ee8862a79a3a6a0618916650f0beaba3701e3c1a698d75b889754112c1b8c10a", { name: "Mutual split" }],
-  ["f1c3bc8d20d5fe125494277a513f17583bc11812d3ec2a0966203e91290aacfa", { name: "Final release with vesting" }],
+  ["f1c3bc8d20d5fe125494277a513f17583bc11812d3ec2a0966203e91290aacfa", {
+    name: "Final release with vesting",
+    checkout: {
+      dealId: "c2a2e32b2f1a061dd3013796a5e1cdf15161669fe77f91dbde260a8796614152",
+      midnightTermsHash: "8095acd69a5b3b169515a0aedc5d31eefff7c52d613ff5c0cafe2720afb805a4",
+      steps: {
+        Create: "c7a52ad76a492d4c536a36492d0a08e45ffe916f94e861d49f084c643c909a0a",
+        Fund: "c5bf075805c2b0f6aedd405f442bfc94a3e4c3e8ad1ef56032af39aaf495bae7",
+        Deliver: "a46c116971550301c01306aa1d6e2f991ffd5616c0c02e2654af54bb58c4b310",
+      },
+    },
+  }],
+  ["e04a74a2c1323f59eb399beaa803a12aa053c3cc8e9c674e3f26c30c13471a9c", {
+    name: "Dispute settlement",
+    dispute: {
+      dealId: "a10cd67c8e947f9cea8a7e8664807390736ef100c0ed09e1529bfe4a60b6a1ec",
+      opened: "92975bcfa1caf114011a73912efe9aec8d3eb7db0e9195642a9f0ee89c5b5027",
+    },
+  }],
 ]);
 
 export interface Receipt {
@@ -51,6 +72,9 @@ export interface Receipt {
   total: bigint;
   payments: { role: string; amount: bigint }[];
   deposit: bigint;
+  inspectionPeriodMs: number;
+  holdbackDurationMs: number;
+  requireMidnightKyc: boolean;
 }
 
 type Vault = Pick<EscrowDeployment["escrowVault"], "address" | "policyId">;
@@ -73,7 +97,8 @@ function settlement(
     i.amount.some(a => a.unit.startsWith(vault.policyId) && a.quantity === "1"));
   if (!input?.inline_datum) return null;
   const deal = decodeEscrowDatum(input.inline_datum, 0);
-  const checkout = featured.get(hash)?.checkout;
+  const { checkout, dispute } = featured.get(hash) ?? {};
+  if (dispute && (deal.dealId !== dispute.dealId || deal.status.kind !== "Disputed")) return null;
   if (checkout && (deal.dealId !== checkout.dealId ||
     deal.requireMidnightKyc !== Boolean(checkout.midnightTermsHash) ||
     (checkout.midnightTermsHash && deal.termsHash !== checkout.midnightTermsHash))) return null;
@@ -116,7 +141,11 @@ function settlement(
     if (amount > 0n) payments.push({ role, amount });
   }
   if (deposit < deal.minAdaLovelace || payments.reduce((sum, p) => sum + p.amount, 0n) !== total) return null;
-  return { hash, dealId: deal.dealId, total, symbol: token.symbol, payments, deposit };
+  return {
+    hash, dealId: deal.dealId, total, symbol: token.symbol, payments, deposit,
+    inspectionPeriodMs: deal.inspectionPeriodMs, holdbackDurationMs: deal.holdbackDurationMs,
+    requireMidnightKyc: deal.requireMidnightKyc,
+  };
 }
 
 export const historyLimit = 8;

@@ -36,6 +36,7 @@ import {
 
 export interface DealDashboardProps {
   readonly walletState: WalletConnectionState;
+  readonly initialDealId: string | null;
   readonly attestorGate: string | null;
   readonly deploymentState: DeploymentLoadState;
   readonly protocolConfig: EscrowConfig;
@@ -51,14 +52,6 @@ export interface DealDashboardProps {
   readonly onApproveMilestone: (dealId: string) => Promise<void>;
   readonly onApproveFinal: (dealId: string) => Promise<void>;
   readonly onAutoRelease: (dealId: string) => Promise<void>;
-  readonly onRaiseDispute: (
-    dealId: string,
-    payload: {
-      readonly summary: string;
-      readonly narrative: string;
-      readonly attachment?: File;
-    },
-  ) => Promise<void>;
   readonly onMutualOverride: (
     dealId: string,
     params: { readonly buyerBps: number; readonly sellerBps: number },
@@ -74,7 +67,6 @@ export interface DealDashboardProps {
 
 type InlineDrawer =
   | { readonly kind: "deliver"; readonly dealId: string }
-  | { readonly kind: "dispute"; readonly dealId: string }
   | { readonly kind: "mutual"; readonly dealId: string }
   | null;
 
@@ -113,12 +105,9 @@ function summarizeTerms(deal: UnifiedDeal): string {
 }
 
 export function DealDashboard(props: DealDashboardProps) {
-  const [expandedDealId, setExpandedDealId] = useState<string | null>(null);
+  const [expandedDealId, setExpandedDealId] = useState(props.initialDealId);
   const [drawer, setDrawer] = useState<InlineDrawer>(null);
   const [deliveryNote, setDeliveryNote] = useState("");
-  const [disputeSummary, setDisputeSummary] = useState("");
-  const [disputeNarrative, setDisputeNarrative] = useState("");
-  const [disputeAttachment, setDisputeAttachment] = useState<File>();
   const [mutualBuyerBps, setMutualBuyerBps] = useState(5000);
   const [copiedPartial, setCopiedPartial] = useState(false);
   const [decryptedTitles, setDecryptedTitles] = useState<Record<string, string>>({});
@@ -146,10 +135,6 @@ export function DealDashboard(props: DealDashboardProps) {
       active = false;
     };
   }, [props.deals]);
-
-  useEffect(() => {
-    if (drawer?.kind !== "dispute") setDisputeAttachment(undefined);
-  }, [drawer]);
 
   const busy = props.busyAction !== null;
   const activeDeals = props.deals.filter((d) => !d.settledOutcome);
@@ -323,17 +308,14 @@ export function DealDashboard(props: DealDashboardProps) {
                   const toggle = () => {
                     setExpandedDealId(isExpanded ? null : deal.dealId);
                     setDrawer(null);
-                    setDisputeAttachment(undefined);
                     setMutualBuyerBps(5000);
                     setDeliveryNote("");
-                    setDisputeSummary("");
-                    setDisputeNarrative("");
                   };
                   return (
                     <Fragment key={deal.dealId}>
                       <tr onClick={toggle} className="cursor-pointer hover:bg-zinc-50">
                         <td className="py-4 pr-3 sm:w-[34%] sm:pr-6">
-                          <button type="button" aria-expanded={isExpanded}
+                          <button id={"deal-" + deal.dealId} type="button" aria-expanded={isExpanded}
                             className="block break-words text-left text-[14px] font-medium leading-snug tracking-[-0.015em] text-zinc-950 hover:text-blue-700">
                             {title}
                           </button>
@@ -591,16 +573,9 @@ export function DealDashboard(props: DealDashboardProps) {
 
                                           <button
                                             type="button"
-                                            onClick={() =>
-                                              setDrawer((cur) =>
-                                                cur?.kind === "dispute" &&
-                                                cur.dealId === deal.dealId
-                                                  ? null
-                                                  : { kind: "dispute", dealId: deal.dealId },
-                                              )
-                                            }
-                                            disabled={busy || !deal.privateVault || (!isBuyer && !isSeller)}
-                                            title={deal.privateVault ? "Raise dispute" : "Requires private dispute evidence"}
+                                            onClick={() => props.onOpenDisputeRoom(deal.dealId)}
+                                            disabled={busy || (!isBuyer && !isSeller)}
+                                            title="Prepare encrypted evidence"
                                             className="px-2 py-1.5 text-xs text-red-600 transition hover:text-red-700 disabled:cursor-not-allowed disabled:opacity-35"
                                           >
                                             Dispute
@@ -617,7 +592,7 @@ export function DealDashboard(props: DealDashboardProps) {
                                             }
                                             className="rounded-md bg-zinc-950 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-zinc-800"
                                           >
-                                            {isArbiter ? "Rule in dispute room" : "Open dispute"}
+                                            {isArbiter ? "Review evidence" : "View dispute"}
                                           </button>
                                           <button
                                             type="button"
@@ -661,6 +636,14 @@ export function DealDashboard(props: DealDashboardProps) {
                                         </>
                                       )}
                                     </p>
+                                    {isBuyer && deal.privateVault && !deal.datum.requireMidnightKyc && deal.datum.status.kind === "AwaitingFunding" && (
+                                      <p className="text-xs leading-5 text-zinc-600">
+                                        Before funding,{" "}
+                                        <button type="button" onClick={() => props.onOpenDisputeRoom(deal.dealId)}
+                                          className="text-blue-700 hover:underline">save an arbitration record</button>
+                                        {" "}if you want an arbiter to be able to rule later.
+                                      </p>
+                                    )}
                                     {kycBlocked && deal.datum.status.kind !== "Disputed" && (
                                       <p className="text-xs leading-5 text-zinc-600">
                                         Funding and release require test KYC.{" "}
@@ -675,7 +658,6 @@ export function DealDashboard(props: DealDashboardProps) {
                                         Test KYC signatures verified for this deal.{" "}
                                         <button type="button" onClick={() => props.onInspectPrivacy(deal.dealId)}
                                           className="text-blue-700 hover:underline">View Midnight proof records</button>
-                                        {!deal.privateVault && " · Private dispute evidence unavailable"}
                                       </p>
                                     )}
 
@@ -705,62 +687,6 @@ export function DealDashboard(props: DealDashboardProps) {
                                           >
                                             Commit delivery
                                           </button>
-                                        </div>
-                                      )}
-
-                                    {(isBuyer || isSeller) && drawer?.kind === "dispute" &&
-                                      drawer.dealId === deal.dealId && (
-                                        <div className="space-y-2 border-t border-zinc-200 pt-3">
-                                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                                            <input
-                                              type="text"
-                                              value={disputeSummary}
-                                              onChange={(e) => setDisputeSummary(e.target.value)}
-                                              placeholder="Dispute summary"
-                                              className="rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
-                                            />
-                                            <input
-                                              type="file"
-                                              aria-label="Include file digest only"
-                                              onChange={(e) =>
-                                                setDisputeAttachment(e.target.files?.[0])
-                                              }
-                                              title="Only the file name and SHA-256 digest are recorded"
-                                              className="rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
-                                            />
-                                          </div>
-                                          <p className="text-xs text-zinc-600">Only the file name and digest are recorded. Keys stay in this browser.</p>
-                                          <textarea
-                                            rows={2}
-                                            value={disputeNarrative}
-                                            onChange={(e) => setDisputeNarrative(e.target.value)}
-                                            placeholder="Private evidence for arbiter"
-                                            className="w-full rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
-                                          />
-                                          <div className="flex justify-end gap-2">
-                                            <button
-                                              type="button"
-                                              onClick={() => setDrawer(null)}
-                                              className="px-2.5 py-1 text-xs text-zinc-500 hover:text-zinc-900"
-                                            >
-                                              Cancel
-                                            </button>
-                                            <button
-                                              type="button"
-                                              disabled={busy || !disputeNarrative.trim() || !disputeSummary.trim()}
-                                              onClick={async () => {
-                                                await props.onRaiseDispute(deal.dealId, {
-                                                  summary: disputeSummary,
-                                                  narrative: disputeNarrative,
-                                                  attachment: disputeAttachment,
-                                                });
-                                                setDrawer(null);
-                                              }}
-                                              className="rounded-md bg-red-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-red-700"
-                                            >
-                                              Submit dispute
-                                            </button>
-                                          </div>
                                         </div>
                                       )}
 

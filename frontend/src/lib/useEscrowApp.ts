@@ -10,11 +10,13 @@ import {
   type PendingTx,
 } from "./wallet-actions.js";
 import { reviewMutualSplit, type CosignSplit, type PendingPartial } from "./cosign.js";
+import { currentDisputeInput, reviewOpening, type ArbitrationBackup, type RulingInput } from "./dispute.js";
 import { createCheckoutStore } from "./checkout-store.js";
 import { originatedInVault } from "./vesting-origin.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BrowserWallet, TxBuilder, type UTxO } from "@meshsdk/core";
 import {
+  arbitrationRecordMessage,
   assertCheckoutDatum,
   assetClassUnit,
   buildMultisigArbiterAuthorizer,
@@ -38,6 +40,9 @@ import {
   parseKycCheckout,
   parseStablecoinUnits,
   type ParsedEscrowUtxo,
+  type SealedDisputeEvidence,
+  verifyArbitrationSignature,
+  verifyDisputeRuling,
 } from "3scrow-off-chain";
 import {
   blake2b256Hex,
@@ -79,6 +84,7 @@ import {
   hashMilestoneSpec,
   loadStoredPrivateVaults,
   openDealVault,
+  prepareArbitrationRecord,
   prepareLiveDeal,
   saveStoredPrivateVaults,
 } from "./midnight-store.js";
@@ -173,9 +179,10 @@ export interface UseEscrowAppReturn {
   readonly approveMilestone: (dealId: string) => Promise<void>;
   readonly approveFinal: (dealId: string) => Promise<void>;
   readonly autoRelease: (dealId: string) => Promise<void>;
+  readonly exportArbitration: (dealId: string) => Promise<ArbitrationBackup | undefined>;
   readonly raiseDispute: (
     dealId: string,
-    payload: EvidenceInput,
+    payload: SealedDisputeEvidence,
   ) => Promise<void>;
   readonly submitEvidence: (
     dealId: string,
@@ -183,7 +190,7 @@ export interface UseEscrowAppReturn {
   ) => Promise<void>;
   readonly resolveDispute: (
     dealId: string,
-    params: { readonly buyerBps: number; readonly sellerBps: number; readonly rationale: string },
+    params: RulingInput,
   ) => Promise<void>;
   readonly mutualOverride: (
     dealId: string,
@@ -1305,44 +1312,56 @@ export function useEscrowApp(): UseEscrowAppReturn {
     [deploymentState, walletState],
   );
 
-  const raiseDispute = useCallback(
-    async (
-      dealId: string,
-      payload: EvidenceInput,
-    ) => {
-      if (!gate.begin(`dispute:${dealId}`)) return;
-      try {
-        const engine = getActiveEngine();
-        const deal = findDeal(dealId);
-        if (deal.datum.status.kind !== "Funded" || deal.settledOutcome) {
-          throw new Error("Only a funded deal can be disputed.");
-        }
-        const { vault, params } = await prepareEvidence(engine, deal, payload);
-        const { submittedBy } = params.evidence;
-        const evidenceResult = await engine.submitDisputeEvidence(params);
-        const { evidenceRootHex } = evidenceResult;
-        const nextVault = {
-          ...vault,
-          evidenceEnvelopes: [...vault.evidenceEnvelopes, evidenceResult.envelope],
-          ledgerSnapshot: { ...vault.ledgerSnapshot, evidenceRootHex },
-        };
+  const exportArbitration = useCallback(async (dealId: string) => {
+    if (!gate.begin("record:" + dealId)) return;
+    try {
+      const deal = findDeal(dealId);
+      if (!connectedWallet || !canActAs(deal, "buyer", walletState, deploymentState) ||
+          !deal.privateVault || deal.datum.requireMidnightKyc) {
+        throw new Error("Use the buyer wallet and the original browser for this custom deal.");
+      }
+      const { escrow } = createLiveEscrowClient(connectedWallet);
+      const input = currentDisputeInput(deal, await escrow.getDeal(dealId), deal.datum.status.kind);
+      const { fileText, code } = await prepareArbitrationRecord(getActiveEngine(), deal, input);
+      const message = arbitrationRecordMessage(input, fileText);
+      await verifyWallet();
+      const signature = await connectedWallet.signData(message, activeAddress);
+      await verifyWallet();
+      await verifyArbitrationSignature(input, fileText, signature);
+      return { fileText: JSON.stringify({ fileText, signature }), code };
+    } catch (error) {
+      pushActivity({
+        kind: "error", title: "Could not sign the arbitration record", detail: actionError(error), isLiveTx: false,
+      });
+    } finally {
+      gate.finish();
+    }
+  }, [
+    actionError, activeAddress, connectedWallet, createLiveEscrowClient, deploymentState, findDeal, gate,
+    getActiveEngine, pushActivity, verifyWallet, walletState,
+  ]);
 
-        if (walletState.status !== "connected" || !deal.parsedUtxo) {
-          throw new Error("Connect a Buyer or Seller Preprod wallet to raise a dispute.");
+  const raiseDispute = useCallback(
+    async (dealId: string, payload: SealedDisputeEvidence) => {
+      if (!gate.begin("dispute:" + dealId)) return;
+      try {
+        const deal = findDeal(dealId);
+        if (walletState.status !== "connected" || walletState.networkId !== 0 ||
+          !deal.parsedUtxo || deal.datum.status.kind !== "Funded" || deal.settledOutcome) {
+          throw new Error("Connect the buyer or seller wallet for a funded Preprod deal.");
         }
         const { escrow } = createLiveEscrowClient(walletState.wallet);
-        const { built } = await escrow.raiseDispute(deal.parsedUtxo, evidenceRootHex, {
-          raisedBy: submittedBy,
+        const current = currentDisputeInput(deal, await escrow.getDeal(dealId), "Funded");
+        const opening = await reviewOpening(current, payload, walletState.credential);
+        const { built } = await escrow.raiseDispute(current, opening.evidenceRoot, {
+          raisedBy: opening.raisedBy,
         });
         await verifyWallet();
         await built.sign();
         await gate.submit(built, {
           title: "Dispute opened on Preprod",
-          detail: "Evidence root recorded on Preprod. The encrypted sample stays in this browser.",
-          midnightProofStatus: evidenceResult.proofStatus,
+          detail: "Keep the encrypted file and code separate. Share them privately with the arbiter.",
         }, deal);
-
-        persistVault(dealId, nextVault);
       } catch (error) {
         pushActivity({
           kind: "error",
@@ -1355,16 +1374,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
       }
     },
     [
-      createLiveEscrowClient,
-      prepareEvidence,
-      findDeal,
-      getActiveEngine,
-      persistVault,
-      pushActivity,
-      actionError,
-      gate,
-      verifyWallet,
-      walletState,
+      actionError, createLiveEscrowClient, findDeal, gate, pushActivity, verifyWallet, walletState,
     ],
   );
 
@@ -1417,44 +1427,53 @@ export function useEscrowApp(): UseEscrowAppReturn {
   const resolveDispute = useCallback(
     async (
       dealId: string,
-      params: { readonly buyerBps: number; readonly sellerBps: number; readonly rationale: string },
+      params: RulingInput,
     ) => {
       if (!gate.begin(`resolve:${dealId}`)) return;
       try {
-        const engine = getActiveEngine();
         const deal = findDeal(dealId);
-        if (deal.datum.status.kind !== "Disputed" || deal.settledOutcome) {
-          throw new Error("Only an open dispute can receive a verdict.");
-        }
-        if (!canActAs(deal, "arbiter", walletState, deploymentState)) {
-          throw new Error("Only this deal's arbiter can issue a verdict.");
-        }
-
-        const ruling: VerdictRuling = {
-          dealId,
-          buyerBps: params.buyerBps,
-          sellerBps: params.sellerBps,
-          rationale:
-            params.rationale.trim() || "Arbitrator ruling based on sealed Midnight evidence.",
-          evidenceRootHex: deal.datum.status.evidenceRoot,
-          ruledAtIso: new Date().toISOString(),
-        };
-
-        assertLiveAttestorSeedMatches(deal.datum.midnightGate);
-        const vault = await openDealVault(engine, deal);
-        const { verdictHashHex, attestation } = await engine.commitVerdict({
-          dealId,
-          buyerBps: params.buyerBps,
-          sellerBps: params.sellerBps,
-          ruling,
-          arbiterSecretHex: vault.partySecrets.arbiterSecretHex,
-          termsHashHex: deal.datum.termsHash,
-        });
-
-        if (walletState.status !== "connected" || !deal.parsedUtxo) {
-          throw new Error("Connect the Arbiter Preprod wallet to execute resolveDispute.");
+        if (walletState.status !== "connected" || deploymentState.status !== "loaded" ||
+          !canActAs(deal, "arbiter", walletState, deploymentState)) {
+          throw new Error("Only this deal's arbiter can sign a ruling.");
         }
         const { escrow, provider } = createLiveEscrowClient(walletState.wallet);
+        const input = currentDisputeInput(deal, await escrow.getDeal(dealId), "Disputed");
+        const status = input.datum.status;
+        if (status.kind !== "Disputed") throw new Error("Sync to review the latest deal.");
+
+        let decision: ReturnType<typeof verifyDisputeRuling>;
+        let nextVault: DealPrivateVault | undefined;
+        let proofStatus: MidnightProofStatus | undefined;
+        if ("signedFile" in params) {
+          decision = verifyDisputeRuling(input, deploymentState.deployment, params.signedFile);
+        } else {
+          assertLiveAttestorSeedMatches(input.datum.midnightGate);
+          const engine = getActiveEngine();
+          const vault = await openDealVault(engine, deal);
+          const ruling: VerdictRuling = {
+            dealId, buyerBps: params.buyerBps, sellerBps: params.sellerBps,
+            rationale: params.rationale.trim(), evidenceRootHex: status.evidenceRoot,
+            ruledAtIso: new Date().toISOString(),
+          };
+          if (!ruling.rationale) throw new Error("Enter a reason for the ruling.");
+          const { verdictHashHex, attestation } = await engine.commitVerdict({
+            dealId, buyerBps: params.buyerBps, sellerBps: params.sellerBps, ruling,
+            arbiterSecretHex: vault.partySecrets.arbiterSecretHex,
+            termsHashHex: input.datum.termsHash,
+          });
+          if (attestation.proofStatus !== "compact-runtime-verified") {
+            throw new Error("This ruling needs a verified Compact result. Import a signed ruling from the issuer.");
+          }
+          decision = {
+            buyerBps: params.buyerBps, sellerBps: params.sellerBps,
+            verdictHash: verdictHashHex, midnightAttestation: attestation,
+          };
+          proofStatus = attestation.proofStatus;
+          nextVault = {
+            ...vault, verdictRuling: ruling, attestations: [...vault.attestations, attestation],
+            ledgerSnapshot: { ...vault.ledgerSnapshot, verdictCommitmentHex: attestation.midnightCommitmentHex },
+          };
+        }
         let arbiterAuthorizer:
           | ReturnType<typeof buildMultisigArbiterAuthorizer>
           | undefined;
@@ -1500,11 +1519,8 @@ export function useEscrowApp(): UseEscrowAppReturn {
           );
         }
 
-        const built = await escrow.resolveDispute(deal.parsedUtxo, {
-          buyerBps: params.buyerBps,
-          sellerBps: params.sellerBps,
-          verdictHash: verdictHashHex,
-          midnightAttestation: attestation,
+        const built = await escrow.resolveDispute(input, {
+          ...decision,
           ...(arbiterAuthorizer ? { arbiterAuthorizer } : {}),
         });
         await verifyWallet();
@@ -1527,18 +1543,9 @@ export function useEscrowApp(): UseEscrowAppReturn {
         await gate.submit(built, {
           title: "Dispute verdict executed on Preprod",
           detail: "Preprod received the signed split and verdict attestation.",
-          midnightProofStatus: attestation.proofStatus,
+          midnightProofStatus: proofStatus,
         }, deal);
-
-        persistVault(dealId, {
-          ...vault,
-          verdictRuling: ruling,
-          attestations: [...vault.attestations, attestation],
-          ledgerSnapshot: {
-            ...vault.ledgerSnapshot,
-            verdictCommitmentHex: attestation.midnightCommitmentHex,
-          },
-        });
+        if (nextVault) persistVault(dealId, nextVault);
       } catch (error) {
         pushActivity({
           kind: "error",
@@ -1906,6 +1913,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
     approveMilestone,
     approveFinal,
     autoRelease,
+    exportArbitration,
     raiseDispute,
     submitEvidence,
     resolveDispute,

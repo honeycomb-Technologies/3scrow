@@ -27,13 +27,26 @@ devnet-up:
 devnet-down:
     docker compose down
 
+_require-keys: _install
+    @for circuit in commitDealTerms proveCompliance commitDelivery submitDisputeEvidence commitVerdict; do \
+        base="build/escrow_privacy/keys/$circuit"; \
+        if [ ! -s "$base.prover" ] || [ ! -s "$base.verifier" ] || [ contracts/escrow_privacy.compact -nt "$base.prover" ]; then \
+            just build-zk </dev/null || exit 1; break; \
+        fi; \
+    done
+
 # Deploy escrow_privacy.compact to the local Midnight devnet and prove all 5 circuits via proof-server:9.0.2
-deploy-devnet: _install
-    @if [ ! -f build/escrow_privacy/keys/proveCompliance.prover ]; then compact compile contracts/escrow_privacy.compact build/escrow_privacy; fi
+deploy-devnet: _require-keys
     @npx tsx scripts/deploy-devnet.ts
 
-checkout-proof deal_id terms_digest output:
+checkout-proof deal_id terms_digest output: _require-keys
     @node --import tsx scripts/checkout-proof.ts {{quote(deal_id)}} {{quote(terms_digest)}} {{quote(output)}}
+
+checkout-proof-with-arbiter deal_id terms_digest output: _require-keys
+    @node --import tsx scripts/checkout-proof.ts --arbiter-stdin {{quote(deal_id)}} {{quote(terms_digest)}} {{quote(output)}}
+
+verdict-proof output: _require-keys
+    @node --import tsx scripts/verdict-proof.ts {{quote(output)}}
 
 # Start the local Midnight Preprod Proof Server only (Ledger 9 / proof-server 9.0.2)
 proof-server:

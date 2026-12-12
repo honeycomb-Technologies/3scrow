@@ -17,6 +17,7 @@ export function App() {
   const app = useEscrowApp();
   const [providerModalOpen, setProviderModalOpen] = useState(false);
 
+  const [returnDealId, setReturnDealId] = useState<string | null>(null);
   const latest = app.activityLog[0];
   const deployment = app.deploymentState.status === "loaded" ? app.deploymentState.deployment : null;
   const seed = app.runtimeSettings.midnight.attestorSeed;
@@ -40,6 +41,7 @@ export function App() {
       <Header
         activeTab={app.activeTab}
         onChangeTab={(tab) => {
+          setReturnDealId(null);
           if (tab === "dispute") {
             const current = app.deals.find((d) => d.dealId === app.selectedDealId);
             if (!current || current.datum.status.kind !== "Disputed" || current.settledOutcome) {
@@ -124,6 +126,7 @@ export function App() {
           <>
             <DealDashboard
               attestorGate={attestorGate}
+              initialDealId={returnDealId}
               walletState={app.walletState}
               deploymentState={app.deploymentState}
               protocolConfig={app.protocolConfig}
@@ -138,6 +141,7 @@ export function App() {
               onOpenDisputeRoom={(dealId) => {
                 app.setSelectedDealId(dealId);
                 app.setActiveTab("dispute");
+                window.scrollTo(0, 0);
               }}
               onFundDeal={app.fundDeal}
               onCancelUnfunded={app.cancelUnfundedDeal}
@@ -145,7 +149,6 @@ export function App() {
               onApproveMilestone={app.approveMilestone}
               onApproveFinal={app.approveFinal}
               onAutoRelease={app.autoRelease}
-              onRaiseDispute={app.raiseDispute}
               onMutualOverride={app.mutualOverride}
               pendingPartialTx={app.pendingPartialTx}
               onCosignPartialTx={app.cosignAndSubmitPartialTx}
@@ -161,13 +164,18 @@ export function App() {
         ) : app.activeTab === "dispute" ? (
           <DisputeRoom
             attestorGate={attestorGate}
-            key={app.selectedDealId}
+            key={[app.selectedDealId, app.activeAddress, app.walletState.status].join("/")}
             walletState={app.walletState}
             deals={app.deals}
             selectedDealId={app.selectedDealId}
             onSelectDeal={app.setSelectedDealId}
+            onOpenDeals={(dealId) => {
+              setReturnDealId(dealId);
+              app.setActiveTab("dashboard");
+              requestAnimationFrame(() => document.getElementById("deal-" + dealId)?.focus());
+            }}
+            onExportArbitration={app.exportArbitration}
             deploymentState={app.deploymentState}
-            protocolConfig={app.protocolConfig}
             busyAction={app.busyAction}
             onRaiseDispute={app.raiseDispute}
             onSubmitEvidence={app.submitEvidence}

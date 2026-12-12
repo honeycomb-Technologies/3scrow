@@ -16,10 +16,12 @@
 ## Inspect the vault or sign a deal
 
 1. Open the [hosted app](https://3scrow.honeycomb-tech.workers.dev). **View vault** opens the script address on Cardanoscan. Each deal links to the transaction that created its current output.
-2. **Preprod settlements** checks the eight latest vault transactions and four featured deals. Both VESPR checkouts link to all four steps on Cardanoscan. **VESPR checkout with Midnight KYC** also links to the [signed record](off-chain/deployments/vespr-kyc.json). Payouts show the original settlement. Current vesting balances reflect subsequent claims.
+2. **Preprod settlements** checks the eight latest vault transactions and five featured deals. Open **Payment breakdown** to see how much each recipient got. The 1,000 tUSDCx release and both VESPR checkouts link to all four steps. The 400 tUSDCx ruling links to the dispute and settlement. **VESPR checkout with Midnight KYC** also links to the [signed record](off-chain/deployments/vespr-kyc.json). Payouts show the original settlement. Current vesting balances reflect subsequent claims.
 3. To sign, connect a funded CIP-30 wallet on **Cardano Preprod**. Confirm Preprod in the wallet because Preview uses the same test network ID. Keep tADA available for deposits, fees and collateral. **Test funds** can mint tUSDCx on Preprod.
 4. As buyer, select **New deal**, enter seller and arbiter test addresses, define the milestone and submit. Wait for confirmation, then fund the deal. The seller can mark delivery and the buyer can approve release. While a transaction is pending, the app pauses new signatures and checks for confirmation. Use **Sync** to check immediately. To switch roles, disconnect, select the other account in the wallet and reconnect.
 5. For a mutual settlement, choose **Mutual split** and sign. The other party must select the same deal and split, paste the partially signed transaction and review the payouts and fee before co-signing. Use two distinct payment keys. The first signer supplies the wallet inputs and collateral.
+
+A broker can earn an agreed commission. That role cannot approve delivery or decide disputes. The buyer checks delivery. Once inspection expires, the seller can request release. A dispute pauses both routes.
 
 The deployed arbiter uses one member and one signature. The Yaci integration test uses a two-member panel and requires both signatures. The hosted app supports ordinary two-wallet deals and signed test KYC checkouts.
 
@@ -36,7 +38,18 @@ The public build excludes the matching signing material. The issuer runs both sa
 3. After confirmation, open the deal and select **Fund with KYC**. Switch to the seller to **Mark delivered**. Switch back to the buyer to **Approve final release**. Each step needs a separate wallet signature.
 4. Keep the JSON until settlement. To restore access on another browser, import the same file again. If the buyer spends the selected input before creating the deal, request a fresh checkout.
 
-After release, open **Deals** and scroll to **Preprod settlements**. **Privacy** shows the open deals. The signed file contains public test terms and proof references. It carries no private viewing keys, so this mode cannot submit encrypted dispute evidence. Ordinary deals use the originating browser's private vault for those actions.
+After release, open **Deals** and scroll to **Preprod settlements**. **Privacy** shows the open deals. The signed file contains public test terms and proof references. Either party can open a dispute from their own browser. The website encrypts the statement separately from the checkout.
+
+### Open or settle a dispute
+
+1. Connect the buyer or seller wallet. Open a funded deal and select **Dispute**, before or after the seller marks delivery.
+2. Describe the issue. A reference file adds its name, type and fingerprint. Keep the original file.
+3. Select **Prepare evidence**. Download the encrypted file and save the recovery code separately. Reopen the file with its code and check the statement before you sign.
+4. Select **Open dispute on Preprod** and confirm in the wallet. Once Cardano confirms the dispute, the remaining funds freeze. Share the file and code with the arbiter through separate private channels. Anyone with both can read the statement.
+
+The buyer and seller can co-sign a mutual split in **Deals**. For arbitration, the designated arbiter imports a signed ruling, checks the recipients and signs the payout. If neither path settles the case, either party can sign after the dispute timeout. Preprod currently allows seven days. Before recorded delivery the buyer gets the full balance. After delivery the contract splits the balance equally and deducts fees from the seller's share.
+
+**Before funding**, arrange access to the records needed for arbitration. On an ordinary browser deal, the buyer can save a signed arbitration record in the original browser. This needs wallet message signing and moves no tokens. Save the download and its separate code. For a new signed KYC checkout, retain the original checkout JSON and the issuer's local Midnight ledger. Old checkouts without the original arbiter witness cannot use this issuer for a ruling. Either party can still freeze funds, and the mutual split and timeout remain available.
 
 ### Issue a signed checkout locally
 
@@ -52,6 +65,26 @@ node off-chain/scripts/issue-kyc-checkout.mjs "$BUYER_ADDRESS" "$SELLER_ADDRESS"
 ```
 
 The command reads public Preprod UTxOs, deploys a local Midnight contract and checks its confirmed state after both Halo2 proofs. It issues a single tUSDCx milestone with a seven-day delivery deadline, at least 48 hours for inspection, no broker and no holdback. The local issuer controls both test signatures. Production would need independent custody and a trusted credential issuer. Cardano funds move only after wallet approval.
+
+### Issue a dispute ruling locally
+
+Use the same local issuer and Midnight services as for checkout. Review the encrypted statement and supporting files with the arbiter. Open **Case details for the issuer** to copy the full deal ID and disputed output. Keep the review and recovery codes outside the repository.
+
+Create a private JSON object with these fields. Pass the file on standard input. The first approved split and rationale are final for that deal.
+
+| Field | Value |
+|---|---|
+| `output` | Exact disputed transaction hash followed by `#` and its output index |
+| `buyerBps` | Integer from 0 to 10000. For 25% of the balance after the protocol fee, enter 2500. |
+| `rationale` | Private reason for the ruling |
+| `evidenceCode` | Recovery code for the encrypted statement |
+| `recordCode` | Ordinary deals only. Recovery code for the buyer's signed arbitration record. Omit for signed KYC checkouts. |
+
+```bash
+node off-chain/scripts/issue-dispute-ruling.mjs "$DEAL_ID" "$EVIDENCE_FILE" "$CHECKOUT_OR_RECORD" "$NEW_RULING" < "$PRIVATE_REVIEW"
+```
+
+Use a new JSON destination. The issuer checks the unspent dispute, confirms a Compact verdict on the local ledger and signs the ruling. Keep the private `off-chain/.issuer/` directory for retries. Send only the exported ruling to the designated arbiter. The arbiter must still sign in the wallet. The [dispute specification](spec/3scrow.md#63-dispute-evidence-and-rulings) describes the checks.
 
 ## Architecture
 
@@ -103,8 +136,8 @@ CARDANO_INIT_REQUIRE_DEVNET=1 just test
 The required-devnet flag makes missing Yaci support a failure. Without that flag the devnet tests can skip. The standalone SDK run skips the integration file until the devnet starts. The last phase runs that file against the ephemeral node.
 
 - Aiken runs 1,014 checks including 900 randomized cases.
-- Midnight runs 19 tests covering the five Compact circuits, cryptographic vectors, selective disclosure, proof status and checkout inputs.
-- MeshJS runs 39 unit tests including deployment network, checkout signature and reference script checks.
+- Midnight checks all five Compact circuits, cryptographic vectors, selective disclosure, checkout inputs and verdict recovery.
+- MeshJS checks deployment networks, checkout signatures, reference scripts, encrypted statements, arbitration records and verdict authorizations.
 - Frontend tests cover settlement discovery, pending confirmations, wallet switches, providers, the Worker proxy, fees, forms, local privacy, deployment parsing, vesting and co-signing.
 - Yaci executes Settings launch, a treasury sweep, arbitration, sample KYC, milestone payouts, vesting, cancellation, mutual settlement and both arbiter timeout outcomes.
 

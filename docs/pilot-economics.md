@@ -19,9 +19,9 @@ The [editable calculator](3scrow_pilot.xlsx) separates the test budget from a po
 
 Use the $24.30 full-month estimate to allow unscheduled sessions. In the calculator, change **Inputs C9** to $0 for local proving or $1.07 for the scheduled trial. If the trial needs a 4 vCPU, 8 GiB Droplet at $48, the monthly total rises to $48.30. Workers Paid would add at least $5 per account. Local power, hardware and setup time remain unpriced.
 
-**Traffic measured on 12 December.** The [browser test](../frontend/scripts/test-browser.mjs) counted 26 API requests to load all four settlements at both desktop and mobile widths. Two visible refreshes made 12 more each, for 50 requests in total. The app refreshes every 90 seconds while visible. These reads exclude signing, submission and confirmation polling.
+**Traffic measured on 12 December.** The [browser test](../frontend/scripts/test-browser.mjs) counted 28 API requests to load all five featured settlements at both desktop and mobile widths. Two visible refreshes made 12 more each, for 52 requests in total. The app refreshes every 90 seconds while visible. These reads exclude signing, submission and confirmation polling.
 
-Allow two ten-minute visits per party per deal. Two parties across 30 deals give 120 visits. Six refreshes each imply `120 × (26 + 6 × 12) = 11,760` reads at the measured rates. The other 88,240 requests allow for wallet actions, public traffic and retries. History, caching and open deals affect usage. Demeter Flexible also limits this port to 20 requests per second. The founder monitors peak traffic, daily requests and Worker CPU and pauses new sessions at the budget or provider limits. There is no automatic spending cap.
+Allow two ten-minute visits per party per deal. Two parties across 30 deals give 120 visits. Six refreshes each imply `120 × (28 + 6 × 12) = 12,000` reads at the measured rates. The other 88,000 requests allow for wallet actions, public traffic and retries. History, caching and open deals affect usage. Demeter Flexible also limits this port to 20 requests per second. The founder monitors peak traffic, daily requests and Worker CPU and pauses new sessions at the budget or provider limits. There is no automatic spending cap.
 
 ## What we measured on Midnight
 
@@ -71,7 +71,9 @@ Follow the [local Midnight setup](../README.md#optional-local-midnight-standalon
 
 [Escrow.com reported a $4,750 median](https://www.escrow.com/news/articles/ai_domain_sales_hit_record_37_7m_as_ai_boom_reshapes_the_market) for domains without active content in Q2 2026. We use that price to test the fee, with a stablecoin worth $1. Actual customer prices are unknown.
 
-The [protocol](../spec/3scrow.md) charges 0.40% on the gross amount awarded to the seller before fees. A $4,750 full release earns $19. The seller receives $4,731 before any separate broker commission. A full buyer refund earns no protocol fee. A split can earn a fee on the seller's share. The comparison below counts no revenue from any exceptions.
+On a full release, the [protocol](../spec/3scrow.md) charges 0.40% of the payment. A $4,750 release earns $19. The seller receives $4,731 before any separate broker commission.
+
+For a mutual split or an arbiter timeout, the protocol charges only on the seller's share. A full refund under either path earns no fee. For an arbiter ruling, the protocol takes its fee from the remaining balance before the split. In the [400 tUSDCx ruling](https://preprod.cardanoscan.io/transaction/e04a74a2c1323f59eb399beaa803a12aa053c3cc8e9c674e3f26c30c13471a9c), the 1.60 fee left 398.40. The buyer's 25% share was 99.60. We count no revenue from refunds or disputes in the budget.
 
 [Escrow.com Standard](https://www.escrow.com/fee-calculator) lists 2.6% with a $50 minimum for USD transactions up to $5,000. That is $123.50 at the benchmark. The $104.50 difference compares base fees only. The services and protections differ. Payment processing, network charges, conversion, brokerage and dispute costs can change the total.
 
@@ -104,7 +106,7 @@ Two $19 releases cover the three hosting lines. With all 30 openings, 60 checks 
 ## How we decide whether to continue
 
 1. **Days 1 to 7.** Run the reliability check. Approach independent domain brokers whose clients already use stablecoins. Show the confirmed checkout, ask about recent deal sizes and invite three brokers to test. Count refusals and record what prevented adoption.
-2. **Days 8 to 24.** Each broker rehearses eight approvals, one refund and one dispute with fictional terms and test tokens. Use an ordinary deal for a dispute requiring private evidence. The signed test KYC file has no viewing keys. Verify every payout and deposit against the transaction. Record support minutes, proof retries and failures. Stop on a mismatch.
+2. **Days 8 to 24.** Each broker rehearses eight approvals, one refund and one dispute with fictional terms and test tokens. Try private evidence on both ordinary deals and signed KYC checkouts. Before funding, confirm the issuer has the arbitration record or the original Midnight contract. Verify every payout and deposit against the transaction. Record support minutes, proof retries and failures. Stop on a mismatch.
 3. **Days 25 to 30.** Show each broker the 0.40% fee at their own deal size. Repeat on Preprod only if at least two want another trial at that price, all 24 ordinary sales close, all six exceptions reconcile, no payout errors occur and support stays within ten hours. Otherwise address the specific failure and retest.
 
 Before accepting real funds, obtain quotes for legal and compliance operations, independent audits, production proving and DUST, key custody, dispute resolution, monitoring, engineering, sales and taxes. Include up-front work and ongoing expenses separately. If recurring costs exceed the remaining $126.40 at this volume, the price or target market must change. A positive remainder alone cannot justify a launch.

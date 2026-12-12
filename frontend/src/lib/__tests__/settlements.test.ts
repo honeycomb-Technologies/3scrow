@@ -43,6 +43,12 @@ function fixture(hash = mutualHash) {
 }
 
 describe("Confirmed Preprod settlements", () => {
+  it("refuses to label a different spent escrow as the featured dispute", async () => {
+    const [hash] = [...featured].find(([, item]) => item.dispute)!;
+    const { sync } = fixture(hash);
+    expect((await sync()).receipts).toEqual([]);
+  });
+
   it("rejects a featured KYC release with an unrelated deal, missing gate or different terms", async () => {
     const [release, entry] = [...featured].find(([, item]) => item.checkout?.midnightTermsHash)!;
     const { dealId, midnightTermsHash } = entry.checkout!;
@@ -68,6 +74,8 @@ describe("Confirmed Preprod settlements", () => {
     expect(incomplete).toBe(true);
     expect(receipts).toEqual([{
       hash, dealId: deal.dealId, total: 200000000n, symbol: "tUSDCx", deposit: 5000000n,
+      inspectionPeriodMs: deal.inspectionPeriodMs, holdbackDurationMs: deal.holdbackDurationMs,
+      requireMidnightKyc: deal.requireMidnightKyc,
       payments: [
         { role: "Buyer", amount: 100000000n },
         { role: "Seller", amount: 99600000n },

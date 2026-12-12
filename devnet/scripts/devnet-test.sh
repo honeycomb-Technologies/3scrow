@@ -97,8 +97,7 @@ teardown() {
   status=${1:-$?}
   trap - EXIT INT TERM # run once, even when a signal's exit re-fires EXIT
   if [ "$status" -ne 0 ]; then
-    echo "Recent devnet log:"
-    tail -n 80 "$LOG" 2>/dev/null || true
+    echo "See $LOG locally for devnet diagnostics. It includes disposable wallet keys."
   fi
   echo "Tearing down the ephemeral devnet ..."
   stop_devnet
@@ -109,6 +108,8 @@ trap 'teardown 130' INT
 trap 'teardown 143' TERM
 
 echo "Starting ephemeral Yaci devnet (logs: $LOG) ..."
+(umask 077 && : >"$LOG")
+chmod 600 "$LOG"
 # Start the devnet in its own process group (its PGID is its PID), so
 # stop_devnet can stop all of it at once. `setsid` does this on Linux; job
 # control does it elsewhere (macOS), but dash turns job control off when

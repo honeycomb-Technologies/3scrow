@@ -4,5 +4,8 @@ export * from "./arbiter-panel.js";
 export * from "./vesting-holdback.js";
 export * from "./midnight-gate.js";
 export * from "./kyc-checkout.js";
+export * from "./dispute-evidence.js";
+export * from "./dispute-ruling.js";
+export * from "./arbitration-record.js";
 export * from "./stablecoin-faucet.js";
 export * from "./escrow.js";

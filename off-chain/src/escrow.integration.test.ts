@@ -10,11 +10,13 @@ import {
   YaciProvider,
 } from "@meshsdk/core";
 import {
+  blake2b256Hex,
   buildKycMerkleTree,
   computePartyCommitment,
   deriveDeterministicAttestorKeyPairs,
   generateViewingKey,
   MidnightPrivacyEngine,
+  utf8ToBytes,
 } from "3scrow-midnight";
 import { describe, expect, it } from "vitest";
 
@@ -28,6 +30,8 @@ import {
   mintSmartWallet,
   registerMultisigArbiter,
 } from "./arbiter-panel.js";
+import { openDisputeEvidence, sealDisputeEvidence } from "./dispute-evidence.js";
+import { disputeVerdictHash, encodeDisputeRuling, verifyDisputeRuling } from "./dispute-ruling.js";
 import {
   deployReferenceScript,
   deriveEscrowScripts,
@@ -65,6 +69,7 @@ import {
   decodePayoutTag,
   DEFAULT_ESCROW_MIN_ADA,
   type EscrowConfig,
+  type EscrowDeployment,
   hasBundledBlueprint,
   type ParsedEscrowUtxo,
   type PayoutRoleTag,
@@ -139,7 +144,7 @@ async function createFundedWallet(
 
 (canRun ? describe : describe.skip)("3scrow v0.2.0 Plutus V3 E2E on Yaci DevKit", () => {
   it(
-    "executes spendable Fee Collector + SmartWallet sweep, 2-of-2 multisig_arbiter withdraw-0, Depth-4 Merkle KYC, Vesting Holdback, Settings freeze isolation, and both arbiter timeout outcomes",
+    "executes spendable Fee Collector + SmartWallet sweep, 2-of-2 multisig_arbiter withdraw-0, Depth-4 Merkle KYC, Vesting Holdback, portable evidence and ruling, Settings freeze isolation, and both arbiter timeout outcomes",
     async () => {
       const provider = new YaciProvider(indexerUrl, adminUrl);
       const network = await resolveNetwork(
@@ -825,7 +830,39 @@ async function createFundedWallet(
         [ROLE_TREASURY]: disputeSplit.protocolFee,
       });
 
-      async function openDispute(delivered: boolean) {
+      const rulingEngine = new MidnightPrivacyEngine({
+        executeCompiledContract: true, allowFallbackToLocalSim: false,
+        networkId: gateInfo.params.networkId, attestorKeyPairs: attestors, threshold: gateInfo.params.threshold,
+      });
+      async function prepareKycDispute() {
+        const { utxos } = await seedBuilder.readPayer(buyer.wallet);
+        const seedUtxo = toMeshUtxo(
+          utxos.find(u => Object.keys(u.value).every(k => k === "lovelace")) ?? utxos[0]!,
+        );
+        const dealId = computeDealId(seedUtxo.input.txHash, seedUtxo.input.outputIndex);
+        const terms = await rulingEngine.commitDealTerms({
+          dealId, buyerCommitHex, sellerCommitHex, arbiterCommitHex, viewingKeys,
+          terms: {
+            dealId, title: "Design handover", description: "Transfer brand files", ndaText: "",
+            governingLaw: "", createdAtIso: new Date(now).toISOString(),
+            milestones: [{
+              index: 0, title: "Handover", deliverables: "Four exports",
+              acceptanceCriteria: "All four open", amountBaseUnits: "1000000000",
+            }],
+          },
+        });
+        const proof = await rulingEngine.proveCompliance({
+          dealId, role: "buyer", issuerRootHex: kycTree.issuerRootHex, credential: kycTree.buildCredential(0),
+        });
+        expect(proof.attestation.proofStatus).toBe("compact-runtime-verified");
+        return { seedUtxo, termsHash: terms.termsCommitmentHex, attestation: proof.attestation };
+      }
+
+      async function openDispute(
+        delivered: boolean,
+        raisedBy: "buyer" | "seller" = "buyer",
+        kyc?: Awaited<ReturnType<typeof prepareKycDispute>>,
+      ) {
         const created = await buyerEscrow.createDeal({
           buyerAddress: buyer.address,
           sellerAddress: seller.address,
@@ -834,7 +871,9 @@ async function createFundedWallet(
           stablecoin,
           milestones: [{ amount: 1_000_000_000n, specHash: spec1, deadline: now + 600_000 }],
           inspectionPeriodMs: 5_000,
-          termsHash: (delivered ? "bb" : "cc").repeat(32),
+          requireMidnightKyc: !!kyc,
+          seedUtxo: kyc?.seedUtxo,
+          termsHash: kyc?.termsHash ?? (delivered ? "bb" : "cc").repeat(32),
         });
 
         async function submitAndRead(built: BuiltTx): Promise<ParsedEscrowUtxo> {
@@ -846,26 +885,106 @@ async function createFundedWallet(
         }
 
         const draft = await submitAndRead(created.built);
-        const funding = await buyerEscrow.fundEscrow(draft);
+        const funding = await buyerEscrow.fundEscrow(draft, { midnightAttestation: kyc?.attestation });
         let current = await submitAndRead(funding.built);
+        expect(current.datum.requireMidnightKyc).toBe(!!kyc);
+        expect(current.remainingStablecoin).toBe(1_000_000_000n);
         if (delivered) {
           const delivery = await sellerEscrow.markDelivered(current, "dd".repeat(32));
           current = await submitAndRead(delivery.built);
         }
-        const dispute = await buyerEscrow.raiseDispute(current, "ee".repeat(32), {
-          raisedBy: "buyer",
+        const client = raisedBy === "buyer" ? buyerEscrow : sellerEscrow;
+        const evidence = {
+          summary: delivered ? "Delivery incomplete" : "Delivery delayed",
+          narrative: delivered ? "Three of four files open." : "The seller has asked to delay delivery.",
+        };
+        const { fileText, code, evidenceRoot } = await sealDisputeEvidence(current, raisedBy, evidence);
+        const fresh = await client.getDeal(created.dealId);
+        if (!fresh) throw new Error("Missing funded escrow");
+        const saved = await openDisputeEvidence(fresh, fileText, code);
+        expect(saved.evidenceRoot).toBe(evidenceRoot);
+        expect(saved.evidence.submittedBy).toBe(raisedBy);
+        const dispute = await client.raiseDispute(fresh, saved.evidenceRoot, {
+          raisedBy,
           ttlMs: 30_000,
         });
         const deal = await submitAndRead(dispute.built);
         const { status, disputeTimeoutMs } = deal.datum;
         if (status.kind !== "Disputed") throw new Error(`Expected dispute for ${created.dealId}`);
         expect(status.wasDelivered).toBe(delivered);
+        expect(status.raisedByBuyer).toBe(raisedBy === "buyer");
+        expect(status.evidenceRoot).toBe(evidenceRoot);
+        expect(deal.remainingStablecoin).toBe(current.remainingStablecoin);
+        expect(deal.lovelace).toBe(current.lovelace);
+        const opened = await openDisputeEvidence(deal, fileText, code);
+        expect(opened.evidence).toMatchObject({ ...evidence, submittedBy: raisedBy, dealId: created.dealId });
         expect(disputeTimeoutMs).toBe(initialConfig.disputeTimeoutMs);
-        return { deal, eligibleAt: status.disputedAt + disputeTimeoutMs };
+        return { deal, evidenceRoot: opened.evidenceRoot, eligibleAt: status.disputedAt + disputeTimeoutMs };
       }
 
       const undelivered = await openDispute(false);
       const delivered = await openDispute(true);
+
+      const deployment: EscrowDeployment = {
+        network: "devnet", networkId: 0, deployedAtIso: new Date(now).toISOString(),
+        settings: { ...settingsLaunch.deployment, ...settingsLaunch.ref },
+        escrowVault: { ...escrowScripts, referenceScriptUtxo: escrowRefScript },
+        midnightGate: {
+          ...gateInfo.params, attestorPks: [...gateInfo.params.attestorPks], scriptHash: gateInfo.scriptHash,
+          rewardAddress: gateInfo.rewardAddress, registered: true, referenceScriptUtxo: gateRefScript,
+        },
+        multisigArbiter: { ...multisigArbiter, registered: true, referenceScriptUtxo: arbiterRefUtxo.input },
+        vesting: vestingInfo, treasuryWallet: treasuryMint.deployment, feeCollectorAddress: feeCollector.address,
+        refScriptHolderAddress: refHolder.address, txHashes: {},
+        stablecoins: { officialUsdcx: OFFICIAL_PREPROD_USDCX, testUsdcx: stablecoin },
+      };
+      const portable = await openDispute(true, "seller", await prepareKycDispute());
+      const portableId = portable.deal.datum.dealId;
+      const buyerBps = 2500, sellerBps = 7500;
+      const rationale = "Three of the four exports were usable.";
+      const rationaleDigest = blake2b256Hex(utf8ToBytes(rationale));
+      const verdictHashHex = disputeVerdictHash(portable.deal, deployment, buyerBps, sellerBps, rationaleDigest);
+      const decision = await rulingEngine.commitVerdict({
+        dealId: portableId, buyerBps, sellerBps, arbiterSecretHex: arbiterSecret, verdictHashHex,
+        ruling: {
+          dealId: portableId, buyerBps, sellerBps, rationale, evidenceRootHex: portable.evidenceRoot,
+          ruledAtIso: new Date().toISOString(),
+        },
+      });
+      expect(decision.attestation.proofStatus).toBe("compact-runtime-verified");
+      const file = encodeDisputeRuling(
+        portable.deal, deployment, buyerBps, sellerBps, rationaleDigest, decision.attestation,
+      );
+      expect(file).not.toContain(rationale);
+      expect(() => verifyDisputeRuling(delivered.deal, deployment, file)).toThrow();
+      const liveCase = await arbiter1Escrow.getDeal(portableId);
+      if (!liveCase) throw new Error("Missing disputed escrow");
+      const approved = verifyDisputeRuling(liveCase, deployment, file);
+      expect(approved).toMatchObject({ buyerBps, sellerBps, verdictHash: verdictHashHex });
+      const close = await arbiter1Escrow.resolveDispute(liveCase, {
+        ...approved,
+        arbiterAuthorizer: arbiterAuth,
+        coSigners: [arbiter1.wallet, arbiter2.wallet],
+      });
+      const balances = () => Promise.all([buyer, seller, broker, feeCollector].map(async ({ address }) => {
+        const utxos = await provider.fetchAddressUTxOs(address);
+        return utxos.reduce((sum, u) =>
+          sum + BigInt(u.output.amount.find(a => a.unit === stableUnit)?.quantity ?? "0"), 0n);
+      }));
+      const before = await balances();
+      await close.submit();
+      const closeHash = await waitForTx(provider, close, arbiter1.address);
+      const payouts = await provider.fetchUTxOs(closeHash);
+      expect(await buyerEscrow.getDeal(portableId)).toBeUndefined();
+      expect(payouts.flatMap(u => u.output.amount.map(a => a.unit))).not.toContain(escrowScripts.policyId + portableId);
+      const expected = {
+        [ROLE_BUYER]: 249_000_000n, [ROLE_SELLER]: 739_530_000n,
+        [ROLE_BROKER]: 7_470_000n, [ROLE_TREASURY]: 4_000_000n,
+      };
+      expectTerminalPayouts(portableId, payouts, expected);
+      const changes = (await balances()).map((amount, i) => amount - before[i]!);
+      expect(changes).toEqual([expected[ROLE_BUYER], expected[ROLE_SELLER], expected[ROLE_BROKER], expected[ROLE_TREASURY]]);
+      expect(changes.reduce((total, amount) => total + amount, 0n)).toBe(liveCase.remainingStablecoin);
 
       const created3 = await buyerEscrow.createDeal({
         buyerAddress: buyer.address,

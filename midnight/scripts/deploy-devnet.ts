@@ -12,6 +12,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { ContractState } from "@midnight-ntwrk/compact-runtime";
 import {
   deployContract,
+  findDeployedContract,
   type Ledger9CircuitId,
   type Ledger9ContractProviders,
 } from "@midnightntwrk/midnight-js-contracts";
@@ -57,6 +58,7 @@ import {
   parseFixedHex,
   randomHex,
 } from "../dist/index.js";
+import { assertVerdictLedger, lastVerdictTransaction, type VerdictRequest } from "./verdict-proof.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -173,18 +175,25 @@ async function assertEndpointReachable(label: string, url: string): Promise<stri
 interface CheckoutRequest {
   dealId: string;
   termsDigestHex: string;
+  arbiterSecretHex?: string;
 }
 
-export async function runDevnet(checkout?: CheckoutRequest) {
+export async function runDevnet(request?: CheckoutRequest | VerdictRequest) {
   const endpoints = [PROOF_SERVER_URL, INDEXER_HTTP_URL, INDEXER_WS_URL, NODE_WS_URL];
-  if (checkout && (
+  if (request && (
     NETWORK_ID !== "undeployed" ||
-    endpoints.some((url) => new URL(url).hostname !== "127.0.0.1")
+    endpoints.some((url, i) => {
+      const endpoint = new URL(url);
+      return endpoint.hostname !== "127.0.0.1" || endpoint.protocol !== (i < 2 ? "http:" : "ws:") ||
+        endpoint.username || endpoint.password;
+    })
   )) {
-    throw new Error("Checkout proofs require the local Midnight standalone devnet.");
+    throw new Error("Private proofs require the local Midnight standalone devnet.");
   }
-  const proverKeyPath = path.join(ARTIFACT_DIR, "keys", "proveCompliance.prover");
-  if (!existsSync(proverKeyPath)) {
+  const required = request && "verdictHash" in request
+    ? ("termsWitness" in request ? ["commitDealTerms", "commitVerdict"] : ["commitVerdict"])
+    : ["commitDealTerms", "proveCompliance"];
+  if (required.some(circuit => !existsSync(path.join(ARTIFACT_DIR, "keys", circuit + ".prover")))) {
     throw new Error(
       `Missing Halo2 prover keys in ${ARTIFACT_DIR}/keys. Run 'just -f midnight/Justfile build-zk' first.`,
     );
@@ -236,7 +245,7 @@ export async function runDevnet(checkout?: CheckoutRequest) {
   });
   try {
     await facade.start(seeds);
-    return await prove(facade, keystore, publicDataProvider, proofVersion, checkout);
+    return await prove(facade, keystore, publicDataProvider, proofVersion, request);
   } finally {
     await Promise.all([publicDataProvider.dispose(), facade.stop()]);
   }
@@ -247,7 +256,7 @@ async function prove(
   keystore: UnshieldedKeystore,
   publicDataProvider: IndexerPublicDataProvider,
   proofVersion: string,
-  checkout?: CheckoutRequest,
+  request?: CheckoutRequest | VerdictRequest,
 ) {
   const synced = await facade.waitForSyncedState();
   const coinPubKey = synced.shielded.coinPublicKey.toHexString();
@@ -313,12 +322,81 @@ async function prove(
     },
   };
 
-  console.log("[4/5] Deploying escrow_privacy.compact to Midnight devnet...");
-  const deployed = await deployContract<EscrowContract>(providers, {
+  const binding = {
     compiledContract,
     privateStateId: "escrow-privacy-devnet",
     initialPrivateState: createInitialPrivateState(),
-  });
+  };
+
+  if (request && "verdictHash" in request) {
+    const { dealId, termsHash, buyerBps, sellerBps, verdictHash, arbiterSecretHex } = request;
+    const id = parseFixedHex(dealId, 32, "dealId");
+    const readLedger = async (address: string, blockHash?: string) => {
+      const state = await publicDataProvider.queryContractState(address,
+        blockHash ? { type: "blockHash", blockHash } : undefined,
+      );
+      if (!state) throw new Error("Missing local Midnight contract.");
+      return contractModule.ledger(state.contractState.deserialize({ v9: ContractState }).data);
+    };
+
+    console.log("[4/5] Checking the original terms and arbiter commitment...");
+    const midnightCommitmentHex = computeCompactVerdictCommitment(
+      dealId, buyerBps, sellerBps, verdictHash, arbiterSecretHex,
+    );
+    const verdict = { dealId, termsHash, buyerBps, sellerBps, verdictHash, midnightCommitmentHex };
+    if ("contractAddress" in request) {
+      const { contractAddress } = request;
+      const latest = await readLedger(contractAddress);
+      if (latest.disputeVerdicts.member(id)) {
+        assertVerdictLedger(request, latest, midnightCommitmentHex);
+        const prior = await lastVerdictTransaction(INDEXER_HTTP_URL, contractAddress);
+        const tx = await publicDataProvider.watchForTxData(prior.id, { maxWaitMs: 15_000 });
+        if (tx.status !== SucceedEntirely || !tx.identifiers.includes(prior.id) || tx.blockHash !== prior.blockHash) {
+          throw new Error("Unconfirmed verdict transaction.");
+        }
+        assertVerdictLedger(request, await readLedger(contractAddress, tx.blockHash), midnightCommitmentHex);
+        return { ...verdict, contractAddress, verdictTxId: prior.id };
+      }
+      assertVerdictLedger(request, latest);
+    }
+    const connect = async () => {
+      if ("contractAddress" in request) {
+        return findDeployedContract<EscrowContract>(providers, { ...binding, contractAddress: request.contractAddress });
+      }
+      const w = request.termsWitness;
+      if (computeCompactDealTermsCommitment(dealId, w.termsDigestHex, w.termsSecretHex) !== termsHash ||
+          computePartyCommitment(arbiterSecretHex) !== w.arbiterCommitHex) {
+        throw new Error("The original terms or arbiter witness does not match.");
+      }
+      const fresh = await deployContract<EscrowContract>(providers, binding);
+      const receipt = fresh.deployTxData.public;
+      if (receipt.status !== SucceedEntirely) throw new Error("Midnight deployment failed.");
+      activePrivateState.termsSecret = parseFixedHex(w.termsSecretHex, 32, "termsSecret");
+      const terms = await fresh.callTx.commitDealTerms(
+        id, parseFixedHex(w.termsDigestHex, 32, "termsDigest"),
+        parseFixedHex(w.buyerCommitHex, 32, "buyerCommit"),
+        parseFixedHex(w.sellerCommitHex, 32, "sellerCommit"),
+        parseFixedHex(w.arbiterCommitHex, 32, "arbiterCommit"),
+      );
+      if (terms.public.status !== SucceedEntirely) throw new Error("Midnight terms failed.");
+      assertVerdictLedger(request, await readLedger(receipt.contractAddress, terms.public.blockHash));
+      return fresh;
+    };
+    const contract = await connect();
+    const contractAddress = contract.deployTxData.public.contractAddress;
+    console.log("[5/5] Proving the verdict and confirming its ledger commitment...");
+    activePrivateState.arbiterSecret = parseFixedHex(arbiterSecretHex, 32, "arbiterSecret");
+    const tx = await contract.callTx.commitVerdict(
+      id, BigInt(buyerBps), BigInt(sellerBps), parseFixedHex(verdictHash, 32, "verdictHash"),
+    );
+    if (tx.public.status !== SucceedEntirely) throw new Error("Midnight verdict failed.");
+    assertVerdictLedger(request, await readLedger(contractAddress, tx.public.blockHash), midnightCommitmentHex);
+    return { ...verdict, contractAddress, verdictTxId: tx.public.txId };
+  }
+
+  const checkout = request;
+  console.log("[4/5] Deploying escrow_privacy.compact to Midnight devnet...");
+  const deployed = await deployContract<EscrowContract>(providers, binding);
   const contractAddress: string = deployed.deployTxData.public.contractAddress;
   const deployTxId: string = deployed.deployTxData.public.txId;
   console.log(`  Contract deployed: ${contractAddress}`);
@@ -332,7 +410,7 @@ async function prove(
   const dealId = parseFixedHex(dealIdHex, 32, "dealId");
   const buyerSecret = randomHex(32);
   const sellerSecret = randomHex(32);
-  const arbiterSecret = randomHex(32);
+  const arbiterSecret = checkout?.arbiterSecretHex ?? randomHex(32);
   const termsSecret = randomHex(32);
   const buyerCommit = parseFixedHex(computePartyCommitment(buyerSecret), 32, "buyerCommit");
   const sellerCommit = parseFixedHex(computePartyCommitment(sellerSecret), 32, "sellerCommit");
@@ -402,6 +480,7 @@ async function prove(
     if (
       ledger.dealCompliance.lookup(dealId) !== 3n ||
       bytesToHex(ledger.dealTerms.lookup(dealId)) !== termsHash ||
+      bytesToHex(ledger.dealParties.lookup(dealId).arbiterCommit) !== computePartyCommitment(arbiterSecret) ||
       !ledger.kycNullifiers.lookup(parseFixedHex(buyerNullifier, 32, "buyerNullifier")) ||
       !ledger.kycNullifiers.lookup(parseFixedHex(sellerNullifier, 32, "sellerNullifier"))
     ) {

@@ -116,6 +116,18 @@ try {
       await visible("1,000.00 tUSDCx");
       await visible("Seller 12.45");
       await visible("Vesting 195.20");
+      const release = page.getByRole("article", { name: "Final release with vesting" });
+      await release.getByText("Payment breakdown").click();
+      await release.getByText("976.00 tUSDCx", { exact: true }).waitFor();
+      await release.getByText("Seller vesting over 7 days", { exact: true }).waitFor();
+      await release.getByText("1 hr inspection window · Midnight KYC", { exact: true }).waitFor();
+      assert.equal(await release.getByRole("link", { name: "Signed KYC record" }).count(), 0);
+      await release.getByText("Payment breakdown").click();
+      const dispute = page.getByRole("article", { name: "Dispute settlement" });
+      for (const amount of ["400.00 tUSDCx", "Buyer 99.60", "Seller 292.824", "Broker 5.976", "Protocol 1.60"]) {
+        await dispute.getByText(amount, { exact: true }).waitFor();
+      }
+      assert.match(await dispute.getByRole("link", { name: "Dispute opened" }).getAttribute("href"), /92975bcfa1/);
       assert.ok(queries > 0);
       console.log("Initial dashboard API requests at", width, "px =", queries);
       assert.match(await page.getByRole("link", { name: "View vault" }).getAttribute("href"),

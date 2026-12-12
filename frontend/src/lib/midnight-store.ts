@@ -22,7 +22,7 @@ import {
   verifyKycMerkleProof,
   verifyMidnightAttestation,
 } from "3scrow-midnight";
-import type { Credential, EscrowDeployment } from "3scrow-off-chain";
+import { sealArbitrationRecord, type Credential, type EscrowDeployment, type ParsedEscrowUtxo } from "3scrow-off-chain";
 
 import type {
   AppMode,
@@ -380,6 +380,20 @@ export async function openDealVault(engine: MidnightPrivacyEngine, deal: Privacy
     throw new Error("Cannot verify this deal's terms. Older browser records may lack the original secret.");
   }
   return vault;
+}
+
+export async function prepareArbitrationRecord(
+  engine: MidnightPrivacyEngine, deal: PrivacyDeal, input: ParsedEscrowUtxo,
+) {
+  const vault = await openDealVault(engine, deal);
+  return sealArbitrationRecord(input, {
+    arbiterSecretHex: vault.partySecrets.arbiterSecretHex,
+    termsWitness: {
+      ...vault.partyCommitments,
+      termsDigestHex: vault.bundle.termsHashHex,
+      termsSecretHex: termsSecret(vault.partySecrets),
+    },
+  });
 }
 
 export async function getKycAttestation(
