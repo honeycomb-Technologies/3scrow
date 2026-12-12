@@ -66,21 +66,30 @@ export default {
       const contentType = request.headers.get("content-type");
       if (contentType) forwardHeaders.set("content-type", contentType);
 
-      const upstreamRes = await fetch(upstreamUrl, {
-        method: request.method,
-        headers: forwardHeaders,
-        body: isPost ? request.body : undefined,
-        redirect: "error",
-      });
+      let upstreamRes: Response;
+      try {
+        upstreamRes = await fetch(upstreamUrl, {
+          method: request.method,
+          headers: forwardHeaders,
+          body: isPost ? request.body : undefined,
+          redirect: "manual",
+        });
+      } catch {
+        return jsonError(502, "Could not reach the Preprod provider");
+      }
+      if (upstreamRes.status >= 300 && upstreamRes.status < 400 && upstreamRes.status !== 304) {
+        return jsonError(502, "Unexpected redirect from Preprod provider");
+      }
 
-      if (!upstreamRes.ok && upstreamRes.status >= 500) {
+      if (upstreamRes.status >= 500) {
         console.error(
           JSON.stringify({
             event: "preprod_proxy_upstream_error",
             status: upstreamRes.status,
-            path: restPath,
+            provider: koios ? "koios" : "demeter",
           }),
         );
+        return jsonError(upstreamRes.status, "Preprod provider temporarily unavailable");
       }
 
       const responseHeaders = new Headers();

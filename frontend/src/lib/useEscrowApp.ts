@@ -140,6 +140,7 @@ export interface UseEscrowAppReturn {
   readonly resetRuntimeSettings: () => void;
   readonly deploymentState: DeploymentLoadState;
   readonly protocolConfig: EscrowConfig | null;
+  readonly providerSynced: boolean;
   readonly midnightDiagnostics: MidnightLiveDiagnostics | null;
   readonly refreshMidnightDiagnostics: () => Promise<void>;
   readonly detectedWallets: readonly DetectedWallet[];
@@ -226,7 +227,10 @@ export function useEscrowApp(): UseEscrowAppReturn {
     status: "disconnected",
   });
 
-  const [liveConfig, setLiveConfig] = useState<EscrowConfig | null>(null);
+  const [liveConfig, setLiveConfig] = useState<{
+    provider: RuntimeSettings["cardano"];
+    config: EscrowConfig;
+  } | null>(null);
   const [liveDeals, setLiveDeals] = useState<UnifiedDeal[]>([]);
   const [checkouts] = useState(createCheckoutStore);
   const [liveHoldbacks, setLiveHoldbacks] = useState<UnifiedVestingHoldback[]>([]);
@@ -324,6 +328,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
   const updateRuntimeSettings = useCallback(
     (next: RuntimeSettings) => {
       saveRuntimeSettings(next);
+      setChainError(null);
       setRuntimeSettings(next);
       setHasCustomProviderOverride(true);
       pushActivity({
@@ -339,6 +344,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
   const resetRuntimeSettings = useCallback(() => {
     clearRuntimeSettings();
     const envSettings = loadRuntimeSettingsFromEnv(import.meta.env);
+    setChainError(null);
     setRuntimeSettings(envSettings);
     setHasCustomProviderOverride(false);
     pushActivity({
@@ -587,7 +593,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
       }
       if (generation !== refreshGeneration.current) return;
       setChainError(null);
-      setLiveConfig(config);
+      setLiveConfig({ provider: runtimeSettings.cardano, config });
       const currentVaults = privateVaultsRef.current;
       const mappedDeals: UnifiedDeal[] = parsedDeals.map((parsed) => ({
         dealId: parsed.datum.dealId,
@@ -697,7 +703,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
     }
   }, [pendingTx, confirmationSlow, gate, refreshLiveState]);
 
-  const protocolConfig = liveConfig;
+  const protocolConfig = liveConfig?.config ?? null;
   const deals = liveDeals;
   const holdbacks = liveHoldbacks;
 
@@ -1867,6 +1873,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
     resetRuntimeSettings,
     deploymentState,
     protocolConfig,
+    providerSynced: liveConfig?.provider === runtimeSettings.cardano && !chainError,
     midnightDiagnostics,
     refreshMidnightDiagnostics,
     detectedWallets,

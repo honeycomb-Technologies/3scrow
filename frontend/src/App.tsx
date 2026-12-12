@@ -56,14 +56,14 @@ export function App() {
         walletState={app.walletState}
         onConnectWallet={app.connectWallet}
         onDisconnectWallet={app.disconnectWallet}
-        disputedDealCount={app.chainError ? 0 : disputedDealCount}
+        disputedDealCount={app.providerSynced ? disputedDealCount : 0}
       />
 
       <FaucetBar
         walletState={app.walletState}
         activeBalances={app.activeBalances}
         deploymentState={app.deploymentState}
-        protocolConfig={app.chainError ? null : app.protocolConfig}
+        protocolConfig={app.providerSynced ? app.protocolConfig : null}
         busyAction={app.busyAction}
         isLoadingChain={app.isLoadingChain}
         onMintFaucet={app.mintFaucet}
@@ -90,7 +90,7 @@ export function App() {
         </div>
       )}
       <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-8 sm:px-8 sm:py-11">
-        {app.deploymentState.status !== "loaded" || !app.protocolConfig || app.chainError ? (
+        {!app.providerSynced && (
           <section className="space-y-3">
             <h1 className="text-3xl font-medium tracking-tight">Cardano Preprod</h1>
             {app.deploymentState.status !== "loaded" ? (
@@ -105,7 +105,22 @@ export function App() {
               <p role="status" className="text-sm text-zinc-600">Loading Preprod deals…</p>
             )}
           </section>
-        ) : app.activeTab === "dashboard" ? (
+        )}
+        {app.deploymentState.status !== "loaded" || !app.protocolConfig ? null : app.activeTab === "create" ? (
+          <div hidden={!app.providerSynced}>
+            <CreateDealFlow
+              kycAvailable={app.protocolConfig.midnightGate.kind === "script" && app.protocolConfig.midnightGate.hash === attestorGate}
+              activeAddress={app.activeAddress}
+              deals={app.deals}
+              protocolConfig={app.protocolConfig}
+              busyAction={app.busyAction}
+              onSubmitDeal={app.createDeal}
+              onImportCheckout={app.importKycCheckout}
+              onCreateCheckout={app.createKycDeal}
+              onOpenDeals={() => app.setActiveTab("dashboard")}
+            />
+          </div>
+        ) : !app.providerSynced ? null : app.activeTab === "dashboard" ? (
           <>
             <DealDashboard
               attestorGate={attestorGate}
@@ -143,18 +158,6 @@ export function App() {
             <Settlements config={app.runtimeSettings.cardano} defaults={app.deploymentState.defaults}
               vault={app.deploymentState.deployment.escrowVault} refreshKey={app.syncVersion} />
           </>
-        ) : app.activeTab === "create" ? (
-          <CreateDealFlow
-            kycAvailable={app.protocolConfig.midnightGate.kind === "script" && app.protocolConfig.midnightGate.hash === attestorGate}
-            activeAddress={app.activeAddress}
-            deals={app.deals}
-            protocolConfig={app.protocolConfig}
-            busyAction={app.busyAction}
-            onSubmitDeal={app.createDeal}
-            onImportCheckout={app.importKycCheckout}
-            onCreateCheckout={app.createKycDeal}
-            onOpenDeals={() => app.setActiveTab("dashboard")}
-          />
         ) : app.activeTab === "dispute" ? (
           <DisputeRoom
             attestorGate={attestorGate}

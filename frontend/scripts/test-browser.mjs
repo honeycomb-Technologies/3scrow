@@ -36,9 +36,12 @@ try {
     let awaitingBlock = false;
     let missingReceipt = false;
     let queries = 0;
+    const koiosReads = new Set(["address_info", "address_txs", "block_info", "tx_info", "tx_cbor"]);
     await page.route("**/*", async route => {
       const request = route.request();
-      if (request.method() !== "GET" || !request.url().startsWith(origin)) {
+      const koiosRead = request.method() === "POST" && request.url().startsWith(origin + "api/koios/") &&
+        koiosReads.has(new URL(request.url()).pathname.slice("/api/koios/".length));
+      if (!request.url().startsWith(origin) || (request.method() !== "GET" && !koiosRead)) {
         errors.push("Unexpected browser request");
         return route.abort();
       }
@@ -52,7 +55,10 @@ try {
       }
       queries++;
       if (published) return route.continue();
-      const response = await page.request.get(publicUrl + request.url().slice(origin.length));
+      const url = publicUrl + request.url().slice(origin.length);
+      const response = koiosRead
+        ? await page.request.post(url, { data: request.postDataJSON(), maxRedirects: 0 })
+        : await page.request.get(url);
       return route.fulfill({ response });
     });
     await page.addInitScript(() => {
@@ -74,6 +80,12 @@ try {
     const button = name => page.getByRole("button", { name, exact: typeof name === "string" });
     const nav = name => page.getByRole("navigation").getByRole("button", { name }).click();
     const visible = text => page.getByText(text, { exact: true }).first().waitFor();
+    const changeProvider = async reset => {
+      await button("Provider settings").first().click();
+      const dialog = page.getByRole("dialog");
+      if (!reset) await dialog.getByRole("button", { name: /^koios$/i }).click();
+      await dialog.getByRole("button", { name: reset ? "Reset settings" : "Save", exact: true }).click();
+    };
     const layout = async name => {
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width, name);
       assert.doesNotMatch(await page.locator("body").innerText(), /sandbox|ApexCloud|CloudCore|Industrial Sensor/i);
@@ -112,6 +124,19 @@ try {
       if (process.env.SCREENSHOT_DIR) {
         await page.screenshot({ path: process.env.SCREENSHOT_DIR + "/preprod-" + width + ".png", fullPage: true });
       }
+      if (width === 1366) {
+        const koiosHistory = page.waitForResponse(r => r.url().startsWith(origin + "api/koios/address_txs") && r.ok());
+        await changeProvider(false);
+        await visible("Loading Preprod deals…");
+        assert.equal(await page.getByText("Escrow overview").count(), 0);
+        assert.equal(await page.getByRole("article", { name: kycTitle }).count(), 0);
+        await koiosHistory;
+        await visible(kycTitle);
+        await visible("Vesting 195.20");
+        await changeProvider(true);
+        await visible("Loading Preprod deals…");
+        await visible(kycTitle);
+      }
       const row = button(/Deal #[0-9a-f]+/).first();
       if (await row.count()) {
         await row.click();
@@ -137,6 +162,16 @@ try {
       assert.doesNotMatch(await page.locator("body").innerText(), /invalid-checkout-data/);
       assert.equal(await page.getByLabel("Deal title").inputValue(), "Unsaved transfer");
       assert.ok(await button("Create deal on Preprod").isDisabled());
+      if (width === 1366) {
+        offline = true;
+        await changeProvider(false);
+        await page.getByText(/Could not load Preprod balances/).waitFor();
+        assert.equal(await page.getByLabel("Deal title").isVisible(), false);
+        offline = false;
+        await changeProvider(true);
+        await page.getByLabel("Deal title").waitFor();
+        assert.equal(await page.getByLabel("Deal title").inputValue(), "Unsaved transfer");
+      }
       await layout("create");
       await nav("Privacy");
       await layout("privacy");
