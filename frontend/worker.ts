@@ -21,7 +21,7 @@ export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
     const url = new URL(request.url);
 
-    if (url.pathname.startsWith(PREPROD_PROXY_PREFIX)) {
+    if (url.pathname === PREPROD_PROXY_PREFIX || url.pathname.startsWith(`${PREPROD_PROXY_PREFIX}/`)) {
       if (request.method === "OPTIONS") {
         return new Response(null, {
           status: 204,
@@ -79,7 +79,7 @@ export default {
         responseHeaders.set("content-type", upstreamContentType);
       }
       const cacheControl =
-        isRead && restPath === "/epochs/latest/parameters"
+        upstreamRes.ok && isRead && restPath === "/epochs/latest/parameters"
           ? "public, max-age=60"
           : "no-store";
       responseHeaders.set("cache-control", cacheControl);

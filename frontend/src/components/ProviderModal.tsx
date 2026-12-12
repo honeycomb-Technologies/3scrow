@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect, useRef } from "react";
 import { RefreshCw, X } from "lucide-react";
 import type { MidnightLiveDiagnostics, MidnightMode } from "3scrow-midnight";
 
@@ -49,6 +49,13 @@ export function ProviderModal(props: ProviderModalProps) {
   );
   const [probing, setProbing] = useState(false);
 
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const node = dialog.current;
+    node?.showModal();
+    return () => node?.close();
+  }, []);
+
   if (!props.open) return null;
 
   const draftCardano =
@@ -85,10 +92,10 @@ export function ProviderModal(props: ProviderModalProps) {
   };
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/30 p-4 backdrop-blur-[2px]"
-      role="dialog"
-      aria-modal="true"
+    <dialog
+      ref={dialog}
+      onCancel={props.onClose}
+      className="m-auto w-[calc(100%-2rem)] max-w-lg backdrop:bg-zinc-950/30"
       aria-label="Provider settings"
     >
       <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto border border-zinc-200 bg-white shadow-lg">
@@ -173,13 +180,13 @@ export function ProviderModal(props: ProviderModalProps) {
             )}
 
             <div className="truncate font-mono text-[11px] text-zinc-400">
-              {previewEndpoint.url}
+              {previewEndpoint.label}
             </div>
           </section>
 
           {/* Midnight Privacy Runtime */}
           <section className="space-y-4 py-5">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <span className="text-xs font-medium text-zinc-900">Midnight privacy engine</span>
               <div className="flex items-center gap-3 text-xs">
                 {(["local-sim", "live"] as const).map((mode) => (
@@ -193,12 +200,16 @@ export function ProviderModal(props: ProviderModalProps) {
                         : "text-zinc-400 hover:text-zinc-800"
                     }`}
                   >
-                    {mode === "local-sim" ? "Local" : "Proof server"}
+                    {mode === "local-sim" ? "Local" : "Diagnostics"}
                   </button>
                 ))}
               </div>
             </div>
 
+            <p className="text-xs leading-relaxed text-zinc-600">
+              The browser checks test credentials locally. Diagnostics checks the connection only.
+              Use test credentials only. Settings are saved in this browser.
+            </p>
             {midnightMode === "live" && (
               <div className="space-y-3">
                 <div className="space-y-1">
@@ -231,7 +242,7 @@ export function ProviderModal(props: ProviderModalProps) {
                     className="inline-flex items-center gap-1.5 text-zinc-600 hover:text-zinc-950"
                   >
                     <RefreshCw className={`h-3 w-3 ${probing ? "animate-spin" : ""}`} />
-                    <span>Check proof server</span>
+                    <span>Check saved endpoint</span>
                   </button>
                   {props.midnightDiagnostics && (
                     <span className="font-mono text-[11px] text-zinc-500">
@@ -246,7 +257,7 @@ export function ProviderModal(props: ProviderModalProps) {
 
             <div className="space-y-1">
               <div className="flex items-center justify-between">
-                <label className="block text-xs text-zinc-600">Attestor seed (dev / demo)</label>
+                <label className="block text-xs text-zinc-600">Preprod attestor seed</label>
                 {props.expectedAttestorPks && props.expectedAttestorPks.length > 0 && (
                   <span
                     className={`font-mono text-[11px] ${
@@ -281,7 +292,7 @@ export function ProviderModal(props: ProviderModalProps) {
               }}
               className="text-xs text-zinc-500 transition hover:text-zinc-950"
             >
-              Reset to env defaults
+              Reset settings
             </button>
           ) : (
             <span />
@@ -305,6 +316,6 @@ export function ProviderModal(props: ProviderModalProps) {
           </div>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }

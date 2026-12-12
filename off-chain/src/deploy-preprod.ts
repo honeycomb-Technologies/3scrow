@@ -47,6 +47,7 @@ import {
   type EscrowDeployment,
   hasBundledBlueprint,
   normalizeHex,
+  type SeedUtxo,
   type SmartWalletDeploymentRecord,
 } from "./types.js";
 import { getVestingScriptInfo } from "./vesting-holdback.js";
@@ -273,11 +274,26 @@ export async function deployPreprod(
 
   const networkLabel: DeployNetworkLabel =
     env.provider.kind === "yaci" ? "devnet" : env.network;
+  if (
+    env.networkId !== 0 ||
+    (networkLabel !== "preprod" && networkLabel !== "devnet") ||
+    ("network" in env.provider && env.provider.network !== "preprod") ||
+    (env.provider.kind === "blockfrost" &&
+      !env.provider.url &&
+      !env.provider.projectId.startsWith("preprod"))
+  ) {
+    throw new Error("deploy-preprod requires a Cardano Preprod provider or local Yaci devnet");
+  }
   const deploymentPath =
     options.deploymentPath ??
     (networkLabel === "preprod"
       ? DEFAULT_DEPLOYMENT_PATH
       : `deployments/${networkLabel}.json`);
+
+  const existing = loadEscrowDeployment(deploymentPath);
+  if (existing && (existing.network !== networkLabel || existing.networkId !== env.networkId)) {
+    throw new Error(`Deployment manifest does not match ${networkLabel}`);
+  }
 
   const { wallet, provider } = await createWalletFromEnv(env, 0);
   const network = await resolveNetwork(env, provider);
@@ -287,11 +303,73 @@ export async function deployPreprod(
     throw new Error("Deployer wallet must use a payment key address");
   }
 
+  // Derive a separate spendable key address (HD accountIndex 1) for CIP-33 reference scripts
+  // so reference UTxOs remain recoverable by the deployer mnemonic without entering account 0's coin pool.
+  const refHolderAddress =
+    options.refScriptHolderAddress ??
+    env.refScriptHolderAddress ??
+    existing?.refScriptHolderAddress ??
+    (await (await createWalletFromEnv(env, 1, provider)).wallet.getChangeAddress());
+
+  let settingsRecord = existing?.settings;
+  const settingsLive = settingsRecord && await findSettingsUtxo(provider, settingsRecord);
+
+  let escrowScripts = settingsRecord
+    ? deriveEscrowScripts(settingsRecord, env.networkId)
+    : null;
+  let midnightGateInfo =
+    escrowScripts && existing?.midnightGate
+      ? deriveMidnightGate({
+          attestorPks: existing.midnightGate.attestorPks,
+          threshold: existing.midnightGate.threshold,
+          networkId: env.networkId,
+          escrowScriptHash: escrowScripts.scriptHash,
+        })
+      : null;
+
+  const arbiterMembers =
+    options.arbiterMembers ??
+    existing?.multisigArbiter?.members ??
+    [deployerCred.hash];
+  const arbiterThreshold =
+    options.arbiterThreshold ??
+    existing?.multisigArbiter?.threshold ??
+    Math.min(1, arbiterMembers.length);
+  const multisigArbiterInfo = deriveMultisigArbiter(
+    arbiterMembers,
+    arbiterThreshold,
+    env.networkId,
+  );
+
+  const holderOutputs = existing ? await provider.fetchAddressUTxOs(refHolderAddress) : [];
+  function verifiedReference(
+    record: { scriptHash: string; referenceScriptUtxo?: SeedUtxo } | undefined,
+    expectedHash: string | undefined,
+  ): SeedUtxo | undefined {
+    if (!record || !expectedHash) return undefined;
+    if (record.scriptHash !== expectedHash) {
+      throw new Error(`Deployment script hash differs from the current build: ${record.scriptHash}`);
+    }
+    const ref = record.referenceScriptUtxo;
+    if (!ref) return undefined;
+    const match = holderOutputs.find(
+      ({ input }) => input.txHash === ref.txHash && input.outputIndex === ref.outputIndex,
+    );
+    if (!match) return undefined;
+    if (match.output.scriptHash !== expectedHash) {
+      throw new Error(`CIP-33 script hash mismatch at ${ref.txHash}#${ref.outputIndex}`);
+    }
+    return ref;
+  }
+
+  let escrowRefScript = verifiedReference(existing?.escrowVault, escrowScripts?.scriptHash);
+  let gateRefScript = verifiedReference(existing?.midnightGate, midnightGateInfo?.scriptHash);
+  let arbiterRefScript = verifiedReference(existing?.multisigArbiter, multisigArbiterInfo.scriptHash);
+
   if (await topupOnDevnet(provider, deployerAddress, "10000")) {
     await topupOnDevnet(provider, deployerAddress, "10");
   }
 
-  const existing = loadEscrowDeployment(deploymentPath);
   const txHashes: EscrowDeployment["txHashes"] = { ...(existing?.txHashes ?? {}) };
 
   let treasuryWallet: SmartWalletDeploymentRecord | null = null;
@@ -343,13 +421,6 @@ export async function deployPreprod(
     treasuryWallet = minted.deployment;
   }
 
-  // Derive a separate spendable key address (HD accountIndex 1) for CIP-33 reference scripts
-  // so reference UTxOs remain recoverable by the deployer mnemonic without entering account 0's coin pool.
-  const refHolderAddress =
-    options.refScriptHolderAddress ??
-    env.refScriptHolderAddress ??
-    existing?.refScriptHolderAddress ??
-    (await (await createWalletFromEnv(env, 1, provider)).wallet.getChangeAddress());
   assertSpendableKeyAddress(
     refHolderAddress,
     treasuryWallet.walletAddress,
@@ -370,30 +441,6 @@ export async function deployPreprod(
   const vestingInfo = getVestingScriptInfo(env.networkId);
   const testStablecoin = getTestStablecoinInfo();
 
-  let settingsRecord = existing?.settings;
-  let settingsLive = false;
-  if (settingsRecord) {
-    const existingSettingsUtxo = await findSettingsUtxo(provider, {
-      policyId: settingsRecord.policyId,
-      tokenName: settingsRecord.tokenName,
-      address: settingsRecord.address,
-    });
-    settingsLive = existingSettingsUtxo !== undefined;
-  }
-
-  let escrowScripts = settingsRecord
-    ? deriveEscrowScripts(settingsRecord, env.networkId)
-    : null;
-  let midnightGateInfo =
-    escrowScripts && existing?.midnightGate
-      ? deriveMidnightGate({
-          attestorPks: existing.midnightGate.attestorPks,
-          threshold: existing.midnightGate.threshold,
-          networkId: env.networkId,
-          escrowScriptHash: escrowScripts.scriptHash,
-        })
-      : null;
-
   if (!settingsLive || !settingsRecord || !escrowScripts || !midnightGateInfo) {
     const attestorPks = resolveDeployAttestorPks({
       networkLabel,
@@ -410,10 +457,6 @@ export async function deployPreprod(
     if (!Number.isSafeInteger(applyDelay) || applyDelay < 0) {
       throw new Error(`applyDelayMs must be a non-negative integer, got ${applyDelay}`);
     }
-    if (networkLabel === "mainnet" && applyDelay <= 0) {
-      throw new Error("Mainnet ProtocolSettings requires a positive applyDelayMs timelock");
-    }
-
     const builder = new TxBuilder({ network, provider });
     const { utxos } = await builder.readPayer(wallet);
     const seedRaw =
@@ -435,6 +478,9 @@ export async function deployPreprod(
       },
       env.networkId,
     );
+    // Fresh Settings change both parameterized hashes, even with the same blueprint.
+    escrowRefScript = undefined;
+    gateRefScript = undefined;
     escrowScripts = deriveEscrowScripts(predictedRef, env.networkId);
     midnightGateInfo = deriveMidnightGate({
       attestorPks,
@@ -509,20 +555,6 @@ export async function deployPreprod(
     registered = true;
   }
 
-  const arbiterMembers =
-    options.arbiterMembers ??
-    existing?.multisigArbiter?.members ??
-    [deployerCred.hash];
-  const arbiterThreshold =
-    options.arbiterThreshold ??
-    existing?.multisigArbiter?.threshold ??
-    Math.min(1, arbiterMembers.length);
-  const multisigArbiterInfo = deriveMultisigArbiter(
-    arbiterMembers,
-    arbiterThreshold,
-    env.networkId,
-  );
-
   let arbiterRegistered = await isMultisigArbiterRegistered(
     provider,
     multisigArbiterInfo.rewardAddress,
@@ -543,20 +575,7 @@ export async function deployPreprod(
     arbiterRegistered = true;
   }
 
-  const refStillUnspent = async (ref?: { txHash: string; outputIndex: number }) => {
-    if (!ref) return false;
-    try {
-      const utxos = await provider.fetchAddressUTxOs(refHolderAddress);
-      return utxos.some(
-        (u) => u.input.txHash === ref.txHash && u.input.outputIndex === ref.outputIndex,
-      );
-    } catch {
-      return false;
-    }
-  };
-
-  let escrowRefScript = existing?.escrowVault.referenceScriptUtxo;
-  if (!(await refStillUnspent(escrowRefScript))) {
+  if (!escrowRefScript) {
     const deployedRef = await deployReferenceScript({
       provider,
       wallet,
@@ -576,8 +595,7 @@ export async function deployPreprod(
     };
   }
 
-  let gateRefScript = existing?.midnightGate.referenceScriptUtxo;
-  if (!(await refStillUnspent(gateRefScript))) {
+  if (!gateRefScript) {
     const deployedGateRef = await deployReferenceScript({
       provider,
       wallet,
@@ -597,8 +615,7 @@ export async function deployPreprod(
     };
   }
 
-  let arbiterRefScript = existing?.multisigArbiter?.referenceScriptUtxo;
-  if (!(await refStillUnspent(arbiterRefScript))) {
+  if (!arbiterRefScript) {
     const deployedArbiterRef = await deployReferenceScript({
       provider,
       wallet,

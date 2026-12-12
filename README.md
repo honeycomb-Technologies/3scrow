@@ -1,6 +1,8 @@
 # 3scrow
 
-Non-custodial, stablecoin-powered Escrow.com alternative built on **Cardano** (`cardano-init` + `ContractsLibrary` v0.2.0 + Aiken Plutus V3 + MeshJS v2) with **Midnight** (Compact 0.28 + Halo2 ZK + AES-256-GCM selective disclosure) handling commercial privacy, ZK-KYC Merkle compliance, and confidential dispute evidence.
+3scrow holds stablecoin payments in a Cardano escrow vault. A buyer funds a deal, a seller delivers milestones, and either party can open a dispute. The vault pays the agreed recipients and can hold back part of the final payment. Midnight Compact circuits support private deal commitments and sample compliance checks.
+
+**Test environments only.** The public app reads Cardano Preprod. Its balances are test tokens with no cash value. Anyone can inspect the vault without connecting a wallet. Use sample names, terms and files. The browser holds the role keys together and uses simulated credentials. The standalone Midnight devnet runs the Halo2 proofs.
 
 ## Team
 
@@ -10,9 +12,19 @@ Non-custodial, stablecoin-powered Escrow.com alternative built on **Cardano** (`
 - **Business Phase Pitch PDF:** [`docs/3scrow_business_pitch.pdf`](docs/3scrow_business_pitch.pdf)
 - **Event:** Cardano DevX Hackathon (10-15 December 2026)
 
+## Inspect the vault or sign a deal
+
+1. Open the [hosted app](https://3scrow.honeycomb-tech.workers.dev). **View vault** opens the script address on Cardanoscan. Each deal links to the transaction that created its current output.
+2. **Selected settlements** reads the original transaction outputs for two completed deals. The protocol fee appears separately from the seller's net payment. Current vesting balances reflect any subsequent claims.
+3. To sign, connect a funded CIP-30 wallet on **Cardano Preprod**. Confirm Preprod in the wallet because Preview uses the same test network ID. Keep tADA available for deposits, fees and collateral. **Test funds** can mint tUSDCx on Preprod.
+4. As buyer, select **New deal**, enter seller and arbiter test addresses, define the milestone and submit. Wait for confirmation, then fund the deal. The seller can mark delivery and the buyer can approve release. Use **Sync** to refresh the current outputs.
+5. For a mutual settlement, choose **Mutual split** and sign. The other party must select the same deal and split, paste the partially signed transaction and review the payouts and fee before co-signing. Use two distinct payment keys. The first signer supplies the wallet inputs and collateral.
+
+The deployed arbiter uses one member and one signature. The Yaci integration test uses a two-member panel and requires both signatures. Private attestations require the configured test attestors and a local witness. Keep KYC off for a basic two-wallet test.
+
 ## Architecture
 
-3scrow splits public settlement from private commerce across four modular packages:
+These components implement the protocol.
 
 | Package | Role | Key Technologies |
 | --- | --- | --- |
@@ -54,31 +66,28 @@ Non-custodial, stablecoin-powered Escrow.com alternative built on **Cardano** (`
 
 ```bash
 just build
-just test
+CARDANO_INIT_REQUIRE_DEVNET=1 just test
 ```
 
-`just test` executes:
-1. `on-chain`: 1,014 Aiken checks (900 randomized fuzz checks + 81 `escrow_vault`, 23 `midnight_gate`, and 10 `multisig_arbiter` unit and exploit tests).
-2. `midnight`: 14 Vitest tests executing all 5 compiled Compact circuits live on `@midnight-ntwrk/compact-runtime@0.21.0`, depth-4 Merkle KYC proofs, AES-256-GCM selective disclosure, and Cardano Blake2b/Ed25519 parity vectors.
-3. `off-chain`: 22 Vitest unit tests covering Plutus Data codecs, exact split math, browser safety, and provider loaders.
-4. `frontend`: 21 Vitest tests covering Demeter/Blockfrost/Koios provider URLs, hosted proxy path handling, HTTP 429 retry and parameter caching, fee comparison math, attestor seed matching, and deployment manifest validation.
-5. `devnet`: Ephemeral Yaci DevKit live Plutus V3 E2E suite executing real on-chain transactions (Settings launch, SmartWallet treasury + fee sweep, 2-of-2 `multisig_arbiter` dispute resolution, Midnight depth-4 Merkle KYC withdraw-0, 2-milestone + broker + `Linear Vesting` holdback happy path, `cancelUnfunded`, `mutualOverride`, and paused-settings isolation).
+The required-devnet flag makes missing Yaci support a failure. Without that flag the devnet tests can skip. The standalone SDK run skips the integration file until the devnet starts. The last phase runs that file against the ephemeral node.
 
-### Run the Preprod Frontend (One Command)
+- Aiken runs 1,014 checks including 900 randomized cases.
+- Midnight runs 17 tests covering the five Compact circuits, cryptographic vectors, selective disclosure and proof status.
+- MeshJS runs 35 unit tests including deployment network and reference script checks.
+- The frontend runs 66 tests covering providers, the Worker proxy, fee math, form validation, local privacy, deployment parsing, vesting origin and co-sign verification.
+- Yaci executes Settings launch, a treasury sweep, arbitration, sample KYC, milestone payouts, vesting, cancellation, mutual settlement and both arbiter timeout outcomes.
 
-1. Copy the frontend environment template and provide a Cardano Preprod key (Demeter, Blockfrost, or Koios):
+### Run the frontend
 
-```bash
-cp frontend/.env.example frontend/.env.local
-```
+From the repository root, run `just frontend`. With no configured provider, the app tries public Koios. Use **Provider settings** to supply a Preprod Demeter, Blockfrost or Koios key. For local development you can also copy [frontend/.env.example](frontend/.env.example) to `frontend/.env.local` and select a provider there.
 
-2. Start the frontend against Cardano Preprod:
+Use disposable test credentials. Vite embeds local `VITE_*` values in ordinary builds. The app saves provider overrides and private deal records in browser storage. Use the browser that created the deal for private actions. Clearing its storage loses those keys. Older records can lack the witness needed to verify the original terms. A KYC-gated Preprod deal requires matching test attestors.
 
-```bash
-just frontend
-```
+After building the hosted frontend, run `npm --prefix frontend run test:browser` to check desktop and phone layouts against read-only Preprod data through the public Worker. Append `-- --published` to test the published site. The tests also simulate provider failure, a refused wallet connection and a mainnet wallet. They never sign or submit. Set `CHROMIUM_PATH` if Chromium is outside `/usr/bin/chromium`.
 
-You can also enter or switch Demeter, Blockfrost, or Koios Preprod API keys at runtime inside the **Provider Settings** modal in the top bar without restarting.
+### Build the hosted frontend
+
+Run `npm --prefix frontend run build:hosted` after `just build`. It writes `frontend/dist-cf`, the directory used by `frontend/wrangler.jsonc`. This build ignores local environment files and routes Preprod requests through the Worker's `/api/preprod` endpoint. The Worker reads its own `DEMETER_API_KEY` secret. Building the assets does not publish them.
 
 ### Optional: Local Midnight Standalone Devnet (Halo2 ZK Proofs)
 
@@ -128,9 +137,11 @@ Live deployment manifest: [`off-chain/deployments/preprod.json`](off-chain/deplo
 | `test_stablecoin` (`tUSDCx`, 6 decimals) | [`8f8c28a5d79c3e71bc10584827486ffc6282dfa2e4791d73b27dcfb7`](https://preprod.cardanoscan.io/tokenPolicy/8f8c28a5d79c3e71bc10584827486ffc6282dfa2e4791d73b27dcfb7) (asset hex `745553444378`) | Allowlisted in `ProtocolSettings` | Faucet mint [`14a74cb4...18d1d`](https://preprod.cardanoscan.io/transaction/14a74cb4a8c33be0eed9a9ee58e7bdc851326b4c91d6d7c398688e3ad7c18d1d) |
 | Official Preprod `USDCx` (Circle xReserve) | [`31dde3db98ad05feb688d4dbb146b3b6054e1246cbcef98c79b0bf66`](https://preprod.cardanoscan.io/tokenPolicy/31dde3db98ad05feb688d4dbb146b3b6054e1246cbcef98c79b0bf66) (asset hex `5553444378`) | Allowlisted in `ProtocolSettings` | Native Circle xReserve Preprod asset |
 
-Unparameterized blueprint validator hashes (`on-chain/plutus.json`): `escrow_vault` `f37fa79d31ebdc0d1edbac2c284cb6c9df98cf3726725b72bd345877`, `midnight_gate` `dbdcedefd1da058a8b952f81c26ba2c220a7f5a7eda00abf610a49f2`, `multisig_arbiter` `f4703314146031df81f07d5f94281b0e111b59472dc8e477f37515c4`.
+Unparameterized blueprint validator hashes (`blueprint/plutus.json`): `escrow_vault` `f37fa79d31ebdc0d1edbac2c284cb6c9df98cf3726725b72bd345877`, `midnight_gate` `dbdcedefd1da058a8b952f81c26ba2c220a7f5a7eda00abf610a49f2`, `multisig_arbiter` `f4703314146031df81f07d5f94281b0e111b59472dc8e477f37515c4`.
 
 ### Verified live Preprod transactions
+
+**Browser wallet check, 11 December 2026 Pacific time.** Two project-controlled Mesh wallet accounts signed through a local CIP-30 adapter in Chromium. The buyer [created the deal](https://preprod.cardanoscan.io/transaction/bc3ae8b35b88d47eefe91ef2d86dcf4d3ef5aac97d4bd30793b283cf61ff592b) and [funded 25 tUSDCx](https://preprod.cardanoscan.io/transaction/bcf53b56c4ccf8866710d961ed4b17d6998b5b857f937aadc3f6a1515d6f17d1). The seller reviewed and co-signed the [50/50 settlement](https://preprod.cardanoscan.io/transaction/ee8862a79a3a6a0618916650f0beaba3701e3c1a698d75b889754112c1b8c10a). The confirmed outputs paid 12.50 to the buyer, 12.45 to the seller and 0.05 to the protocol. The buyer and fee collector used the same address with distinct payout tags. The transaction burned the deal beacon. The three transactions cost 1.402315 tADA in network fees.
 
 1. **Completed full lifecycle (Deal 1, `1,000 tUSDCx`, 2% broker, 20% 7-day holdback, Midnight KYC):** Deal ID `c2a2e32b2f1a061dd3013796a5e1cdf15161669fe77f91dbde260a8796614152`.
    - Create deal: [`c7a52ad76a492d4c536a36492d0a08e45ffe916f94e861d49f084c643c909a0a`](https://preprod.cardanoscan.io/transaction/c7a52ad76a492d4c536a36492d0a08e45ffe916f94e861d49f084c643c909a0a)
@@ -143,7 +154,7 @@ Unparameterized blueprint validator hashes (`on-chain/plutus.json`): `escrow_vau
 2. **Unfunded cancellation proof (`CancelUnfunded` + beacon burn + buyer min-ADA return):** Deal ID `facf01374317a9225f54f13966d86ad9fa94b1ea1f05d14c0bb6ac68317dc6b7`.
    - Create draft: [`05306ffe6419a1fb45059032fe8369353bcc0b9e51834b7021d2b2b41b5b82c6`](https://preprod.cardanoscan.io/transaction/05306ffe6419a1fb45059032fe8369353bcc0b9e51834b7021d2b2b41b5b82c6)
    - Cancel unfunded: [`127591715dce1d0ca32bc34dd0019edb23539be81b3bc266cf80937989623539`](https://preprod.cardanoscan.io/transaction/127591715dce1d0ca32bc34dd0019edb23539be81b3bc266cf80937989623539)
-3. **Active funded 2-milestone deal (live in `just frontend`, `6,000 tUSDCx`, 2.5% broker, 20% holdback, Midnight KYC):** Deal ID `b9200b3a712bd8738ee490367f8343782d4c791b426854b8a1598e2680190574`.
+3. **Two-milestone deal (funded on Preprod, `6,000 tUSDCx`, 2.5% broker, 20% holdback, Midnight KYC):** Deal ID `b9200b3a712bd8738ee490367f8343782d4c791b426854b8a1598e2680190574`.
    - Create deal: [`d3eb143b1e76f4c12bef2c07f45285faa43c8036267774fbf5b690a8f68354cf`](https://preprod.cardanoscan.io/transaction/d3eb143b1e76f4c12bef2c07f45285faa43c8036267774fbf5b690a8f68354cf)
    - Fund escrow (`midnight_gate` withdraw-0 KYC): [`5d7d3145e90910c6179e7e2a16c0b815dcbb280b0f7f502c34193e34b038e4d0`](https://preprod.cardanoscan.io/transaction/5d7d3145e90910c6179e7e2a16c0b815dcbb280b0f7f502c34193e34b038e4d0)
 4. **Multi-milestone release + `AutoRelease` (Deal 3, `500 tUSDCx`, 1.5% broker, Midnight KYC):** Deal ID `1951726d98e117e29f9724aabe0f07d38d397f4505a6398e1049df6574b64dc5`.
@@ -162,7 +173,7 @@ Unparameterized blueprint validator hashes (`on-chain/plutus.json`): `escrow_vau
    - Fund escrow: [`dcab1273ce3460ae88a00383531b51a5a63f38e02edc7da6aa00c23920b46f31`](https://preprod.cardanoscan.io/transaction/dcab1273ce3460ae88a00383531b51a5a63f38e02edc7da6aa00c23920b46f31)
    - Timeout refund: [`89a23e449f94bec8e5670ab246e830c6dcfe98c144ebf01368e11de484bb6d59`](https://preprod.cardanoscan.io/transaction/89a23e449f94bec8e5670ab246e830c6dcfe98c144ebf01368e11de484bb6d59)
 
-`ArbiterTimeoutFallback` uses a 7-day `disputeTimeoutMs` in live Preprod `ProtocolSettings` and is verified across the Aiken unit/fuzz suite and the ephemeral Yaci DevKit E2E suite.
+`ArbiterTimeoutFallback` uses a 7-day `disputeTimeoutMs` in live Preprod `ProtocolSettings` and is verified across the Aiken unit/fuzz suite and the ephemeral Yaci DevKit E2E suite. The live transaction list above does not include this transition.
 
 ## Open-Source Components and Attribution
 
@@ -171,4 +182,4 @@ Per Hackathon Rule 5, the following pre-existing open-source packages and tools 
 - `input-output-hk/cardano-init` (`v0.6.1`): initial monorepo scaffold and Yaci DevKit harness.
 - `input-output-hk/contracts-library-aiken` (`v0.2.0`) and `@contracts-library/meshjs` (`v0.2.0`): `authorization`, `withdraw_zero`, `settings`, `smart_wallet`, and `vesting` primitives.
 - `aiken-lang/stdlib` (`v4.0.0`) and `aiken-lang/fuzz` (`v3.0.0`): Aiken standard library and property-testing framework.
-- `@meshsdk/core` (`2.0.1`), `@bloxbean/yaci-devkit` (`0.12.0`), `@midnight-ntwrk/compact-runtime` (`0.21.0`), `@noble/hashes`, `@noble/curves`, React, Vite, Tailwind CSS, and Lucide Icons.
+- `@meshsdk/core` (`2.0.1`), `@bloxbean/yaci-devkit` (`0.12.0`), `@midnight-ntwrk/compact-runtime` (`0.21.0`), `@noble/hashes`, `@noble/curves`, React, Vite, Tailwind CSS, Lucide Icons and Playwright Core.

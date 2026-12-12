@@ -6,8 +6,10 @@
   "scripts": {
     "dev": "vite --port 5173",
     "build": "tsc --noEmit && vite build",
+    "build:hosted": "tsc --noEmit && vite build --mode hosted",
     "preview": "vite preview --port 4173",
     "typecheck": "tsc --noEmit",
+    "test:browser": "node scripts/test-browser.mjs",
     "test": "vitest run"
   },
   "dependencies": {
@@ -24,6 +26,7 @@
     "@types/react": "^19.1.6",
     "@types/react-dom": "^19.1.5",
     "@vitejs/plugin-react": "^4.5.2",
+    "playwright-core": "1.62.1",
     "tailwindcss": "^4.1.8",
     "typescript": "^5.8.3",
     "vite": "^6.3.5",

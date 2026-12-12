@@ -3,7 +3,15 @@ import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 import { nodePolyfills } from "vite-plugin-node-polyfills";
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
+  ...(mode === "hosted" && {
+    envDir: false,
+    envPrefix: [],
+    define: {
+      "import.meta.env.VITE_CARDANO_PROVIDER": JSON.stringify("demeter"),
+      "import.meta.env.VITE_DEMETER_API_KEY": JSON.stringify("/api/preprod"),
+    },
+  }),
   plugins: [
     react(),
     tailwindcss(),
@@ -37,7 +45,8 @@ export default defineConfig({
     host: true,
   },
   build: {
+    outDir: mode === "hosted" ? "dist-cf" : "dist",
     target: "es2022",
     sourcemap: false,
   },
-});
+}));

@@ -387,7 +387,7 @@ interface ProofServerHealthProbe {
 }
 
 interface ExecutionProofResolution {
-  readonly proofStatus: MidnightProofStatus;
+  readonly proofStatus: Exclude<MidnightProofStatus, "live-proof-server">;
   readonly diagnostic?: string;
 }
 
@@ -1155,33 +1155,11 @@ export class MidnightPrivacyEngine {
     }
     session.contractState = callResult.context.callContext.currentQueryContext.state;
 
-    if (this.mode === "live" && proofServerProbe?.healthy) {
-      return {
-        resultHex: compactResultHex,
-        proof: {
-          proofStatus: "live-proof-server",
-          diagnostic: `Compiled circuit '${circuitName}' verified and proof server returned ${proofServerProbe.statusText}`,
-        },
-      };
-    }
-
-    if (this.mode === "live") {
-      return {
-        resultHex: compactResultHex,
-        proof: {
-          proofStatus: "compact-runtime-verified",
-          diagnostic:
-            `Proof server at ${this.preprodConfig.proofServerUrl} unavailable (${proofServerProbe?.statusText ?? "unknown"}). ` +
-            `Start with 'just -f midnight/Justfile proof-server' (midnightntwrk/proof-server:9.0.2). Verified locally via compact-runtime.`,
-        },
-      };
-    }
-
     return {
       resultHex: compactResultHex,
       proof: {
         proofStatus: "compact-runtime-verified",
-        diagnostic: `Compiled circuit '${circuitName}' verified locally via compact-runtime`,
+        diagnostic: `Compiled circuit '${circuitName}' ran locally via compact-runtime. No ZK proof was generated.`,
       },
     };
   }

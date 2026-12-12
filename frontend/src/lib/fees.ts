@@ -22,10 +22,18 @@ export {
   parseStablecoinUnits,
 };
 
-/** Escrow.com commercial wire/ACH benchmark: 2.60% <= $25,000; 2.40% > $25,000. */
-export const ESCROW_COM_TIER_THRESHOLD_UNITS = 25_000_000_000n;
-export const ESCROW_COM_STANDARD_BPS = 260;
-export const ESCROW_COM_ENTERPRISE_BPS = 240;
+// USD standard fees and minimums from https://www.escrow.com/fee-calculator
+const usd = 1_000_000n;
+const standardFees = [
+  { through: 5_000n, bps: 260, minimum: 50n },
+  { through: 50_000n, bps: 240, minimum: 130n },
+  { through: 200_000n, bps: 190, minimum: 1_200n },
+  { through: 500_000n, bps: 150, minimum: 3_800n },
+  { through: 1_000_000n, bps: 120, minimum: 7_500n },
+  { through: 3_000_000n, bps: 100, minimum: 12_000n },
+  { through: 5_000_000n, bps: 95, minimum: 30_000n },
+  { through: 10_000_000n, bps: 90, minimum: 47_500n },
+];
 
 export interface FeeComparison {
   readonly grossUnits: bigint;
@@ -38,31 +46,28 @@ export interface FeeComparison {
   readonly savingsPercentLabel: string;
 }
 
-export function resolveEscrowComBps(grossUnits: bigint): number {
-  return grossUnits > ESCROW_COM_TIER_THRESHOLD_UNITS
-    ? ESCROW_COM_ENTERPRISE_BPS
-    : ESCROW_COM_STANDARD_BPS;
-}
-
 export function compareEscrowComFees(
   grossUnits: bigint,
   protocolFeeBps = 40,
-): FeeComparison {
+): FeeComparison | null {
+  const tier = standardFees.find(row => grossUnits <= row.through * usd);
+  if (!tier) return null;
   if (grossUnits <= 0n) {
     return {
       grossUnits: 0n,
       threescrowFeeBps: protocolFeeBps,
       threescrowFeeUnits: 0n,
-      escrowComFeeBps: ESCROW_COM_STANDARD_BPS,
+      escrowComFeeBps: tier.bps,
       escrowComFeeUnits: 0n,
       savingsUnits: 0n,
-      savingsBps: Math.max(0, ESCROW_COM_STANDARD_BPS - protocolFeeBps),
+      savingsBps: Math.max(0, tier.bps - protocolFeeBps),
       savingsPercentLabel: "0.0%",
     };
   }
 
-  const escrowComFeeBps = resolveEscrowComBps(grossUnits);
-  const escrowComFeeUnits = calcProtocolFee(grossUnits, escrowComFeeBps);
+  const escrowComFeeBps = tier.bps;
+  const percentage = calcProtocolFee(grossUnits, escrowComFeeBps);
+  const escrowComFeeUnits = percentage > tier.minimum * usd ? percentage : tier.minimum * usd;
   const threescrowFeeUnits = calcProtocolFee(grossUnits, protocolFeeBps);
   const savingsUnits =
     escrowComFeeUnits > threescrowFeeUnits
@@ -91,7 +96,7 @@ export function formatUsd(units: bigint, decimals = 6): string {
   const abs = negative ? -units : units;
   const raw = formatStablecoinUnits(abs, decimals);
   const [whole, frac = "00"] = raw.split(".");
-  const wholeFormatted = Number(whole).toLocaleString("en-US");
+  const wholeFormatted = BigInt(whole).toLocaleString("en-US");
   const cents = frac.slice(0, 2).padEnd(2, "0");
   return `${negative ? "-" : ""}$${wholeFormatted}.${cents}`;
 }
@@ -103,15 +108,15 @@ export function formatTokenAmount(
 ): string {
   const raw = formatStablecoinUnits(units < 0n ? -units : units, decimals);
   const [whole, frac = "00"] = raw.split(".");
-  const wholeFormatted = Number(whole).toLocaleString("en-US");
-  const cents = frac.slice(0, 2).padEnd(2, "0");
-  return `${units < 0n ? "-" : ""}${wholeFormatted}.${cents} ${symbol}`;
+  const wholeFormatted = BigInt(whole).toLocaleString("en-US");
+  const fraction = frac.replace(/0+$/, "").padEnd(2, "0");
+  return `${units < 0n ? "-" : ""}${wholeFormatted}.${fraction} ${symbol}`;
 }
 
 export function formatAda(lovelace: bigint): string {
   const whole = lovelace / 1_000_000n;
   const frac = ((lovelace % 1_000_000n) * 100n) / 1_000_000n;
-  return `${Number(whole).toLocaleString("en-US")}.${frac.toString().padStart(2, "0")} tADA`;
+  return `${BigInt(whole).toLocaleString("en-US")}.${frac.toString().padStart(2, "0")} tADA`;
 }
 
 export function formatBps(bps: number): string {

@@ -43,3 +43,43 @@
 ::-webkit-scrollbar-thumb:hover {
   background: #a1a1aa;
 }
+
+button:enabled, summary, select {
+  cursor: pointer;
+}
+
+button:focus-visible, a:focus-visible, summary:focus-visible {
+  outline: 2px solid #1447e6;
+  outline-offset: 3px;
+}
+
+button, input, textarea, select {
+  border-radius: 0;
+}
+
+input, select, textarea, main section {
+  min-width: 0;
+  max-width: 100%;
+}
+
+main {
+  overflow-wrap: anywhere;
+}
+
+input[type=file]::file-selector-button {
+  margin-right: 0.5rem;
+  color: #1447e6;
+  cursor: pointer;
+}
+
+@media (max-width: 639px) {
+  input, textarea, select {
+    font-size: 16px;
+  }
+  main th, main td {
+    padding-right: 0.5rem;
+  }
+  main td:last-child {
+    padding-right: 0;
+  }
+}

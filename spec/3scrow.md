@@ -226,3 +226,23 @@ Validators never assert total `tx.inputs` length, total `tx.outputs` length, or 
 8. **Absent or Colluding Arbiter:** `MutualOverride` always supersedes an absent arbiter; `ArbiterTimeoutFallback` uses `was_delivered` for 100% refund vs 50/50 split.
 9. **Midnight Attestation Replay and Key Duplication:** Domain-separated Blake2b-256 preimage, public-key-byte deduplication, spend-redeemer action binding, KYC enforcement on `AutoRelease`, and single-gated-deal isolation.
 10. **Compact Circuit Forgery and Front-Running:** `escrow_privacy.compact` authenticates party/arbiter commitments, enforces a depth-4 Merkle inclusion proof against `issuerRoot` in `proveCompliance`, rejects duplicate role compliance, and locks evidence after verdict commitment.
+
+## 5. Preprod deployment checks
+
+The Preprod bootstrapper accepts Cardano Preprod or a local Yaci devnet with network ID 0. Before submitting transactions, it checks the saved deployment network and re-derives the vault, Midnight gate and arbiter script hashes. A saved hash mismatch or an unspent CIP-33 reference carrying the wrong or missing script hash stops deployment. Spent references can be replaced. Launching fresh Settings requires new vault and gate references because their parameters change.
+
+## 6. Browser data and privacy limits
+
+The website reads current Preprod settings, escrow outputs with a matching beacon and unspent vesting outputs linked to the vault. A provider failure must display an unavailable state. The dashboard separates test assets by policy and distinguishes current balances from historical settlement payouts. For each selected settlement it reads the tagged transaction outputs and any amount sent to vesting. It excludes wallet change.
+
+The Preprod app supports the deployed USDCx and tUSDCx policies. USDM is outside the current Preprod allowlist. The browser checks sample Merkle credentials and generates test attestations locally. Cardano verifies attestor signatures. It does not verify Halo2 proofs directly. Only the separate Midnight Ledger 9 devnet run exercises the proof server. A health check establishes connectivity alone.
+
+The browser generates fresh private material for each new Preprod deal. Its local vault holds the viewing keys for the demonstration roles together. The role switcher illustrates disclosure and does not isolate independent users. Before a fresh private action, the browser reconstructs the commitment and compares it with the deal datum. Missing witnesses or failed checks must not result in a fabricated attestation or evidence root. A seller can submit a Cardano delivery digest without a local vault.
+
+The browser hashes the bytes of a selected file with SHA-256. It includes the file metadata and digest in the encrypted evidence, without uploading the file. The dispute transaction commits the initial evidence root. Later evidence stays local. A milestone spec hash covers the normalized title, deliverables and acceptance criteria used in the private terms.
+
+## 7. Browser co-signing on Preprod
+
+The browser accepts imported partial transactions only for a bilateral `MutualOverride` between two distinct payment keys. The first party signs and supplies all wallet inputs and collateral from its payment key. The second party selects the same deal and split and reviews the exact recipient addresses, token amounts, ADA amounts, network fee and transaction ID.
+
+Before review and again before signing, the browser resolves transaction inputs through the configured provider and fetches the current deal by its beacon. It checks the selected output, both signers, the sole missing authorization, collateral, split redeemer, beacon burn and tagged terminal payouts. Any change must return to the first signer. The second wallet must authorize only the split. A different transaction ID, stale deal, changed wallet, unrelated action or inconsistent payment stops submission. The wallet remains responsible for independent transaction confirmation.

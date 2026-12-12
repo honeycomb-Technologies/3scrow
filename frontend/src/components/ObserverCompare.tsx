@@ -24,7 +24,7 @@ export function ObserverCompare(props: ObserverCompareProps) {
   const activeDeal =
     props.deals.find((d) => d.dealId === props.selectedDealId) ?? props.deals[0] ?? null;
 
-  const [perspective, setPerspective] = useState<ViewerPerspective>("buyer");
+  const [perspective, setPerspective] = useState<ViewerPerspective>("unauthorized");
   const [unauthorizedKey] = useState<string>(() => generateViewingKey());
   const [decrypted, setDecrypted] = useState<DecryptedTermsBundle | null>(null);
   const [decryptError, setDecryptError] = useState<string | null>(null);
@@ -36,12 +36,15 @@ export function ObserverCompare(props: ObserverCompareProps) {
       if (!activeDeal?.privateVault) {
         setDecrypted(null);
         setDecryptError(
-          "No local viewing key stored for this Preprod deal. Only 32-byte Cardano commitments are public.",
+          "No local viewing key stored for this Preprod deal. The public fields are shown here.",
         );
         setHashVerified(false);
         return;
       }
 
+      setDecrypted(null);
+      setHashVerified(false);
+      setDecryptError(null);
       const keyHex =
         perspective === "unauthorized"
           ? unauthorizedKey
@@ -61,10 +64,10 @@ export function ObserverCompare(props: ObserverCompareProps) {
           setDecryptError(null);
           setHashVerified(verified);
         }
-      } catch (error) {
+      } catch {
         if (active) {
           setDecrypted(null);
-          setDecryptError(error instanceof Error ? error.message : String(error));
+          setDecryptError("This viewing key cannot unlock the private terms.");
           setHashVerified(false);
         }
       }
@@ -92,7 +95,7 @@ export function ObserverCompare(props: ObserverCompareProps) {
     { label: "Deal ID", value: shortenHex(activeDeal.dealId, 12, 8), mono: true },
     { label: "Status", value: activeDeal.settledOutcome ? "Settled" : activeDeal.datum.status.kind },
     {
-      label: "Total locked",
+      label: "Deal amount",
       value: formatTokenAmount(activeDeal.datum.totalAmount, coin.symbol),
       mono: true,
     },
@@ -115,23 +118,24 @@ export function ObserverCompare(props: ObserverCompareProps) {
       {/* Header + Deal Selector + Perspective */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-zinc-200 pb-5">
         <div className="flex flex-wrap items-center gap-6">
-          <h1 className="text-base font-semibold tracking-tight text-zinc-950">Privacy</h1>
-          <div className="flex items-center gap-4 text-xs">
+          <h1 className="text-3xl font-medium tracking-tight sm:text-4xl">Privacy</h1>
+          {activeDeal.privateVault && <div className="flex flex-wrap items-center gap-3 text-[13px]">
             {(["buyer", "seller", "arbiter", "broker", "unauthorized"] as const).map((role) => (
               <button
                 key={role}
                 type="button"
+                aria-pressed={perspective === role}
                 onClick={() => setPerspective(role)}
                 className={`capitalize transition ${
                   perspective === role
                     ? "font-medium text-zinc-950 underline underline-offset-4"
-                    : "text-zinc-400 hover:text-zinc-800"
+                    : "text-zinc-500 hover:text-zinc-800"
                 }`}
               >
                 {role}
               </button>
             ))}
-          </div>
+          </div>}
         </div>
 
         <select
@@ -142,7 +146,7 @@ export function ObserverCompare(props: ObserverCompareProps) {
         >
           {props.deals.map((deal) => (
             <option key={deal.dealId} value={deal.dealId}>
-              {shortenHex(deal.dealId, 8, 6)} ·{" "}
+              {shortenHex(deal.dealId, 5, 3)} ·{" "}
               {formatTokenAmount(
                 deal.datum.totalAmount,
                 describeStablecoin(deal.datum.stablecoin, props.deploymentState.defaults).symbol,
@@ -152,15 +156,17 @@ export function ObserverCompare(props: ObserverCompareProps) {
         </select>
       </div>
 
-      {/* Side-by-Side Flat Ledger Comparison */}
+      <p className="max-w-2xl text-sm leading-relaxed text-zinc-600">
+        The public ledger records the deal amount and a hash of the terms. The browser that created the deal holds the viewing keys.
+      </p>
       <div className="grid grid-cols-1 gap-10 lg:grid-cols-2 lg:gap-0 lg:divide-x lg:divide-zinc-200">
         {/* Cardano Public State */}
         <section className="lg:pr-10">
           <div className="mb-3 flex items-center justify-between">
-            <h2 className="text-xs font-medium uppercase tracking-wider text-zinc-400">
+            <h2 className="text-xs font-medium uppercase tracking-wider text-zinc-500">
               Cardano public ledger
             </h2>
-            <span className="text-xs text-zinc-400">Visible to everyone</span>
+            <span className="text-xs text-zinc-500">Visible to everyone</span>
           </div>
 
           <dl className="divide-y divide-zinc-200 border-y border-zinc-200 text-xs">
@@ -184,18 +190,18 @@ export function ObserverCompare(props: ObserverCompareProps) {
         {/* Midnight Private Selective Disclosure */}
         <section className="lg:pl-10">
           <div className="mb-3 flex items-center justify-between">
-            <h2 className="text-xs font-medium uppercase tracking-wider text-zinc-400">
-              Midnight viewing key ({perspective})
+            <h2 className="text-xs font-medium uppercase tracking-wider text-zinc-500">
+              {activeDeal.privateVault ? `Midnight viewing key (${perspective})` : "Private terms"}
             </h2>
             <span
               className={`text-xs font-medium ${
-                decrypted ? "text-emerald-700" : "text-zinc-400"
+                hashVerified ? "text-emerald-700" : "text-zinc-500"
               }`}
             >
               {decrypted
                 ? hashVerified
-                  ? "Decrypted · Hash verified"
-                  : "Decrypted"
+                  ? "Local digest verified"
+                  : "Digest mismatch"
                 : "Redacted"}
             </span>
           </div>

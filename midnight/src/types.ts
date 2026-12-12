@@ -61,10 +61,10 @@ export type EscrowPrivacyLedgerField =
 export type MidnightMode = "local-sim" | "live";
 
 /**
- * Truthful proof provenance states:
+ * Circuit execution status.
  * - `local-sim`: pure TypeScript deterministic simulator matching Compact persistentHash.
  * - `compact-runtime-verified`: executed on the compiled Compact contract via compact-runtime.
- * - `live-proof-server`: compiled Compact circuit executed and proof server returned HTTP 200 on `/health` or `/version`.
+ * - `live-proof-server`: reserved for a generated proof. Older records used this for a successful health check.
  */
 export type MidnightProofStatus =
   | "local-sim"

@@ -1,14 +1,10 @@
+import { reviewMutualSplit, type CosignSplit, type PendingPartial } from "./cosign.js";
+import { originatedInVault } from "./vesting-origin.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BrowserWallet, TxBuilder, type UTxO } from "@meshsdk/core";
 import {
   assetClassUnit,
-  BPS_DENOMINATOR,
-  buildHoldbackDatum,
   buildMultisigArbiterAuthorizer,
-  calcDisputeSplit,
-  calcFinalSplit,
-  calcMilestoneSplit,
-  calcMutualSplit,
   cancelVestingHoldback,
   chainTime,
   claimVestingHoldback,
@@ -16,68 +12,54 @@ import {
   credentialFromAddress,
   credentialsEqual,
   decodeProtocolSettingsUtxo,
-  DEFAULT_ESCROW_MIN_ADA,
   deriveMidnightGate,
   deriveMultisigArbiter,
   type EscrowConfig,
   EscrowContract,
-  type EscrowDatum,
   findSettingsUtxo,
   listVestingHoldbacks,
   mintTestStablecoin,
   parseStablecoinUnits,
-  requiredRemainder,
-  vestedQuantity,
 } from "3scrow-off-chain";
 import {
   blake2b256Hex,
-  buildMidnightGateMessageHex,
-  canonicalJsonBytes,
-  computeCompactComplianceNullifier,
-  computeVerdictCommitment,
-  createThresholdAttestationSignatures,
+  createDisputeEvidenceEnvelope,
   type DisputeEvidencePayload,
-  MIDNIGHT_ACTION_CODES,
-  type MidnightAttestation,
   type MidnightLiveDiagnostics,
   type MidnightPrivacyEngine,
   type PrivateDealTerms,
-  randomHex,
   utf8ToBytes,
   type VerdictRuling,
 } from "3scrow-midnight";
 
 import {
   DEFAULT_DEPLOYMENT_MANIFEST_URL,
-  describeStablecoin,
   type DeploymentLoadState,
   getPreDeployDefaults,
   loadDeploymentManifest,
 } from "./deployment.js";
 import type {
   ActivityEntry,
-  AppMode,
   AppTab,
   CreateDealFormInput,
   DealPrivateVault,
-  DemoRole,
   DetectedWallet,
   UnifiedDeal,
   UnifiedVestingHoldback,
   WalletBalances,
   WalletConnectionState,
 } from "./domain.js";
-import { formatTokenAmount, formatUsd } from "./fees.js";
+import { canActAs } from "./deal-actions.js";
+import { formatTokenAmount } from "./fees.js";
 import {
-  buildDealKycRegistry,
   checkAttestorSeedMatch,
-  computeDealPartyCommitments,
   createPrivacyEngine,
-  deriveDealPartySecrets,
-  deriveDealViewingKeys,
+  digestAttachment,
+  getKycAttestation,
   hashMilestoneSpec,
   loadStoredPrivateVaults,
-  resolveEngineAttestorKeyPairs,
+  openDealVault,
+  prepareLiveDeal,
   saveStoredPrivateVaults,
 } from "./midnight-store.js";
 import {
@@ -89,18 +71,8 @@ import {
   type RuntimeSettings,
   saveRuntimeSettings,
 } from "./provider.js";
-import {
-  buildDemoProtocolConfig,
-  createSeededSandbox,
-  getDemoParties,
-} from "./sandbox.js";
-
 function makeActivityId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function fakeDemoTxHash(seed: string): string {
-  return blake2b256Hex(utf8ToBytes(`3scrow-demo-tx:${seed}:${Date.now()}:${Math.random()}`));
 }
 
 function parseWalletBalances(
@@ -133,19 +105,21 @@ function pickSeedUtxo(utxos: readonly UTxO[]): UTxO {
   return selected;
 }
 
+interface EvidenceInput {
+  readonly summary: string;
+  readonly narrative: string;
+  readonly attachment?: File;
+}
+
 export interface UseEscrowAppReturn {
-  readonly appMode: AppMode;
-  readonly setAppMode: (mode: AppMode) => void;
   readonly activeTab: AppTab;
   readonly setActiveTab: (tab: AppTab) => void;
-  readonly demoRole: DemoRole;
-  readonly setDemoRole: (role: DemoRole) => void;
   readonly runtimeSettings: RuntimeSettings;
   readonly hasCustomProviderOverride: boolean;
   readonly updateRuntimeSettings: (next: RuntimeSettings) => void;
   readonly resetRuntimeSettings: () => void;
   readonly deploymentState: DeploymentLoadState;
-  readonly protocolConfig: EscrowConfig;
+  readonly protocolConfig: EscrowConfig | null;
   readonly midnightDiagnostics: MidnightLiveDiagnostics | null;
   readonly refreshMidnightDiagnostics: () => Promise<void>;
   readonly detectedWallets: readonly DetectedWallet[];
@@ -164,7 +138,6 @@ export interface UseEscrowAppReturn {
   readonly activityLog: readonly ActivityEntry[];
   readonly dismissActivity: (id: string) => void;
   readonly refreshLiveState: () => Promise<void>;
-  readonly resetDemoSandbox: () => Promise<void>;
   readonly mintFaucet: (amountUsd: number) => Promise<void>;
   readonly createDeal: (form: CreateDealFormInput) => Promise<string>;
   readonly fundDeal: (dealId: string) => Promise<void>;
@@ -175,19 +148,11 @@ export interface UseEscrowAppReturn {
   readonly autoRelease: (dealId: string) => Promise<void>;
   readonly raiseDispute: (
     dealId: string,
-    payload: {
-      readonly summary: string;
-      readonly narrative: string;
-      readonly attachmentName?: string;
-    },
+    payload: EvidenceInput,
   ) => Promise<void>;
   readonly submitEvidence: (
     dealId: string,
-    payload: {
-      readonly summary: string;
-      readonly narrative: string;
-      readonly attachmentName?: string;
-    },
+    payload: EvidenceInput,
   ) => Promise<void>;
   readonly resolveDispute: (
     dealId: string,
@@ -197,14 +162,9 @@ export interface UseEscrowAppReturn {
     dealId: string,
     params: { readonly buyerBps: number; readonly sellerBps: number },
   ) => Promise<void>;
-  readonly pendingPartialTx: {
-    readonly dealId: string;
-    readonly action: string;
-    readonly partialTxHex: string;
-    readonly missingCount: number;
-  } | null;
+  readonly pendingPartialTx: PendingPartial | null;
   readonly clearPendingPartialTx: () => void;
-  readonly cosignAndSubmitPartialTx: (partialTxHex: string) => Promise<void>;
+  readonly cosignAndSubmitPartialTx: CosignSplit;
   readonly timeoutRefund: (dealId: string) => Promise<void>;
   readonly arbiterTimeoutFallback: (dealId: string) => Promise<void>;
   readonly claimHoldback: (holdbackId: string) => Promise<void>;
@@ -213,7 +173,6 @@ export interface UseEscrowAppReturn {
 
 export function useEscrowApp(): UseEscrowAppReturn {
   const initialDefaults = useMemo(() => getPreDeployDefaults(), []);
-  const demoParties = useMemo(() => getDemoParties(), []);
 
   const initialSettingsBundle = useMemo(
     () => loadRuntimeSettings(import.meta.env),
@@ -235,9 +194,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
     defaults: initialDefaults,
   }));
 
-  const [appMode, setAppMode] = useState<AppMode>("demo");
   const [activeTab, setActiveTab] = useState<AppTab>("dashboard");
-  const [demoRole, setDemoRole] = useState<DemoRole>("buyer");
   const [detectedWallets, setDetectedWallets] = useState<DetectedWallet[]>([]);
   const [walletState, setWalletState] = useState<WalletConnectionState>({
     status: "disconnected",
@@ -246,44 +203,19 @@ export function useEscrowApp(): UseEscrowAppReturn {
   const [liveConfig, setLiveConfig] = useState<EscrowConfig | null>(null);
   const [liveDeals, setLiveDeals] = useState<UnifiedDeal[]>([]);
   const [liveHoldbacks, setLiveHoldbacks] = useState<UnifiedVestingHoldback[]>([]);
-  const [privateVaults, setPrivateVaults] = useState<Record<string, DealPrivateVault>>(() =>
-    loadStoredPrivateVaults(),
-  );
-
-  const [demoDeals, setDemoDeals] = useState<UnifiedDeal[]>([]);
-  const [demoHoldbacks, setDemoHoldbacks] = useState<UnifiedVestingHoldback[]>([]);
-  const [demoBalances, setDemoBalances] = useState<WalletBalances>({
-    lovelace: 485_000_000n,
-    tUsdcx: 150_000_000_000n,
-    usdcx: 45_000_000_000n,
-  });
+  const privateVaultsRef = useRef<Record<string, DealPrivateVault> | null>(null);
+  if (!privateVaultsRef.current) privateVaultsRef.current = loadStoredPrivateVaults();
 
   const [selectedDealId, setSelectedDealId] = useState<string | null>(null);
   const [isLoadingChain, setIsLoadingChain] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [chainError, setChainError] = useState<string | null>(null);
   const [activityLog, setActivityLog] = useState<ActivityEntry[]>([]);
-  const [pendingPartialTx, setPendingPartialTx] = useState<{
-    readonly dealId: string;
-    readonly action: string;
-    readonly partialTxHex: string;
-    readonly missingCount: number;
-  } | null>(null);
+  const [pendingPartialTx, setPendingPartialTx] = useState<PendingPartial | null>(null);
   const [midnightDiagnostics, setMidnightDiagnostics] =
     useState<MidnightLiveDiagnostics | null>(null);
 
-  const demoEngineRef = useRef<MidnightPrivacyEngine>(
-    createPrivacyEngine(runtimeSettings.midnight, "demo"),
-  );
-  const liveEngineRef = useRef<MidnightPrivacyEngine>(
-    createPrivacyEngine(runtimeSettings.midnight, "live"),
-  );
-
-  const getActiveEngine = useCallback(
-    (): MidnightPrivacyEngine =>
-      appMode === "demo" ? demoEngineRef.current : liveEngineRef.current,
-    [appMode],
-  );
+  const getActiveEngine = useCallback(() => createPrivacyEngine(runtimeSettings.midnight, "live"), [runtimeSettings.midnight]);
 
   const pushActivity = useCallback(
     (entry: Omit<ActivityEntry, "id" | "timestampMs">) => {
@@ -300,38 +232,32 @@ export function useEscrowApp(): UseEscrowAppReturn {
   }, []);
 
   const persistVault = useCallback((dealId: string, vault: DealPrivateVault) => {
-    setPrivateVaults((prev) => {
-      const next = { ...prev, [dealId]: vault };
-      saveStoredPrivateVaults(next);
-      return next;
-    });
-  }, []);
-
-  const hasAutoSelectedLiveRef = useRef(false);
-  const privateVaultsRef = useRef(privateVaults);
-  privateVaultsRef.current = privateVaults;
+    const next = { ...privateVaultsRef.current, [dealId]: vault };
+    privateVaultsRef.current = next;
+    setLiveDeals((prev) => prev.map((deal) =>
+      deal.dealId === dealId ? { ...deal, privateVault: vault } : deal,
+    ));
+    if (!saveStoredPrivateVaults(next)) {
+      pushActivity({
+        kind: "error",
+        title: "Private data is only in memory",
+        detail: "Browser storage failed. Reloading this page will lose these local changes.",
+        isLiveTx: false,
+      });
+    }
+  }, [pushActivity]);
 
   useEffect(() => {
     let cancelled = false;
     const manifestUrl =
       import.meta.env.VITE_DEPLOYMENT_JSON_URL?.trim() || DEFAULT_DEPLOYMENT_MANIFEST_URL;
     loadDeploymentManifest(manifestUrl).then((result) => {
-      if (!cancelled) {
-        setDeploymentState(result);
-        if (
-          !hasAutoSelectedLiveRef.current &&
-          result.status === "loaded" &&
-          resolveCardanoEndpoint(runtimeSettings.cardano).configured
-        ) {
-          hasAutoSelectedLiveRef.current = true;
-          setAppMode("live");
-        }
-      }
+      if (!cancelled) setDeploymentState(result);
     });
     return () => {
       cancelled = true;
     };
-  }, [runtimeSettings.cardano]);
+  }, []);
 
   useEffect(() => {
     try {
@@ -349,41 +275,10 @@ export function useEscrowApp(): UseEscrowAppReturn {
     }
   }, []);
 
-  // Re-initialize live Midnight engine whenever Midnight runtime settings change.
-  useEffect(() => {
-    liveEngineRef.current = createPrivacyEngine(runtimeSettings.midnight, "live");
-  }, [runtimeSettings.midnight]);
-
-  const initializeDemoSandbox = useCallback(async () => {
-    const freshEngine = createPrivacyEngine(runtimeSettings.midnight, "demo");
-    demoEngineRef.current = freshEngine;
-    const seeded = await createSeededSandbox(freshEngine, deploymentState.defaults);
-    setDemoDeals([...seeded.deals]);
-    setDemoHoldbacks([...seeded.holdbacks]);
-    setDemoBalances(seeded.balances);
-    setSelectedDealId((prev) => prev ?? seeded.deals[0]?.dealId ?? null);
-  }, [deploymentState.defaults, runtimeSettings.midnight]);
-
-  useEffect(() => {
-    let active = true;
-    const freshEngine = createPrivacyEngine(runtimeSettings.midnight, "demo");
-    createSeededSandbox(freshEngine, deploymentState.defaults).then((seeded) => {
-      if (!active) return;
-      demoEngineRef.current = freshEngine;
-      setDemoDeals([...seeded.deals]);
-      setDemoHoldbacks([...seeded.holdbacks]);
-      setDemoBalances(seeded.balances);
-      setSelectedDealId((prev) => prev ?? seeded.deals[0]?.dealId ?? null);
-    });
-    return () => {
-      active = false;
-    };
-  }, [deploymentState.defaults, runtimeSettings.midnight]);
-
   const refreshMidnightDiagnostics = useCallback(async () => {
-    const diag = await getActiveEngine().checkLiveConnectivity();
+    const diag = await createPrivacyEngine(runtimeSettings.midnight, "live").checkLiveConnectivity();
     setMidnightDiagnostics(diag);
-  }, [getActiveEngine]);
+  }, [runtimeSettings.midnight]);
 
   useEffect(() => {
     if (runtimeSettings.midnight.mode === "live") {
@@ -391,7 +286,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
     } else {
       setMidnightDiagnostics(null);
     }
-  }, [refreshMidnightDiagnostics, runtimeSettings.midnight.mode, appMode]);
+  }, [refreshMidnightDiagnostics, runtimeSettings.midnight.mode]);
 
   const updateRuntimeSettings = useCallback(
     (next: RuntimeSettings) => {
@@ -439,11 +334,22 @@ export function useEscrowApp(): UseEscrowAppReturn {
       setWalletState({ status: "connecting", walletName: meta?.name ?? walletId });
       try {
         const wallet = await BrowserWallet.enable(walletId);
-        const [address, networkId, balances] = await Promise.all([
+        const networkId = await wallet.getNetworkId();
+        if (networkId !== 0) {
+          throw new Error("Switch your wallet to Cardano Preprod before connecting.");
+        }
+        const [address, balances] = await Promise.all([
           wallet.getChangeAddress(),
-          wallet.getNetworkId(),
           refreshWalletBalances(wallet),
         ]);
+        const [first] = await wallet.getUtxos();
+        if (!first) throw new Error("Fund this wallet on Cardano Preprod before connecting.");
+        const provider = createCardanoProvider(runtimeSettings.cardano);
+        const outputs = await provider.fetchUTxOs(first.input.txHash, first.input.outputIndex);
+        if (!outputs.some(o => o.input.txHash === first.input.txHash &&
+          o.input.outputIndex === first.input.outputIndex && o.output.address === first.output.address)) {
+          throw new Error("Cannot verify this wallet on Preprod. Check the wallet network.");
+        }
         const credential = credentialFromAddress(address);
         setWalletState({
           status: "connected",
@@ -456,14 +362,10 @@ export function useEscrowApp(): UseEscrowAppReturn {
           balances,
           wallet,
         });
-        setAppMode("live");
         pushActivity({
-          kind: networkId === 0 ? "success" : "error",
+          kind: "success",
           title: `Connected ${meta?.name ?? walletId}`,
-          detail:
-            networkId === 0
-              ? `Preprod wallet ready (${formatTokenAmount(balances.tUsdcx, "tUSDCx")}).`
-              : "Wallet is connected to Mainnet (networkId=1). Switch wallet to Cardano Preprod.",
+          detail: `Testnet wallet connected (${formatTokenAmount(balances.tUsdcx, "tUSDCx")}). Confirm Preprod in your wallet.`,
           isLiveTx: false,
         });
       } catch (error) {
@@ -471,22 +373,21 @@ export function useEscrowApp(): UseEscrowAppReturn {
         const message = error instanceof Error ? error.message : String(error);
         pushActivity({
           kind: "error",
-          title: "Wallet connection cancelled",
+          title: "Wallet connection failed",
           detail: message,
           isLiveTx: false,
         });
       }
     },
-    [detectedWallets, pushActivity, refreshWalletBalances],
+    [detectedWallets, pushActivity, refreshWalletBalances, runtimeSettings.cardano],
   );
 
   const disconnectWallet = useCallback(() => {
     setWalletState({ status: "disconnected" });
-    setAppMode("demo");
     pushActivity({
       kind: "info",
       title: "Wallet disconnected",
-      detail: "Switched back to Interactive Preprod Sandbox mode.",
+      detail: "Preprod contracts remain visible without a wallet.",
       isLiveTx: false,
     });
   }, [pushActivity]);
@@ -497,7 +398,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
     ): { escrow: EscrowContract; provider: ReturnType<typeof createCardanoProvider> } => {
       if (deploymentState.status !== "loaded") {
         throw new Error(
-          "Live Preprod deployment manifest is not synced yet. Deploy Preprod contracts or switch to Interactive Sandbox mode.",
+          "Live Preprod deployment manifest is not synced yet.",
         );
       }
       const endpoint = resolveCardanoEndpoint(runtimeSettings.cardano);
@@ -536,7 +437,9 @@ export function useEscrowApp(): UseEscrowAppReturn {
   const connectedWallet =
     walletState.status === "connected" ? walletState.wallet : null;
 
+  const refreshGeneration = useRef(0);
   const refreshLiveState = useCallback(async () => {
+    const generation = ++refreshGeneration.current;
     if (deploymentState.status !== "loaded") {
       setLiveDeals([]);
       setLiveHoldbacks([]);
@@ -546,12 +449,12 @@ export function useEscrowApp(): UseEscrowAppReturn {
 
     const endpoint = resolveCardanoEndpoint(runtimeSettings.cardano);
     if (!endpoint.configured) {
+      setIsLoadingChain(false);
       setChainError(`${endpoint.label} needs an API key to query Cardano Preprod.`);
       return;
     }
 
     setIsLoadingChain(true);
-    setChainError(null);
     try {
       const provider = createCardanoProvider(runtimeSettings.cardano);
       const { deployment } = deploymentState;
@@ -564,20 +467,10 @@ export function useEscrowApp(): UseEscrowAppReturn {
       const settingsUtxo = await findSettingsUtxo(provider, settingsRef);
       const vestingList = await listVestingHoldbacks(provider, 0);
 
-      let decodedConfig: EscrowConfig | null = null;
-      if (settingsUtxo?.output.plutusData) {
-        const decoded = decodeProtocolSettingsUtxo(settingsUtxo.output.plutusData, 0);
-        decodedConfig = decoded.state.current;
-        setLiveConfig(decodedConfig);
-      }
-
-      const allowedUnits = new Set(
-        (decodedConfig?.allowedStablecoins ?? [
-          deployment.stablecoins.officialUsdcx,
-          deployment.stablecoins.testUsdcx,
-        ]).map((coin) => assetClassUnit(coin).toLowerCase()),
-      );
-      const protocolHoldbacks = vestingList.filter((entry) => {
+      if (!settingsUtxo?.output.plutusData) throw new Error("Protocol settings unavailable.");
+      const config = decodeProtocolSettingsUtxo(settingsUtxo.output.plutusData, 0).state.current;
+      const allowedUnits = new Set(config.allowedStablecoins.map((coin) => assetClassUnit(coin).toLowerCase()));
+      const candidates = vestingList.filter((entry) => {
         if (entry.datum.vesting.length !== 1) return false;
         const asset = entry.datum.vesting[0]!;
         const unit = assetClassUnit({
@@ -601,6 +494,15 @@ export function useEscrowApp(): UseEscrowAppReturn {
       });
 
       const parsedDeals = await escrow.listDeals();
+      const protocolHoldbacks = [];
+      for (const candidate of candidates) {
+        if (await originatedInVault(provider, deployment.escrowVault, candidate)) {
+          protocolHoldbacks.push(candidate);
+        }
+      }
+      if (generation !== refreshGeneration.current) return;
+      setChainError(null);
+      setLiveConfig(config);
       const currentVaults = privateVaultsRef.current;
       const mappedDeals: UnifiedDeal[] = parsedDeals.map((parsed) => ({
         dealId: parsed.datum.dealId,
@@ -611,7 +513,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
         outputIndex: parsed.outputIndex,
         source: "live",
         parsedUtxo: parsed,
-        privateVault: currentVaults[parsed.datum.dealId] ?? null,
+        privateVault: currentVaults?.[parsed.datum.dealId] ?? null,
       }));
 
       setLiveDeals(mappedDeals);
@@ -639,7 +541,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
       if (connectedWallet) {
         const balances = await refreshWalletBalances(connectedWallet);
         setWalletState((prev) => {
-          if (prev.status !== "connected") return prev;
+          if (prev.status !== "connected" || prev.wallet !== connectedWallet) return prev;
           if (
             prev.balances.lovelace === balances.lovelace &&
             prev.balances.tUsdcx === balances.tUsdcx &&
@@ -652,9 +554,9 @@ export function useEscrowApp(): UseEscrowAppReturn {
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      setChainError(message);
+      if (generation === refreshGeneration.current) setChainError(message);
     } finally {
-      setIsLoadingChain(false);
+      if (generation === refreshGeneration.current) setIsLoadingChain(false);
     }
   }, [
     connectedWallet,
@@ -664,18 +566,48 @@ export function useEscrowApp(): UseEscrowAppReturn {
   ]);
 
   useEffect(() => {
-    if (appMode === "live" && deploymentState.status === "loaded") {
+    if (deploymentState.status === "loaded") {
       void refreshLiveState();
+      const timer = window.setInterval(() => {
+        if (!document.hidden) void refreshLiveState();
+      }, 90_000);
+      return () => window.clearInterval(timer);
     }
-  }, [appMode, deploymentState.status, refreshLiveState]);
+  }, [deploymentState.status, refreshLiveState]);
 
-  const protocolConfig: EscrowConfig = useMemo(() => {
-    if (appMode === "live" && liveConfig) return liveConfig;
-    return buildDemoProtocolConfig(deploymentState.defaults, demoParties);
-  }, [appMode, demoParties, deploymentState.defaults, liveConfig]);
+  const submitted = activityLog.find(entry => entry.txHash && entry.kind === "success")?.txHash;
+  useEffect(() => {
+    if (!submitted) return;
+    const provider = createCardanoProvider(runtimeSettings.cardano);
+    let stopped = false;
+    let attempts = 0;
+    let timer: number;
+    const confirm = async () => {
+      try {
+        const tx = await provider.fetchTxInfo(submitted);
+        if (stopped) return;
+        if (tx.hash === submitted && tx.block) {
+          if (tx.validContract === false) {
+            pushActivity({ kind: "error", title: "Contract execution failed", detail: "Check the Preprod transaction.", txHash: submitted, isLiveTx: true });
+          }
+          void refreshLiveState();
+          return;
+        }
+      } catch {
+        // The indexer may not have the submitted transaction yet.
+      }
+      if (!stopped && ++attempts < 12) timer = window.setTimeout(confirm, 10_000);
+    };
+    timer = window.setTimeout(confirm, 10_000);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [submitted, refreshLiveState, runtimeSettings.cardano, pushActivity]);
 
-  const deals = appMode === "live" ? liveDeals : demoDeals;
-  const holdbacks = appMode === "live" ? liveHoldbacks : demoHoldbacks;
+  const protocolConfig = liveConfig;
+  const deals = liveDeals;
+  const holdbacks = liveHoldbacks;
 
   useEffect(() => {
     if (deals.length === 0) return;
@@ -684,173 +616,28 @@ export function useEscrowApp(): UseEscrowAppReturn {
     }
   }, [deals, selectedDealId]);
 
-  const activeBalances =
-    appMode === "live" && walletState.status === "connected"
-      ? walletState.balances
-      : demoBalances;
-
-  const activeAddress = useMemo(() => {
-    if (appMode === "live" && walletState.status === "connected") {
-      return walletState.address;
-    }
-    if (demoRole === "seller") return demoParties.seller.address;
-    if (demoRole === "arbiter") return demoParties.arbiter.address;
-    return demoParties.buyer.address;
-  }, [appMode, demoParties, demoRole, walletState]);
+  const activeBalances = walletState.status === "connected" ? walletState.balances : { lovelace: 0n, tUsdcx: 0n, usdcx: 0n };
+  const activeAddress = walletState.status === "connected" ? walletState.address : "";
 
   const assertLiveAttestorSeedMatches = useCallback(() => {
-    if (appMode !== "live" || deploymentState.status !== "loaded") return;
+    if (deploymentState.status !== "loaded") throw new Error("Preprod deployment is unavailable.");
     const matched = checkAttestorSeedMatch(
       runtimeSettings.midnight.attestorSeed,
       deploymentState.deployment.midnightGate.attestorPks,
     );
     if (!matched) {
       throw new Error(
-        "Configured Midnight attestor seed does not match the deployed Preprod midnight_gate keys. Update Attestor seed in Provider settings.",
+        "The configured attestor does not match this Preprod deployment.",
       );
     }
-  }, [appMode, deploymentState, runtimeSettings.midnight.attestorSeed]);
+  }, [deploymentState, runtimeSettings.midnight.attestorSeed]);
 
   const buildFreshKycAttestation = useCallback(
-    async (
-      deal: UnifiedDeal,
-      role: "buyer" | "seller",
-    ): Promise<{ readonly attestation: MidnightAttestation; readonly newlyProved: boolean }> => {
+    async (engine: MidnightPrivacyEngine, deal: UnifiedDeal, role: "buyer" | "seller") => {
       assertLiveAttestorSeedMatches();
-      const engine = getActiveEngine();
-      const snapshot = engine.getDealLedgerSnapshot(deal.dealId);
-      const roleAlreadyProved =
-        role === "buyer" ? snapshot.buyerCompliant : snapshot.sellerCompliant;
-
-      const existing = deal.privateVault?.attestations.find(
-        (att) =>
-          att.actionCode === MIDNIGHT_ACTION_CODES.KYC_COMPLIANCE &&
-          att.termsHash.toLowerCase() === deal.datum.termsHash.toLowerCase(),
-      );
-
-      if (roleAlreadyProved && existing) {
-        return { attestation: existing, newlyProved: false };
-      }
-
-      const partySecrets =
-        deal.privateVault?.partySecrets ?? deriveDealPartySecrets(deal.dealId);
-      const registry = buildDealKycRegistry({
-        dealIdHex: deal.dealId,
-        partySecrets,
-      });
-
-      try {
-        const res = await engine.proveCompliance({
-          dealId: deal.dealId,
-          role,
-          issuerRootHex: registry.tree.issuerRootHex,
-          credential: registry.getCredential(role),
-          termsHashHex: deal.datum.termsHash,
-        });
-        return { attestation: res.attestation, newlyProved: true };
-      } catch {
-        if (existing) {
-          return { attestation: existing, newlyProved: false };
-        }
-        // Fallback when a live deal was created in a prior browser session absent from local engine memory.
-        const attestors = resolveEngineAttestorKeyPairs(runtimeSettings.midnight, appMode);
-        const subjectSecretHex =
-          role === "buyer" ? partySecrets.buyerSecretHex : partySecrets.sellerSecretHex;
-        const nullifierHex = computeCompactComplianceNullifier(
-          deal.dealId,
-          role,
-          subjectSecretHex,
-        );
-        const messageHashHex = buildMidnightGateMessageHex({
-          networkId: 0,
-          dealId: deal.dealId,
-          actionCode: MIDNIGHT_ACTION_CODES.KYC_COMPLIANCE,
-          termsHash: deal.datum.termsHash,
-          payloadHash: nullifierHex,
-        });
-        return {
-          newlyProved: true,
-          attestation: {
-            networkId: 0,
-            dealId: deal.dealId,
-            actionCode: MIDNIGHT_ACTION_CODES.KYC_COMPLIANCE,
-            termsHash: deal.datum.termsHash,
-            payloadHash: nullifierHex,
-            signatures: createThresholdAttestationSignatures(messageHashHex, attestors, 2),
-            messageHashHex,
-            midnightCommitmentHex: nullifierHex,
-            mode: runtimeSettings.midnight.mode,
-            circuitName: "proveCompliance",
-            proofStatus: "local-sim",
-            issuedAtIso: new Date().toISOString(),
-          },
-        };
-      }
+      return getKycAttestation(engine, deal, role);
     },
-    [appMode, assertLiveAttestorSeedMatches, getActiveEngine, runtimeSettings.midnight],
-  );
-
-  const buildVerdictAttestation = useCallback(
-    async (
-      deal: UnifiedDeal,
-      buyerBps: number,
-      sellerBps: number,
-      ruling: VerdictRuling,
-    ): Promise<{ verdictHashHex: string; attestation: MidnightAttestation }> => {
-      assertLiveAttestorSeedMatches();
-      const engine = getActiveEngine();
-      const partySecrets =
-        deal.privateVault?.partySecrets ?? deriveDealPartySecrets(deal.dealId);
-
-      try {
-        const res = await engine.commitVerdict({
-          dealId: deal.dealId,
-          buyerBps,
-          sellerBps,
-          ruling,
-          arbiterSecretHex: partySecrets.arbiterSecretHex,
-          termsHashHex: deal.datum.termsHash,
-        });
-        return {
-          verdictHashHex: res.verdictHashHex,
-          attestation: res.attestation,
-        };
-      } catch {
-        const verdictHashHex = blake2b256Hex(canonicalJsonBytes(ruling));
-        const verdictCommitmentHex = computeVerdictCommitment(
-          deal.dealId,
-          buyerBps,
-          sellerBps,
-          verdictHashHex,
-        );
-        const messageHashHex = buildMidnightGateMessageHex({
-          networkId: 0,
-          dealId: deal.dealId,
-          actionCode: MIDNIGHT_ACTION_CODES.DISPUTE_VERDICT,
-          termsHash: deal.datum.termsHash,
-          payloadHash: verdictCommitmentHex,
-        });
-        const attestors = resolveEngineAttestorKeyPairs(runtimeSettings.midnight, appMode);
-        return {
-          verdictHashHex,
-          attestation: {
-            networkId: 0,
-            dealId: deal.dealId,
-            actionCode: MIDNIGHT_ACTION_CODES.DISPUTE_VERDICT,
-            termsHash: deal.datum.termsHash,
-            payloadHash: verdictCommitmentHex,
-            signatures: createThresholdAttestationSignatures(messageHashHex, attestors, 2),
-            messageHashHex,
-            midnightCommitmentHex: verdictCommitmentHex,
-            mode: runtimeSettings.midnight.mode,
-            circuitName: "commitVerdict",
-            proofStatus: "local-sim",
-            issuedAtIso: new Date().toISOString(),
-          },
-        };
-      }
-    },
-    [appMode, assertLiveAttestorSeedMatches, getActiveEngine, runtimeSettings.midnight],
+    [assertLiveAttestorSeedMatches],
   );
 
   const mintFaucet = useCallback(
@@ -858,17 +645,6 @@ export function useEscrowApp(): UseEscrowAppReturn {
       const units = BigInt(Math.round(amountUsd)) * 1_000_000n;
       setBusyAction("faucet");
       try {
-        if (appMode === "demo") {
-          setDemoBalances((prev) => ({ ...prev, tUsdcx: prev.tUsdcx + units }));
-          pushActivity({
-            kind: "success",
-            title: `Minted ${formatTokenAmount(units, "tUSDCx")}`,
-            detail: "Credited to Sandbox wallet via 3scrow test_stablecoin faucet.",
-            txHash: fakeDemoTxHash(`faucet-${amountUsd}`),
-            isLiveTx: false,
-          });
-          return;
-        }
 
         if (walletState.status !== "connected") {
           throw new Error("Connect a Cardano Preprod CIP-30 wallet to mint live tUSDCx.");
@@ -907,20 +683,19 @@ export function useEscrowApp(): UseEscrowAppReturn {
           kind: "error",
           title: "Faucet mint failed",
           detail: message,
-          isLiveTx: appMode === "live",
+          isLiveTx: true,
         });
       } finally {
         setBusyAction(null);
       }
     },
-    [appMode, pushActivity, refreshLiveState, runtimeSettings.cardano, walletState],
+    [pushActivity, refreshLiveState, runtimeSettings.cardano, walletState],
   );
 
   const createDeal = useCallback(
     async (form: CreateDealFormInput): Promise<string> => {
       setBusyAction("create-deal");
       try {
-        const engine = getActiveEngine();
         const stablecoin =
           form.stablecoinSymbol === "USDCx"
             ? {
@@ -939,7 +714,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
         const parsedMilestones = form.milestones.map((m, idx) => {
           const amount = parseStablecoinUnits(m.amountUsd, 6);
           if (amount <= 0n) {
-            throw new Error(`Milestone ${idx + 1} must be greater than $0.00`);
+            throw new Error(`Milestone ${idx + 1} must be positive`);
           }
           if (!Number.isFinite(m.deadlineDays) || m.deadlineDays < 1) {
             throw new Error(`Milestone ${idx + 1} deadline must be at least 1 day from now`);
@@ -951,20 +726,22 @@ export function useEscrowApp(): UseEscrowAppReturn {
             );
           }
           prevDeadline = deadline;
+          const spec = {
+            title: m.title.trim(),
+            deliverables: m.deliverables.trim(),
+            acceptanceCriteria: m.acceptanceCriteria.trim(),
+          };
           return {
+            ...spec,
             index: idx,
-            title: m.title.trim() || `Milestone ${idx + 1}`,
-            deliverables:
-              m.deliverables.trim() || "Milestone deliverables per confidential NDA.",
-            acceptanceCriteria:
-              m.acceptanceCriteria.trim() || "Buyer verification within inspection window.",
             amount,
             deadline,
-            specHash: hashMilestoneSpec(m),
+            specHash: hashMilestoneSpec(spec),
           };
         });
 
         const totalAmount = parsedMilestones.reduce((acc, m) => acc + m.amount, 0n);
+        if (!protocolConfig) throw new Error("Preprod settings unavailable.");
         const inspectionPeriodMs = Math.max(
           protocolConfig.minInspectionMs,
           Math.round(form.inspectionPeriodHours * 3_600_000),
@@ -978,145 +755,20 @@ export function useEscrowApp(): UseEscrowAppReturn {
             ? { address: form.brokerAddress.trim(), feeBps: form.brokerFeeBps }
             : null;
 
-        if (appMode === "demo") {
-          const dealId = blake2b256Hex(
-            utf8ToBytes(`3scrow-demo-create:${form.title}:${now}:${randomHex(8)}`),
-          );
-          const keys = deriveDealViewingKeys(dealId);
-          const partySecrets = deriveDealPartySecrets(dealId);
-          const partyCommitments = computeDealPartyCommitments(partySecrets);
-          const kycRegistry = buildDealKycRegistry({
-            dealIdHex: dealId,
-            partySecrets,
-            buyerLabel: form.buyerLegalName.trim() || demoParties.buyer.label,
-            sellerLabel: form.sellerLegalName.trim() || demoParties.seller.label,
-          });
-          const sellerAddr = form.sellerAddress.trim() || demoParties.seller.address;
-          const arbiterAddr = form.arbiterAddress.trim() || demoParties.arbiter.address;
-
-          const terms: PrivateDealTerms = {
-            dealId,
-            title: form.title.trim(),
-            description: form.description.trim(),
-            ndaText: form.ndaText.trim(),
-            governingLaw: form.governingLaw.trim() || "State of Delaware, United States",
-            buyerLegalName: form.buyerLegalName.trim() || demoParties.buyer.label,
-            sellerLegalName: form.sellerLegalName.trim() || demoParties.seller.label,
-            milestones: parsedMilestones.map((m) => ({
-              index: m.index,
-              title: m.title,
-              deliverables: m.deliverables,
-              acceptanceCriteria: m.acceptanceCriteria,
-              amountBaseUnits: m.amount.toString(),
-            })),
-            createdAtIso: new Date(now).toISOString(),
-          };
-
-          const committed = await engine.commitDealTerms({
-            dealId,
-            terms,
-            viewingKeys: keys.list,
-            buyerCommitHex: partyCommitments.buyerCommitHex,
-            sellerCommitHex: partyCommitments.sellerCommitHex,
-            arbiterCommitHex: partyCommitments.arbiterCommitHex,
-            createdAtIso: terms.createdAtIso,
-          });
-
-          const datum: EscrowDatum = {
-            dealId,
-            buyer: demoParties.buyer.credential,
-            buyerAddress: demoParties.buyer.address,
-            seller: credentialFromAddress(sellerAddr),
-            sellerAddress: sellerAddr,
-            arbiter: credentialFromAddress(arbiterAddr),
-            broker,
-            stablecoin,
-            totalAmount,
-            milestones: parsedMilestones.map((m) => ({
-              amount: m.amount,
-              specHash: m.specHash,
-              deadline: m.deadline,
-              released: false,
-            })),
-            currentMilestone: 0,
-            inspectionPeriodMs,
-            holdbackBps,
-            holdbackDurationMs,
-            requireMidnightKyc: form.requireMidnightKyc,
-            termsHash: committed.termsCommitmentHex,
-            minAdaLovelace: DEFAULT_ESCROW_MIN_ADA,
-            protocolFeeBps: protocolConfig.protocolFeeBps,
-            feeTreasury: protocolConfig.feeTreasury,
-            midnightGate: protocolConfig.midnightGate,
-            disputeTimeoutMs: protocolConfig.disputeTimeoutMs,
-            vestingScriptHash: protocolConfig.vestingScriptHash,
-            status: { kind: "AwaitingFunding" },
-          };
-
-          const vault: DealPrivateVault = {
-            dealId,
-            bundle: committed.bundle,
-            viewingKeys: keys.record,
-            partySecrets,
-            partyCommitments,
-            kycMerkle: kycRegistry.audit,
-            evidenceEnvelopes: [],
-            verdictRuling: null,
-            attestations: [],
-            ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
-          };
-
-          const txHash = fakeDemoTxHash(`create-${dealId}`);
-          const newDeal: UnifiedDeal = {
-            dealId,
-            datum,
-            remainingStablecoin: 0n,
-            lovelace: DEFAULT_ESCROW_MIN_ADA,
-            txHash,
-            outputIndex: 0,
-            source: "demo",
-            privateVault: vault,
-          };
-
-          setDemoDeals((prev) => [newDeal, ...prev]);
-          setSelectedDealId(dealId);
-          setActiveTab("dashboard");
-          pushActivity({
-            kind: "success",
-            title: `Created deal: ${terms.title}`,
-            detail:
-              "Encrypted NDA via Midnight AES-256-GCM, committed party identities, and anchored terms_hash.",
-            txHash,
-            isLiveTx: false,
-            midnightProofStatus: committed.proofStatus,
-          });
-          return dealId;
-        }
-
         if (walletState.status !== "connected") {
           throw new Error("Connect a Preprod CIP-30 wallet before creating a live deal.");
         }
+        if (form.requireMidnightKyc) assertLiveAttestorSeedMatches();
         const { escrow } = createLiveEscrowClient(walletState.wallet);
         const utxos = await walletState.wallet.getUtxos();
         const seedUtxo = pickSeedUtxo(utxos);
         const dealId = computeDealId(seedUtxo.input.txHash, seedUtxo.input.outputIndex);
-        const partySeed = `live:${walletState.address}`;
-        const keys = deriveDealViewingKeys(dealId, partySeed);
-        const partySecrets = deriveDealPartySecrets(dealId, partySeed);
-        const partyCommitments = computeDealPartyCommitments(partySecrets);
-        const kycRegistry = buildDealKycRegistry({
-          dealIdHex: dealId,
-          partySecrets,
-          buyerLabel: form.buyerLegalName.trim() || undefined,
-          sellerLabel: form.sellerLegalName.trim() || undefined,
-        });
-
         const terms: PrivateDealTerms = {
           dealId,
           title: form.title.trim(),
           description: form.description.trim(),
           ndaText: form.ndaText.trim(),
-          governingLaw: form.governingLaw.trim() || "State of Delaware, United States",
+          governingLaw: form.governingLaw.trim(),
           buyerLegalName: form.buyerLegalName.trim() || undefined,
           sellerLegalName: form.sellerLegalName.trim() || undefined,
           milestones: parsedMilestones.map((m) => ({
@@ -1129,15 +781,11 @@ export function useEscrowApp(): UseEscrowAppReturn {
           createdAtIso: new Date(now).toISOString(),
         };
 
-        const committed = await engine.commitDealTerms({
-          dealId,
+        const { committed, vault } = await prepareLiveDeal(
+          runtimeSettings.midnight,
           terms,
-          viewingKeys: keys.list,
-          buyerCommitHex: partyCommitments.buyerCommitHex,
-          sellerCommitHex: partyCommitments.sellerCommitHex,
-          arbiterCommitHex: partyCommitments.arbiterCommitHex,
-          createdAtIso: terms.createdAtIso,
-        });
+          broker !== null,
+        );
 
         const arbiterCred = credentialFromAddress(form.arbiterAddress.trim());
         const created = await escrow.createDeal({
@@ -1162,25 +810,13 @@ export function useEscrowApp(): UseEscrowAppReturn {
         await created.built.sign();
         await created.built.submit();
 
-        const vault: DealPrivateVault = {
-          dealId,
-          bundle: committed.bundle,
-          viewingKeys: keys.record,
-          partySecrets,
-          partyCommitments,
-          kycMerkle: kycRegistry.audit,
-          evidenceEnvelopes: [],
-          verdictRuling: null,
-          attestations: [],
-          ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
-        };
         persistVault(dealId, vault);
         setSelectedDealId(dealId);
         setActiveTab("dashboard");
         pushActivity({
           kind: "success",
-          title: "Deal created on Preprod",
-          detail: `${terms.title} · ${formatUsd(totalAmount)} · Beacon NFT minted.`,
+          title: "Deal creation submitted on Preprod",
+          detail: `${terms.title} · ${formatTokenAmount(totalAmount, form.stablecoinSymbol)} · Beacon NFT minted.`,
           txHash: created.built.txHash,
           isLiveTx: true,
           midnightProofStatus: committed.proofStatus,
@@ -1193,7 +829,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
           kind: "error",
           title: "Create deal failed",
           detail: message,
-          isLiveTx: appMode === "live",
+          isLiveTx: true,
         });
         throw error;
       } finally {
@@ -1201,9 +837,9 @@ export function useEscrowApp(): UseEscrowAppReturn {
       }
     },
     [
-      appMode,
+      assertLiveAttestorSeedMatches,
+      runtimeSettings.midnight,
       createLiveEscrowClient,
-      demoParties,
       deploymentState.defaults,
       getActiveEngine,
       persistVault,
@@ -1230,68 +866,8 @@ export function useEscrowApp(): UseEscrowAppReturn {
         const engine = getActiveEngine();
         const deal = findDeal(dealId);
         const kycResult = deal.datum.requireMidnightKyc
-          ? await buildFreshKycAttestation(deal, "buyer")
+          ? await buildFreshKycAttestation(engine, deal, "buyer")
           : undefined;
-
-        if (appMode === "demo") {
-          const coin = describeStablecoin(deal.datum.stablecoin, deploymentState.defaults);
-          const isUsdcx = coin.symbol === "USDCx";
-          const available = isUsdcx ? demoBalances.usdcx : demoBalances.tUsdcx;
-          if (available < deal.datum.totalAmount) {
-            throw new Error(
-              `Insufficient ${coin.symbol} balance (${formatTokenAmount(available, coin.symbol)}). Use the Faucet bar to mint more tUSDCx.`,
-            );
-          }
-
-          const now = Date.now();
-          const txHash = fakeDemoTxHash(`fund-${dealId}`);
-          setDemoBalances((prev) =>
-            isUsdcx
-              ? { ...prev, usdcx: prev.usdcx - deal.datum.totalAmount }
-              : { ...prev, tUsdcx: prev.tUsdcx - deal.datum.totalAmount },
-          );
-          setDemoDeals((prev) =>
-            prev.map((item) => {
-              if (item.dealId !== dealId) return item;
-              const nextVault: DealPrivateVault | null = item.privateVault
-                ? {
-                    ...item.privateVault,
-                    attestations:
-                      kycResult?.newlyProved
-                        ? [...item.privateVault.attestations, kycResult.attestation]
-                        : item.privateVault.attestations,
-                    ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
-                  }
-                : null;
-              return {
-                ...item,
-                txHash,
-                remainingStablecoin: item.datum.totalAmount,
-                datum: {
-                  ...item.datum,
-                  status: {
-                    kind: "Funded",
-                    fundedAt: now,
-                    deliveredAt: null,
-                    deliveryHash: null,
-                  },
-                },
-                privateVault: nextVault,
-              };
-            }),
-          );
-          pushActivity({
-            kind: "success",
-            title: `Funded ${formatTokenAmount(deal.datum.totalAmount, coin.symbol)}`,
-            detail: deal.datum.requireMidnightKyc
-              ? "Depth-4 Merkle Midnight ZK-KYC attestation verified (actionCode=1, 2-of-3 Ed25519)."
-              : "Stablecoin locked inside Plutus V3 Escrow Vault.",
-            txHash,
-            isLiveTx: false,
-            midnightProofStatus: kycResult?.attestation.proofStatus,
-          });
-          return;
-        }
 
         if (walletState.status !== "connected" || !deal.parsedUtxo) {
           throw new Error("Connect a Preprod wallet to fund this live deal.");
@@ -1303,19 +879,13 @@ export function useEscrowApp(): UseEscrowAppReturn {
         await built.sign();
         await built.submit();
 
-        if (deal.privateVault && kycResult?.newlyProved) {
-          persistVault(dealId, {
-            ...deal.privateVault,
-            attestations: [...deal.privateVault.attestations, kycResult.attestation],
-            ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
-          });
-        }
+        if (kycResult?.newlyProved) persistVault(dealId, kycResult.vault);
 
         pushActivity({
           kind: "success",
-          title: "Deal funded on Preprod",
+          title: "Funding submitted on Preprod",
           detail: deal.datum.requireMidnightKyc
-            ? "Funds locked with Midnight Gate withdraw-0 ZK-KYC attestation."
+            ? "Preprod funds locked with a sample KYC attestation."
             : "Funds locked inside Cardano Escrow Vault.",
           txHash: built.txHash,
           isLiveTx: true,
@@ -1327,17 +897,15 @@ export function useEscrowApp(): UseEscrowAppReturn {
           kind: "error",
           title: "Fund escrow failed",
           detail: error instanceof Error ? error.message : String(error),
-          isLiveTx: appMode === "live",
+          isLiveTx: true,
         });
       } finally {
         setBusyAction(null);
       }
     },
     [
-      appMode,
       buildFreshKycAttestation,
       createLiveEscrowClient,
-      demoBalances,
       deploymentState.defaults,
       findDeal,
       getActiveEngine,
@@ -1353,34 +921,6 @@ export function useEscrowApp(): UseEscrowAppReturn {
       setBusyAction(`cancel:${dealId}`);
       try {
         const deal = findDeal(dealId);
-        if (appMode === "demo") {
-          const txHash = fakeDemoTxHash(`cancel-${dealId}`);
-          setDemoDeals((prev) =>
-            prev.map((item) =>
-              item.dealId === dealId
-                ? {
-                    ...item,
-                    txHash,
-                    settledOutcome: {
-                      kind: "Cancelled",
-                      settledAtMs: Date.now(),
-                      txHash,
-                      summary:
-                        "Cancelled prior to funding. State-Thread NFT burned and min-ADA returned to buyer.",
-                    },
-                  }
-                : item,
-            ),
-          );
-          pushActivity({
-            kind: "info",
-            title: "Unfunded deal cancelled",
-            detail: "State-Thread beacon NFT burned; min-ADA deposit returned to buyer.",
-            txHash,
-            isLiveTx: false,
-          });
-          return;
-        }
 
         if (walletState.status !== "connected" || !deal.parsedUtxo) {
           throw new Error("Connect a Preprod wallet to cancel this deal.");
@@ -1402,13 +942,13 @@ export function useEscrowApp(): UseEscrowAppReturn {
           kind: "error",
           title: "Cancel deal failed",
           detail: error instanceof Error ? error.message : String(error),
-          isLiveTx: appMode === "live",
+          isLiveTx: true,
         });
       } finally {
         setBusyAction(null);
       }
     },
-    [appMode, createLiveEscrowClient, findDeal, pushActivity, refreshLiveState, walletState],
+    [createLiveEscrowClient, findDeal, pushActivity, refreshLiveState, walletState],
   );
 
   const markDelivered = useCallback(
@@ -1420,66 +960,18 @@ export function useEscrowApp(): UseEscrowAppReturn {
         const artifactDigestHex = blake2b256Hex(
           utf8ToBytes(artifactNote.trim() || `delivery:${dealId}:m${deal.datum.currentMilestone}`),
         );
-        const partySecrets =
-          deal.privateVault?.partySecrets ?? deriveDealPartySecrets(dealId);
-
-        let deliveryHashHex = artifactDigestHex;
-        let deliveryAttestation: MidnightAttestation | undefined;
-        try {
-          const committed = await engine.commitDelivery({
-            dealId,
-            milestoneIdx: deal.datum.currentMilestone,
-            artifactDigestHex,
-            sellerSecretHex: partySecrets.sellerSecretHex,
-            termsHashHex: deal.datum.termsHash,
-          });
-          deliveryHashHex = committed.deliveryCommitmentHex;
-          deliveryAttestation = committed.attestation;
-        } catch {
-          // Deal created outside current local Midnight session; fall back to direct artifact digest.
-        }
-
-        if (appMode === "demo") {
-          const now = Date.now();
-          const txHash = fakeDemoTxHash(`deliver-${dealId}`);
-          setDemoDeals((prev) =>
-            prev.map((item) => {
-              if (item.dealId !== dealId || item.datum.status.kind !== "Funded") return item;
-              return {
-                ...item,
-                txHash,
-                datum: {
-                  ...item.datum,
-                  status: {
-                    kind: "Funded",
-                    fundedAt: item.datum.status.fundedAt,
-                    deliveredAt: now,
-                    deliveryHash: deliveryHashHex,
-                  },
-                },
-                privateVault: item.privateVault
-                  ? {
-                      ...item.privateVault,
-                      attestations: deliveryAttestation
-                        ? [...item.privateVault.attestations, deliveryAttestation]
-                        : item.privateVault.attestations,
-                      ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
-                    }
-                  : null,
-              };
-            }),
-          );
-          pushActivity({
-            kind: "success",
-            title: `Milestone ${deal.datum.currentMilestone + 1} marked delivered`,
-            detail:
-              "Seller party commitment authenticated; 32-byte delivery hash anchored on-chain.",
-            txHash,
-            isLiveTx: false,
-            midnightProofStatus: deliveryAttestation?.proofStatus,
-          });
-          return;
-        }
+        const vault = deal.privateVault ? await openDealVault(engine, deal) : null;
+        const delivery = vault
+          ? await engine.commitDelivery({
+              dealId,
+              milestoneIdx: deal.datum.currentMilestone,
+              artifactDigestHex,
+              sellerSecretHex: vault.partySecrets.sellerSecretHex,
+              termsHashHex: deal.datum.termsHash,
+            })
+          : null;
+        const deliveryHashHex = delivery?.deliveryCommitmentHex ?? artifactDigestHex;
+        const deliveryAttestation = delivery?.attestation;
 
         if (walletState.status !== "connected" || !deal.parsedUtxo) {
           throw new Error("Connect the Seller Preprod wallet to mark delivered.");
@@ -1493,14 +985,19 @@ export function useEscrowApp(): UseEscrowAppReturn {
           persistVault(dealId, {
             ...deal.privateVault,
             attestations: [...deal.privateVault.attestations, deliveryAttestation],
-            ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
+            ledgerSnapshot: {
+              ...deal.privateVault.ledgerSnapshot,
+              deliveryCommitmentHex: deliveryHashHex,
+            },
           });
         }
 
         pushActivity({
           kind: "success",
           title: "Delivery recorded on Preprod",
-          detail: "Buyer inspection countdown is now active.",
+          detail: delivery
+            ? "Buyer inspection is now active."
+            : "Cardano recorded the delivery digest. This browser has no private keys for a Midnight commitment.",
           txHash: built.txHash,
           isLiveTx: true,
           midnightProofStatus: deliveryAttestation?.proofStatus,
@@ -1511,14 +1008,13 @@ export function useEscrowApp(): UseEscrowAppReturn {
           kind: "error",
           title: "Mark delivered failed",
           detail: error instanceof Error ? error.message : String(error),
-          isLiveTx: appMode === "live",
+          isLiveTx: true,
         });
       } finally {
         setBusyAction(null);
       }
     },
     [
-      appMode,
       createLiveEscrowClient,
       findDeal,
       getActiveEngine,
@@ -1538,59 +1034,8 @@ export function useEscrowApp(): UseEscrowAppReturn {
         const activeMilestone = deal.datum.milestones[deal.datum.currentMilestone];
         if (!activeMilestone) throw new Error("No active milestone found");
         const kycResult = deal.datum.requireMidnightKyc
-          ? await buildFreshKycAttestation(deal, "buyer")
+          ? await buildFreshKycAttestation(engine, deal, "buyer")
           : undefined;
-
-        if (appMode === "demo") {
-          const split = calcMilestoneSplit(
-            activeMilestone.amount,
-            deal.datum.protocolFeeBps,
-            deal.datum.broker,
-          );
-          const coin = describeStablecoin(deal.datum.stablecoin, deploymentState.defaults);
-          const txHash = fakeDemoTxHash(`approve-m-${dealId}`);
-          setDemoDeals((prev) =>
-            prev.map((item) => {
-              if (item.dealId !== dealId || item.datum.status.kind !== "Funded") return item;
-              return {
-                ...item,
-                txHash,
-                remainingStablecoin: item.remainingStablecoin - activeMilestone.amount,
-                datum: {
-                  ...item.datum,
-                  currentMilestone: item.datum.currentMilestone + 1,
-                  milestones: item.datum.milestones.map((m, idx) =>
-                    idx === item.datum.currentMilestone ? { ...m, released: true } : m,
-                  ),
-                  status: {
-                    kind: "Funded",
-                    fundedAt: item.datum.status.fundedAt,
-                    deliveredAt: null,
-                    deliveryHash: null,
-                  },
-                },
-                privateVault: item.privateVault
-                  ? {
-                      ...item.privateVault,
-                      attestations: kycResult?.newlyProved
-                        ? [...item.privateVault.attestations, kycResult.attestation]
-                        : item.privateVault.attestations,
-                      ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
-                    }
-                  : null,
-              };
-            }),
-          );
-          pushActivity({
-            kind: "success",
-            title: `Milestone ${deal.datum.currentMilestone + 1} approved & settled`,
-            detail: `Seller ${formatTokenAmount(split.sellerNet, coin.symbol)} · Treasury ${formatTokenAmount(split.protocolFee, coin.symbol)}${split.brokerFee > 0n ? ` · Broker ${formatTokenAmount(split.brokerFee, coin.symbol)}` : ""}.`,
-            txHash,
-            isLiveTx: false,
-            midnightProofStatus: kycResult?.attestation.proofStatus,
-          });
-          return;
-        }
 
         if (walletState.status !== "connected" || !deal.parsedUtxo) {
           throw new Error("Connect the Buyer Preprod wallet to approve this milestone.");
@@ -1601,6 +1046,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
         });
         await built.sign();
         await built.submit();
+        if (kycResult?.newlyProved) persistVault(dealId, kycResult.vault);
 
         pushActivity({
           kind: "success",
@@ -1616,19 +1062,19 @@ export function useEscrowApp(): UseEscrowAppReturn {
           kind: "error",
           title: "Approve milestone failed",
           detail: error instanceof Error ? error.message : String(error),
-          isLiveTx: appMode === "live",
+          isLiveTx: true,
         });
       } finally {
         setBusyAction(null);
       }
     },
     [
-      appMode,
       buildFreshKycAttestation,
       createLiveEscrowClient,
       deploymentState.defaults,
       findDeal,
       getActiveEngine,
+      persistVault,
       pushActivity,
       refreshLiveState,
       walletState,
@@ -1642,90 +1088,8 @@ export function useEscrowApp(): UseEscrowAppReturn {
         const engine = getActiveEngine();
         const deal = findDeal(dealId);
         const kycResult = deal.datum.requireMidnightKyc
-          ? await buildFreshKycAttestation(deal, "buyer")
+          ? await buildFreshKycAttestation(engine, deal, "buyer")
           : undefined;
-
-        if (appMode === "demo") {
-          const split = calcFinalSplit(
-            deal.remainingStablecoin,
-            deal.datum.protocolFeeBps,
-            deal.datum.broker,
-            deal.datum.holdbackBps,
-          );
-          const coin = describeStablecoin(deal.datum.stablecoin, deploymentState.defaults);
-          const now = Date.now();
-          const txHash = fakeDemoTxHash(`approve-final-${dealId}`);
-
-          if (split.holdbackAmount > 0n) {
-            const vestingDatum = buildHoldbackDatum({
-              seller: deal.datum.seller,
-              buyer: deal.datum.buyer,
-              stablecoin: deal.datum.stablecoin,
-              holdbackAmount: split.holdbackAmount,
-              startTime: now,
-              holdbackDurationMs: deal.datum.holdbackDurationMs,
-            });
-            setDemoHoldbacks((prev) => [
-              {
-                id: `${txHash}#3`,
-                txHash,
-                outputIndex: 3,
-                datum: vestingDatum,
-                currentLockedAmount: split.holdbackAmount,
-                source: "demo",
-                dealTitle: `Holdback from deal ${dealId.slice(0, 10)}…`,
-              },
-              ...prev,
-            ]);
-          }
-
-          setDemoDeals((prev) =>
-            prev.map((item) =>
-              item.dealId === dealId
-                ? {
-                    ...item,
-                    txHash,
-                    remainingStablecoin: 0n,
-                    datum: {
-                      ...item.datum,
-                      milestones: item.datum.milestones.map((m) => ({ ...m, released: true })),
-                    },
-                    privateVault: item.privateVault
-                      ? {
-                          ...item.privateVault,
-                          attestations: kycResult?.newlyProved
-                            ? [...item.privateVault.attestations, kycResult.attestation]
-                            : item.privateVault.attestations,
-                          ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
-                        }
-                      : null,
-                    settledOutcome: {
-                      kind: "ApprovedFinal",
-                      settledAtMs: now,
-                      txHash,
-                      summary:
-                        split.holdbackAmount > 0n
-                          ? `Final release settled: ${formatTokenAmount(split.immediateSeller, coin.symbol)} immediate to Seller + ${formatTokenAmount(split.holdbackAmount, coin.symbol)} locked in Linear Vesting.`
-                          : `Final release settled: ${formatTokenAmount(split.immediateSeller, coin.symbol)} to Seller. Beacon NFT burned.`,
-                    },
-                  }
-                : item,
-            ),
-          );
-
-          pushActivity({
-            kind: "success",
-            title:
-              split.holdbackAmount > 0n
-                ? "Final milestone approved + Linear Vesting locked"
-                : "Final milestone approved & deal closed",
-            detail: `Seller immediate ${formatTokenAmount(split.immediateSeller, coin.symbol)}${split.holdbackAmount > 0n ? ` · Vesting holdback ${formatTokenAmount(split.holdbackAmount, coin.symbol)}` : ""}.`,
-            txHash,
-            isLiveTx: false,
-            midnightProofStatus: kycResult?.attestation.proofStatus,
-          });
-          return;
-        }
 
         if (walletState.status !== "connected" || !deal.parsedUtxo) {
           throw new Error("Connect the Buyer Preprod wallet to approve final release.");
@@ -1736,6 +1100,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
         });
         await built.sign();
         await built.submit();
+        if (kycResult?.newlyProved) persistVault(dealId, kycResult.vault);
 
         pushActivity({
           kind: "success",
@@ -1753,19 +1118,19 @@ export function useEscrowApp(): UseEscrowAppReturn {
           kind: "error",
           title: "Approve final failed",
           detail: error instanceof Error ? error.message : String(error),
-          isLiveTx: appMode === "live",
+          isLiveTx: true,
         });
       } finally {
         setBusyAction(null);
       }
     },
     [
-      appMode,
       buildFreshKycAttestation,
       createLiveEscrowClient,
       deploymentState.defaults,
       findDeal,
       getActiveEngine,
+      persistVault,
       pushActivity,
       refreshLiveState,
       walletState,
@@ -1780,137 +1145,8 @@ export function useEscrowApp(): UseEscrowAppReturn {
         const deal = findDeal(dealId);
         // On-chain v0.2.0 auto_release requires ACTION_KYC_COMPLIANCE whenever requireMidnightKyc is true.
         const kycResult = deal.datum.requireMidnightKyc
-          ? await buildFreshKycAttestation(deal, "seller")
+          ? await buildFreshKycAttestation(engine, deal, "seller")
           : undefined;
-
-        if (appMode === "demo") {
-          const isFinal = deal.datum.currentMilestone === deal.datum.milestones.length - 1;
-          const coin = describeStablecoin(deal.datum.stablecoin, deploymentState.defaults);
-          const now = Date.now();
-          const txHash = fakeDemoTxHash(`auto-release-${dealId}`);
-
-          if (!isFinal) {
-            const activeMilestone = deal.datum.milestones[deal.datum.currentMilestone];
-            if (!activeMilestone) throw new Error("No active milestone found");
-            const split = calcMilestoneSplit(
-              activeMilestone.amount,
-              deal.datum.protocolFeeBps,
-              deal.datum.broker,
-            );
-            setDemoDeals((prev) =>
-              prev.map((item) => {
-                if (item.dealId !== dealId || item.datum.status.kind !== "Funded") return item;
-                return {
-                  ...item,
-                  txHash,
-                  remainingStablecoin: item.remainingStablecoin - activeMilestone.amount,
-                  datum: {
-                    ...item.datum,
-                    currentMilestone: item.datum.currentMilestone + 1,
-                    milestones: item.datum.milestones.map((m, idx) =>
-                      idx === item.datum.currentMilestone ? { ...m, released: true } : m,
-                    ),
-                    status: {
-                      kind: "Funded",
-                      fundedAt: item.datum.status.fundedAt,
-                      deliveredAt: null,
-                      deliveryHash: null,
-                    },
-                  },
-                  privateVault: item.privateVault
-                    ? {
-                        ...item.privateVault,
-                        attestations: kycResult?.newlyProved
-                          ? [...item.privateVault.attestations, kycResult.attestation]
-                          : item.privateVault.attestations,
-                        ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
-                      }
-                    : null,
-                };
-              }),
-            );
-            pushActivity({
-              kind: "success",
-              title: `Milestone ${deal.datum.currentMilestone + 1} auto-released`,
-              detail: `Inspection window elapsed. Seller ${formatTokenAmount(split.sellerNet, coin.symbol)} · Treasury ${formatTokenAmount(split.protocolFee, coin.symbol)}${deal.datum.requireMidnightKyc ? " · KYC gate verified" : ""}.`,
-              txHash,
-              isLiveTx: false,
-              midnightProofStatus: kycResult?.attestation.proofStatus,
-            });
-            return;
-          }
-
-          const split = calcFinalSplit(
-            deal.remainingStablecoin,
-            deal.datum.protocolFeeBps,
-            deal.datum.broker,
-            deal.datum.holdbackBps,
-          );
-          if (split.holdbackAmount > 0n) {
-            const vestingDatum = buildHoldbackDatum({
-              seller: deal.datum.seller,
-              buyer: deal.datum.buyer,
-              stablecoin: deal.datum.stablecoin,
-              holdbackAmount: split.holdbackAmount,
-              startTime: now,
-              holdbackDurationMs: deal.datum.holdbackDurationMs,
-            });
-            setDemoHoldbacks((prev) => [
-              {
-                id: `${txHash}#3`,
-                txHash,
-                outputIndex: 3,
-                datum: vestingDatum,
-                currentLockedAmount: split.holdbackAmount,
-                source: "demo",
-                dealTitle: `Holdback from deal ${dealId.slice(0, 10)}…`,
-              },
-              ...prev,
-            ]);
-          }
-          setDemoDeals((prev) =>
-            prev.map((item) =>
-              item.dealId === dealId
-                ? {
-                    ...item,
-                    txHash,
-                    remainingStablecoin: 0n,
-                    datum: {
-                      ...item.datum,
-                      milestones: item.datum.milestones.map((m) => ({ ...m, released: true })),
-                    },
-                    privateVault: item.privateVault
-                      ? {
-                          ...item.privateVault,
-                          attestations: kycResult?.newlyProved
-                            ? [...item.privateVault.attestations, kycResult.attestation]
-                            : item.privateVault.attestations,
-                          ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
-                        }
-                      : null,
-                    settledOutcome: {
-                      kind: "AutoReleased",
-                      settledAtMs: now,
-                      txHash,
-                      summary:
-                        split.holdbackAmount > 0n
-                          ? `Auto-released after inspection: ${formatTokenAmount(split.immediateSeller, coin.symbol)} to Seller + ${formatTokenAmount(split.holdbackAmount, coin.symbol)} locked in Linear Vesting.`
-                          : `Auto-released after inspection: ${formatTokenAmount(split.immediateSeller, coin.symbol)} to Seller. Beacon NFT burned.`,
-                    },
-                  }
-                : item,
-            ),
-          );
-          pushActivity({
-            kind: "success",
-            title: "Final Auto-Release settled",
-            detail: `Seller ${formatTokenAmount(split.immediateSeller, coin.symbol)}${deal.datum.requireMidnightKyc ? " · Midnight KYC gate (actionCode=1) verified" : ""}.`,
-            txHash,
-            isLiveTx: false,
-            midnightProofStatus: kycResult?.attestation.proofStatus,
-          });
-          return;
-        }
 
         if (walletState.status !== "connected" || !deal.parsedUtxo) {
           throw new Error("Connect the Seller Preprod wallet to trigger Auto-Release.");
@@ -1922,19 +1158,13 @@ export function useEscrowApp(): UseEscrowAppReturn {
         await built.sign();
         await built.submit();
 
-        if (deal.privateVault && kycResult?.newlyProved) {
-          persistVault(dealId, {
-            ...deal.privateVault,
-            attestations: [...deal.privateVault.attestations, kycResult.attestation],
-            ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
-          });
-        }
+        if (kycResult?.newlyProved) persistVault(dealId, kycResult.vault);
 
         pushActivity({
           kind: "success",
           title: "Auto-Release submitted on Preprod",
           detail: deal.datum.requireMidnightKyc
-            ? "Inspection window expired; funds released with Midnight KYC attestation (actionCode=1)."
+            ? "Inspection ended. Funds released with a sample KYC attestation."
             : "Inspection window expired; funds released to Seller.",
           txHash: built.txHash,
           isLiveTx: true,
@@ -1946,14 +1176,13 @@ export function useEscrowApp(): UseEscrowAppReturn {
           kind: "error",
           title: "Auto-Release failed",
           detail: error instanceof Error ? error.message : String(error),
-          isLiveTx: appMode === "live",
+          isLiveTx: true,
         });
       } finally {
         setBusyAction(null);
       }
     },
     [
-      appMode,
       buildFreshKycAttestation,
       createLiveEscrowClient,
       deploymentState.defaults,
@@ -1966,136 +1195,62 @@ export function useEscrowApp(): UseEscrowAppReturn {
     ],
   );
 
-  const encryptAndCommitEvidence = useCallback(
-    async (
-      deal: UnifiedDeal,
-      submittedBy: "buyer" | "seller",
-      payload: {
-        readonly summary: string;
-        readonly narrative: string;
-        readonly attachmentName?: string;
-      },
-    ) => {
-      const engine = getActiveEngine();
-      const keys = deal.privateVault?.viewingKeys ?? deriveDealViewingKeys(deal.dealId).record;
-      const partySecrets =
-        deal.privateVault?.partySecrets ?? deriveDealPartySecrets(deal.dealId);
-      const partySecretHex =
-        submittedBy === "seller" ? partySecrets.sellerSecretHex : partySecrets.buyerSecretHex;
-
+  const prepareEvidence = useCallback(
+    async (engine: MidnightPrivacyEngine, deal: UnifiedDeal, payload: EvidenceInput) => {
+      let submittedBy: "buyer" | "seller";
+      if (canActAs(deal, "buyer", walletState, deploymentState)) {
+        submittedBy = "buyer";
+      } else if (canActAs(deal, "seller", walletState, deploymentState)) {
+        submittedBy = "seller";
+      } else {
+        throw new Error("Only this deal's buyer or seller can add evidence.");
+      }
+      const vault = await openDealVault(engine, deal);
       const evidence: DisputeEvidencePayload = {
         dealId: deal.dealId,
         submittedBy,
         summary: payload.summary.trim(),
         narrative: payload.narrative.trim(),
-        attachmentDigests: payload.attachmentName?.trim()
-          ? [
-              {
-                filename: payload.attachmentName.trim(),
-                sha256Hex: blake2b256Hex(
-                  utf8ToBytes(`${deal.dealId}:${payload.attachmentName.trim()}:${Date.now()}`),
-                ),
-                mimeType: "application/pdf",
-              },
-            ]
-          : undefined,
+        attachmentDigests: payload.attachment ? [await digestAttachment(payload.attachment)] : undefined,
         submittedAtIso: new Date().toISOString(),
       };
-
-      // Seal strictly to the Arbiter viewing key and authenticate via the submitting party's secret.
-      return engine.submitDisputeEvidence({
-        dealId: deal.dealId,
-        evidence,
-        viewingKeys: [{ role: "arbiter", viewingKeyHex: keys.arbiter }],
-        partySecretHex,
-        createdAtIso: evidence.submittedAtIso,
-      });
+      return {
+        vault,
+        params: {
+          dealId: deal.dealId,
+          evidence,
+          viewingKeys: [{ role: "arbiter" as const, viewingKeyHex: vault.viewingKeys.arbiter }],
+          partySecretHex: submittedBy === "buyer"
+            ? vault.partySecrets.buyerSecretHex
+            : vault.partySecrets.sellerSecretHex,
+          createdAtIso: evidence.submittedAtIso,
+        },
+      };
     },
-    [getActiveEngine],
+    [deploymentState, walletState],
   );
 
   const raiseDispute = useCallback(
     async (
       dealId: string,
-      payload: {
-        readonly summary: string;
-        readonly narrative: string;
-        readonly attachmentName?: string;
-      },
+      payload: EvidenceInput,
     ) => {
       setBusyAction(`dispute:${dealId}`);
       try {
         const engine = getActiveEngine();
         const deal = findDeal(dealId);
-        const submittedBy: "buyer" | "seller" =
-          appMode === "demo"
-            ? demoRole === "seller"
-              ? "seller"
-              : "buyer"
-            : walletState.status === "connected" &&
-                credentialsEqual(walletState.credential, deal.datum.seller)
-              ? "seller"
-              : "buyer";
-
-        const wasDelivered =
-          deal.datum.status.kind === "Funded" && deal.datum.status.deliveredAt !== null;
-
-        let evidenceRootHex = blake2b256Hex(
-          utf8ToBytes(`evidence:${dealId}:${payload.summary}:${payload.narrative}`),
-        );
-        let evidenceResult: Awaited<ReturnType<typeof encryptAndCommitEvidence>> | null = null;
-        try {
-          evidenceResult = await encryptAndCommitEvidence(deal, submittedBy, payload);
-          evidenceRootHex = evidenceResult.evidenceRootHex;
-        } catch {
-          // If deal terms aren't in local Midnight ledger state, fall back to direct Blake2b root.
+        if (deal.datum.status.kind !== "Funded" || deal.settledOutcome) {
+          throw new Error("Only a funded deal can be disputed.");
         }
-
-        if (appMode === "demo") {
-          const now = Date.now();
-          const txHash = fakeDemoTxHash(`dispute-${dealId}`);
-          setDemoDeals((prev) =>
-            prev.map((item) => {
-              if (item.dealId !== dealId) return item;
-              return {
-                ...item,
-                txHash,
-                datum: {
-                  ...item.datum,
-                  status: {
-                    kind: "Disputed",
-                    disputedAt: now,
-                    raisedByBuyer: submittedBy === "buyer",
-                    wasDelivered,
-                    evidenceRoot: evidenceRootHex,
-                  },
-                },
-                privateVault: item.privateVault
-                  ? {
-                      ...item.privateVault,
-                      evidenceEnvelopes: evidenceResult
-                        ? [...item.privateVault.evidenceEnvelopes, evidenceResult.envelope]
-                        : item.privateVault.evidenceEnvelopes,
-                      ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
-                    }
-                  : null,
-              };
-            }),
-          );
-          setSelectedDealId(dealId);
-          setActiveTab("dispute");
-          pushActivity({
-            kind: "info",
-            title: "Dispute raised and evidence sealed for Arbiter",
-            detail: wasDelivered
-              ? "Post-delivery dispute (wasDelivered=true): arbiter-timeout fallback is a 50/50 split."
-              : "Pre-delivery dispute (wasDelivered=false): arbiter-timeout fallback refunds 100% to Buyer.",
-            txHash,
-            isLiveTx: false,
-            midnightProofStatus: evidenceResult?.proofStatus,
-          });
-          return;
-        }
+        const { vault, params } = await prepareEvidence(engine, deal, payload);
+        const { submittedBy } = params.evidence;
+        const evidenceResult = await engine.submitDisputeEvidence(params);
+        const { evidenceRootHex } = evidenceResult;
+        const nextVault = {
+          ...vault,
+          evidenceEnvelopes: [...vault.evidenceEnvelopes, evidenceResult.envelope],
+          ledgerSnapshot: { ...vault.ledgerSnapshot, evidenceRootHex },
+        };
 
         if (walletState.status !== "connected" || !deal.parsedUtxo) {
           throw new Error("Connect a Buyer or Seller Preprod wallet to raise a dispute.");
@@ -2107,20 +1262,14 @@ export function useEscrowApp(): UseEscrowAppReturn {
         await built.sign();
         await built.submit();
 
-        if (deal.privateVault && evidenceResult) {
-          persistVault(dealId, {
-            ...deal.privateVault,
-            evidenceEnvelopes: [...deal.privateVault.evidenceEnvelopes, evidenceResult.envelope],
-            ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
-          });
-        }
+        persistVault(dealId, nextVault);
         pushActivity({
           kind: "success",
           title: "Dispute opened on Preprod",
-          detail: "Escrow frozen for Arbiter resolution with Midnight evidence_root.",
+          detail: "Evidence root recorded on Preprod. The encrypted sample stays in this browser.",
           txHash: built.txHash,
           isLiveTx: true,
-          midnightProofStatus: evidenceResult?.proofStatus,
+          midnightProofStatus: evidenceResult.proofStatus,
         });
         void refreshLiveState();
       } catch (error) {
@@ -2128,17 +1277,15 @@ export function useEscrowApp(): UseEscrowAppReturn {
           kind: "error",
           title: "Raise dispute failed",
           detail: error instanceof Error ? error.message : String(error),
-          isLiveTx: appMode === "live",
+          isLiveTx: true,
         });
       } finally {
         setBusyAction(null);
       }
     },
     [
-      appMode,
       createLiveEscrowClient,
-      demoRole,
-      encryptAndCommitEvidence,
+      prepareEvidence,
       findDeal,
       getActiveEngine,
       persistVault,
@@ -2151,66 +1298,26 @@ export function useEscrowApp(): UseEscrowAppReturn {
   const submitEvidence = useCallback(
     async (
       dealId: string,
-      payload: {
-        readonly summary: string;
-        readonly narrative: string;
-        readonly attachmentName?: string;
-      },
+      payload: EvidenceInput,
     ) => {
       setBusyAction(`evidence:${dealId}`);
       try {
         const engine = getActiveEngine();
         const deal = findDeal(dealId);
-        const submittedBy: "buyer" | "seller" =
-          appMode === "demo"
-            ? demoRole === "seller"
-              ? "seller"
-              : "buyer"
-            : walletState.status === "connected" &&
-                credentialsEqual(walletState.credential, deal.datum.seller)
-              ? "seller"
-              : "buyer";
-
-        const evidenceResult = await encryptAndCommitEvidence(deal, submittedBy, payload);
-
-        if (appMode === "demo") {
-          setDemoDeals((prev) =>
-            prev.map((item) => {
-              if (item.dealId !== dealId) return item;
-              const nextStatus =
-                item.datum.status.kind === "Disputed"
-                  ? { ...item.datum.status, evidenceRoot: evidenceResult.evidenceRootHex }
-                  : item.datum.status;
-              return {
-                ...item,
-                datum: { ...item.datum, status: nextStatus },
-                privateVault: item.privateVault
-                  ? {
-                      ...item.privateVault,
-                      evidenceEnvelopes: [
-                        ...item.privateVault.evidenceEnvelopes,
-                        evidenceResult.envelope,
-                      ],
-                      ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
-                    }
-                  : null,
-              };
-            }),
-          );
-        } else if (deal.privateVault) {
-          persistVault(dealId, {
-            ...deal.privateVault,
-            evidenceEnvelopes: [...deal.privateVault.evidenceEnvelopes, evidenceResult.envelope],
-            ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
-          });
+        if (deal.datum.status.kind !== "Disputed" || deal.settledOutcome) {
+          throw new Error("Evidence can only be added to an open dispute.");
         }
-
+        const { vault, params } = await prepareEvidence(engine, deal, payload);
+        const envelope = await createDisputeEvidenceEnvelope(params);
+        persistVault(dealId, {
+          ...vault,
+          evidenceEnvelopes: [...vault.evidenceEnvelopes, envelope],
+        });
         pushActivity({
-          kind: "success",
-          title: "Encrypted evidence attached via Midnight",
-          detail: `Party secret authenticated; sealed with AES-256-GCM for Arbiter (root ${evidenceResult.evidenceRootHex.slice(0, 12)}…).`,
+          kind: "info",
+          title: "Evidence encrypted in this browser",
+          detail: "Only the original evidence root is on Cardano. This addition stays local.",
           isLiveTx: false,
-          midnightProofStatus: evidenceResult.proofStatus,
         });
       } catch (error) {
         pushActivity({
@@ -2224,14 +1331,11 @@ export function useEscrowApp(): UseEscrowAppReturn {
       }
     },
     [
-      appMode,
-      demoRole,
-      encryptAndCommitEvidence,
+      prepareEvidence,
       findDeal,
       getActiveEngine,
       persistVault,
       pushActivity,
-      walletState,
     ],
   );
 
@@ -2244,8 +1348,11 @@ export function useEscrowApp(): UseEscrowAppReturn {
       try {
         const engine = getActiveEngine();
         const deal = findDeal(dealId);
-        if (deal.datum.status.kind !== "Disputed") {
-          throw new Error("Deal must be in Disputed status to commit a verdict.");
+        if (deal.datum.status.kind !== "Disputed" || deal.settledOutcome) {
+          throw new Error("Only an open dispute can receive a verdict.");
+        }
+        if (!canActAs(deal, "arbiter", walletState, deploymentState)) {
+          throw new Error("Only this deal's arbiter can issue a verdict.");
         }
 
         const ruling: VerdictRuling = {
@@ -2258,58 +1365,16 @@ export function useEscrowApp(): UseEscrowAppReturn {
           ruledAtIso: new Date().toISOString(),
         };
 
-        const { verdictHashHex, attestation } = await buildVerdictAttestation(
-          deal,
-          params.buyerBps,
-          params.sellerBps,
+        assertLiveAttestorSeedMatches();
+        const vault = await openDealVault(engine, deal);
+        const { verdictHashHex, attestation } = await engine.commitVerdict({
+          dealId,
+          buyerBps: params.buyerBps,
+          sellerBps: params.sellerBps,
           ruling,
-        );
-
-        const split = calcDisputeSplit(
-          deal.remainingStablecoin,
-          deal.datum.protocolFeeBps,
-          deal.datum.broker,
-          params.buyerBps,
-        );
-        const coin = describeStablecoin(deal.datum.stablecoin, deploymentState.defaults);
-
-        if (appMode === "demo") {
-          const txHash = fakeDemoTxHash(`resolve-${dealId}`);
-          setDemoDeals((prev) =>
-            prev.map((item) =>
-              item.dealId === dealId
-                ? {
-                    ...item,
-                    txHash,
-                    remainingStablecoin: 0n,
-                    privateVault: item.privateVault
-                      ? {
-                          ...item.privateVault,
-                          verdictRuling: ruling,
-                          attestations: [...item.privateVault.attestations, attestation],
-                          ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
-                        }
-                      : null,
-                    settledOutcome: {
-                      kind: "DisputeResolved",
-                      settledAtMs: Date.now(),
-                      txHash,
-                      summary: `Arbiter verdict (${(params.buyerBps / 100).toFixed(1)}% Buyer / ${(params.sellerBps / 100).toFixed(1)}% Seller): Buyer ${formatTokenAmount(split.buyerShare, coin.symbol)}, Seller ${formatTokenAmount(split.sellerNet, coin.symbol)}, Treasury ${formatTokenAmount(split.protocolFee, coin.symbol)}.`,
-                    },
-                  }
-                : item,
-            ),
-          );
-          pushActivity({
-            kind: "success",
-            title: "Dispute resolved with Midnight Verdict Attestation",
-            detail: `Arbiter commitment authenticated; actionCode=3 verified (2-of-3 Ed25519) · Buyer ${formatTokenAmount(split.buyerShare, coin.symbol)} / Seller ${formatTokenAmount(split.sellerNet, coin.symbol)}.`,
-            txHash,
-            isLiveTx: false,
-            midnightProofStatus: attestation.proofStatus,
-          });
-          return;
-        }
+          arbiterSecretHex: vault.partySecrets.arbiterSecretHex,
+          termsHashHex: deal.datum.termsHash,
+        });
 
         if (walletState.status !== "connected" || !deal.parsedUtxo) {
           throw new Error("Connect the Arbiter Preprod wallet to execute resolveDispute.");
@@ -2385,19 +1450,20 @@ export function useEscrowApp(): UseEscrowAppReturn {
         }
         await built.submit();
 
-        if (deal.privateVault) {
-          persistVault(dealId, {
-            ...deal.privateVault,
-            verdictRuling: ruling,
-            attestations: [...deal.privateVault.attestations, attestation],
-            ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
-          });
-        }
+        persistVault(dealId, {
+          ...vault,
+          verdictRuling: ruling,
+          attestations: [...vault.attestations, attestation],
+          ledgerSnapshot: {
+            ...vault.ledgerSnapshot,
+            verdictCommitmentHex: attestation.midnightCommitmentHex,
+          },
+        });
 
         pushActivity({
           kind: "success",
           title: "Dispute verdict executed on Preprod",
-          detail: "Midnight Gate withdraw-0 verified actionCode=3; split settled atomically.",
+          detail: "Preprod received the signed split and verdict attestation.",
           txHash: built.txHash,
           isLiveTx: true,
           midnightProofStatus: attestation.proofStatus,
@@ -2408,15 +1474,14 @@ export function useEscrowApp(): UseEscrowAppReturn {
           kind: "error",
           title: "Resolve dispute failed",
           detail: error instanceof Error ? error.message : String(error),
-          isLiveTx: appMode === "live",
+          isLiveTx: true,
         });
       } finally {
         setBusyAction(null);
       }
     },
     [
-      appMode,
-      buildVerdictAttestation,
+      assertLiveAttestorSeedMatches,
       createLiveEscrowClient,
       deploymentState,
       findDeal,
@@ -2436,45 +1501,12 @@ export function useEscrowApp(): UseEscrowAppReturn {
       setBusyAction(`mutual:${dealId}`);
       try {
         const deal = findDeal(dealId);
-        const split = calcMutualSplit(
-          deal.remainingStablecoin,
-          deal.datum.protocolFeeBps,
-          deal.datum.broker,
-          params.buyerBps,
-        );
-        const coin = describeStablecoin(deal.datum.stablecoin, deploymentState.defaults);
 
-        if (appMode === "demo") {
-          const txHash = fakeDemoTxHash(`mutual-${dealId}`);
-          setDemoDeals((prev) =>
-            prev.map((item) =>
-              item.dealId === dealId
-                ? {
-                    ...item,
-                    txHash,
-                    remainingStablecoin: 0n,
-                    settledOutcome: {
-                      kind: "MutualOverride",
-                      settledAtMs: Date.now(),
-                      txHash,
-                      summary: `Buyer + Seller co-signed Mutual Override (${(params.buyerBps / 100).toFixed(1)}% / ${(params.sellerBps / 100).toFixed(1)}%): Buyer ${formatTokenAmount(split.buyerShare, coin.symbol)}, Seller ${formatTokenAmount(split.sellerNet, coin.symbol)}.`,
-                    },
-                  }
-                : item,
-            ),
-          );
-          pushActivity({
-            kind: "success",
-            title: "Mutual Override settled without Arbiter",
-            detail: `Buyer ${formatTokenAmount(split.buyerShare, coin.symbol)} · Seller ${formatTokenAmount(split.sellerNet, coin.symbol)} (0% protocol fee on Buyer refund).`,
-            txHash,
-            isLiveTx: false,
-          });
-          return;
-        }
-
-        if (walletState.status !== "connected" || !deal.parsedUtxo) {
-          throw new Error("Connect a Preprod wallet to build Mutual Override.");
+        if (walletState.status !== "connected" || !deal.parsedUtxo ||
+          ![deal.datum.buyer, deal.datum.seller].some(party => credentialsEqual(party, walletState.credential)) ||
+          await walletState.wallet.getNetworkId() !== 0 ||
+          !credentialsEqual(credentialFromAddress(await walletState.wallet.getChangeAddress()), walletState.credential)) {
+          throw new Error("Reconnect the buyer or seller Preprod wallet to sign the split.");
         }
         const { escrow } = createLiveEscrowClient(walletState.wallet);
         const built = await escrow.mutualOverride(deal.parsedUtxo, {
@@ -2486,6 +1518,8 @@ export function useEscrowApp(): UseEscrowAppReturn {
           setPendingPartialTx({
             dealId,
             action: "Mutual split",
+            buyerBps: params.buyerBps,
+            input: { txHash: deal.txHash, outputIndex: deal.outputIndex },
             partialTxHex: built.partialTx,
             missingCount: built.missing.length,
           });
@@ -2512,14 +1546,13 @@ export function useEscrowApp(): UseEscrowAppReturn {
           kind: "error",
           title: "Mutual Override failed",
           detail: error instanceof Error ? error.message : String(error),
-          isLiveTx: appMode === "live",
+          isLiveTx: true,
         });
       } finally {
         setBusyAction(null);
       }
     },
     [
-      appMode,
       createLiveEscrowClient,
       deploymentState.defaults,
       findDeal,
@@ -2529,48 +1562,32 @@ export function useEscrowApp(): UseEscrowAppReturn {
     ],
   );
 
-  const cosignAndSubmitPartialTx = useCallback(
-    async (partialTxHex: string) => {
-      const cleanHex = partialTxHex.trim();
-      if (!/^[0-9a-fA-F]+$/.test(cleanHex) || cleanHex.length < 40) {
-        pushActivity({
-          kind: "error",
-          title: "Invalid partial transaction CBOR",
-          detail: "Paste a valid hex-encoded partially signed Cardano transaction.",
-          isLiveTx: true,
-        });
-        return;
-      }
-      if (walletState.status !== "connected") {
-        pushActivity({
-          kind: "error",
-          title: "Wallet required",
-          detail: "Connect the counterparty Preprod wallet to co-sign and submit.",
-          isLiveTx: true,
-        });
-        return;
-      }
-      setBusyAction("cosign");
+  const cosignAndSubmitPartialTx = useCallback<CosignSplit>(
+    async request => {
+      setBusyAction(`cosign:${request.dealId}`);
       try {
-        const provider = createCardanoProvider(runtimeSettings.cardano);
-        const builder = new TxBuilder({ network: "preprod", provider });
-        const restored = await builder.fromCbor(cleanHex);
-        await restored.sign({ signers: walletState.wallet });
-        if (restored.missing.length > 0) {
-          setPendingPartialTx({
-            dealId: pendingPartialTx?.dealId ?? "cosign",
-            action: pendingPartialTx?.action ?? "Co-sign transaction",
-            partialTxHex: restored.partialTx,
-            missingCount: restored.missing.length,
-          });
-          pushActivity({
-            kind: "info",
-            title: "Additional witness added",
-            detail: `${restored.missing.length} signature(s) still missing. Copy the updated CBOR for the remaining signer.`,
-            isLiveTx: true,
-          });
-          return;
+        const selected = findDeal(request.dealId);
+        const hex = request.partialTxHex.trim();
+        if (hex.length < 40 || hex.length > 32768 || hex.length % 2 || !/^[0-9a-f]+$/i.test(hex)) {
+          throw new Error("Paste the complete partial transaction in CBOR hex.");
         }
+        if (walletState.status !== "connected" || walletState.networkId !== 0 || !selected.parsedUtxo) {
+          throw new Error("Connect the other party’s Preprod wallet.");
+        }
+        const { wallet, credential } = walletState;
+        const { escrow, provider } = createLiveEscrowClient(wallet);
+        const builder = new TxBuilder({ network: "preprod", provider });
+        const restored = await builder.fromCbor(hex);
+        const current = await escrow.getDeal(request.dealId);
+        const review = reviewMutualSplit(
+          restored, selected, current, credential, escrow.getScripts().policyId, request,
+        );
+        if (!request.reviewedHash) return review;
+        if (await wallet.getNetworkId() !== 0 ||
+          !credentialsEqual(credentialFromAddress(await wallet.getChangeAddress()), credential)) {
+          throw new Error("Wallet changed. Reconnect and review the settlement again.");
+        }
+        await restored.sign({ signers: wallet, partial: false });
         await restored.submit();
         setPendingPartialTx(null);
         pushActivity({
@@ -2592,7 +1609,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
         setBusyAction(null);
       }
     },
-    [pendingPartialTx, pushActivity, refreshLiveState, runtimeSettings.cardano, walletState],
+    [createLiveEscrowClient, findDeal, pushActivity, refreshLiveState, walletState],
   );
 
   const timeoutRefund = useCallback(
@@ -2600,35 +1617,6 @@ export function useEscrowApp(): UseEscrowAppReturn {
       setBusyAction(`timeout:${dealId}`);
       try {
         const deal = findDeal(dealId);
-        const coin = describeStablecoin(deal.datum.stablecoin, deploymentState.defaults);
-        if (appMode === "demo") {
-          const txHash = fakeDemoTxHash(`timeout-${dealId}`);
-          setDemoDeals((prev) =>
-            prev.map((item) =>
-              item.dealId === dealId
-                ? {
-                    ...item,
-                    txHash,
-                    remainingStablecoin: 0n,
-                    settledOutcome: {
-                      kind: "TimeoutRefunded",
-                      settledAtMs: Date.now(),
-                      txHash,
-                      summary: `Seller missed milestone ${item.datum.currentMilestone + 1} deadline. Full ${formatTokenAmount(item.remainingStablecoin, coin.symbol)} refunded to Buyer with 0% fee.`,
-                    },
-                  }
-                : item,
-            ),
-          );
-          pushActivity({
-            kind: "success",
-            title: "Timeout Refund executed",
-            detail: `Returned ${formatTokenAmount(deal.remainingStablecoin, coin.symbol)} to Buyer.`,
-            txHash,
-            isLiveTx: false,
-          });
-          return;
-        }
 
         if (walletState.status !== "connected" || !deal.parsedUtxo) {
           throw new Error("Connect the Buyer Preprod wallet to claim Timeout Refund.");
@@ -2650,14 +1638,13 @@ export function useEscrowApp(): UseEscrowAppReturn {
           kind: "error",
           title: "Timeout Refund failed",
           detail: error instanceof Error ? error.message : String(error),
-          isLiveTx: appMode === "live",
+          isLiveTx: true,
         });
       } finally {
         setBusyAction(null);
       }
     },
     [
-      appMode,
       createLiveEscrowClient,
       deploymentState.defaults,
       findDeal,
@@ -2674,53 +1661,6 @@ export function useEscrowApp(): UseEscrowAppReturn {
         const deal = findDeal(dealId);
         if (deal.datum.status.kind !== "Disputed") {
           throw new Error("Deal must be in Disputed status to execute Arbiter Timeout Fallback.");
-        }
-
-        const wasDelivered = deal.datum.status.wasDelivered;
-        const buyerBps = wasDelivered ? 5_000 : BPS_DENOMINATOR;
-        const split = calcMutualSplit(
-          deal.remainingStablecoin,
-          deal.datum.protocolFeeBps,
-          deal.datum.broker,
-          buyerBps,
-        );
-        const coin = describeStablecoin(deal.datum.stablecoin, deploymentState.defaults);
-
-        if (appMode === "demo") {
-          const txHash = fakeDemoTxHash(`arbiter-timeout-${dealId}`);
-          const summary = wasDelivered
-            ? `Arbiter liveness timeout elapsed (post-delivery dispute, wasDelivered=true). Fair 50/50 fallback settled: Buyer ${formatTokenAmount(split.buyerShare, coin.symbol)}, Seller ${formatTokenAmount(split.sellerNet, coin.symbol)}, Treasury ${formatTokenAmount(split.protocolFee, coin.symbol)}.`
-            : `Arbiter liveness timeout elapsed (pre-delivery dispute, wasDelivered=false). Full 100% refund of ${formatTokenAmount(split.buyerShare, coin.symbol)} returned to Buyer with 0% fees.`;
-
-          setDemoDeals((prev) =>
-            prev.map((item) =>
-              item.dealId === dealId
-                ? {
-                    ...item,
-                    txHash,
-                    remainingStablecoin: 0n,
-                    settledOutcome: {
-                      kind: "ArbiterTimeoutFallback",
-                      settledAtMs: Date.now(),
-                      txHash,
-                      summary,
-                    },
-                  }
-                : item,
-            ),
-          );
-          pushActivity({
-            kind: "success",
-            title: wasDelivered
-              ? "Arbiter Timeout Fallback (50/50 split)"
-              : "Arbiter Timeout Fallback (100% buyer refund)",
-            detail: wasDelivered
-              ? `Buyer ${formatTokenAmount(split.buyerShare, coin.symbol)} · Seller ${formatTokenAmount(split.sellerNet, coin.symbol)} (post-delivery rule).`
-              : `Buyer recovered 100% (${formatTokenAmount(split.buyerShare, coin.symbol)}) with 0% fees.`,
-            txHash,
-            isLiveTx: false,
-          });
-          return;
         }
 
         if (walletState.status !== "connected" || !deal.parsedUtxo) {
@@ -2741,7 +1681,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
         pushActivity({
           kind: "success",
           title: "Arbiter Timeout Fallback submitted on Preprod",
-          detail: wasDelivered
+          detail: deal.datum.status.wasDelivered
             ? "Post-delivery 50/50 liveness fallback dispatched."
             : "Pre-delivery 100% buyer liveness refund dispatched.",
           txHash: built.txHash,
@@ -2753,14 +1693,13 @@ export function useEscrowApp(): UseEscrowAppReturn {
           kind: "error",
           title: "Arbiter Timeout Fallback failed",
           detail: error instanceof Error ? error.message : String(error),
-          isLiveTx: appMode === "live",
+          isLiveTx: true,
         });
       } finally {
         setBusyAction(null);
       }
     },
     [
-      appMode,
       createLiveEscrowClient,
       deploymentState.defaults,
       findDeal,
@@ -2778,47 +1717,6 @@ export function useEscrowApp(): UseEscrowAppReturn {
         if (!entry) throw new Error("Vesting holdback not found");
         const asset = entry.datum.vesting[0];
         if (!asset) throw new Error("Vesting holdback carries no assets");
-
-        if (appMode === "demo") {
-          const now = Date.now();
-          const vested = vestedQuantity(asset.total, entry.datum.startTime, entry.datum.endTime, now);
-          const remainder = requiredRemainder(entry.datum, now)[0]?.total ?? 0n;
-          const claimable =
-            entry.currentLockedAmount > remainder
-              ? entry.currentLockedAmount - remainder
-              : 0n;
-          if (claimable <= 0n) {
-            throw new Error(
-              `No additional vested tokens claimable yet (${formatUsd(vested)} vested total).`,
-            );
-          }
-
-          const coin = describeStablecoin(
-            { policyId: asset.policyId, assetName: asset.assetName },
-            deploymentState.defaults,
-          );
-          const txHash = fakeDemoTxHash(`vesting-claim-${holdbackId}`);
-          setDemoHoldbacks((prev) =>
-            remainder === 0n
-              ? prev.filter((h) => h.id !== holdbackId)
-              : prev.map((h) =>
-                  h.id === holdbackId
-                    ? { ...h, currentLockedAmount: remainder, txHash }
-                    : h,
-                ),
-          );
-          pushActivity({
-            kind: "success",
-            title: `Claimed ${formatTokenAmount(claimable, coin.symbol)} from Linear Vesting`,
-            detail:
-              remainder === 0n
-                ? "Holdback fully vested and UTxO closed."
-                : `${formatTokenAmount(remainder, coin.symbol)} remains locked until ${new Date(entry.datum.endTime).toLocaleDateString()}.`,
-            txHash,
-            isLiveTx: false,
-          });
-          return;
-        }
 
         if (walletState.status !== "connected" || !entry.parsedHoldback) {
           throw new Error("Connect the Seller Preprod wallet to claim vested holdback.");
@@ -2848,14 +1746,13 @@ export function useEscrowApp(): UseEscrowAppReturn {
           kind: "error",
           title: "Vesting claim failed",
           detail: error instanceof Error ? error.message : String(error),
-          isLiveTx: appMode === "live",
+          isLiveTx: true,
         });
       } finally {
         setBusyAction(null);
       }
     },
     [
-      appMode,
       deploymentState.defaults,
       holdbacks,
       pushActivity,
@@ -2871,19 +1768,6 @@ export function useEscrowApp(): UseEscrowAppReturn {
       try {
         const entry = holdbacks.find((h) => h.id === holdbackId);
         if (!entry) throw new Error("Vesting holdback not found");
-
-        if (appMode === "demo") {
-          const txHash = fakeDemoTxHash(`vesting-cancel-${holdbackId}`);
-          setDemoHoldbacks((prev) => prev.filter((h) => h.id !== holdbackId));
-          pushActivity({
-            kind: "info",
-            title: "Holdback recovery cancel simulated",
-            detail: "Unclaimed holdback funds recovered by Buyer after recoveryTime.",
-            txHash,
-            isLiveTx: false,
-          });
-          return;
-        }
 
         if (walletState.status !== "connected" || !entry.parsedHoldback) {
           throw new Error("Connect the Buyer Preprod wallet to execute recovery cancel.");
@@ -2913,14 +1797,13 @@ export function useEscrowApp(): UseEscrowAppReturn {
           kind: "error",
           title: "Vesting cancel failed",
           detail: error instanceof Error ? error.message : String(error),
-          isLiveTx: appMode === "live",
+          isLiveTx: true,
         });
       } finally {
         setBusyAction(null);
       }
     },
     [
-      appMode,
       holdbacks,
       pushActivity,
       refreshLiveState,
@@ -2930,12 +1813,8 @@ export function useEscrowApp(): UseEscrowAppReturn {
   );
 
   return {
-    appMode,
-    setAppMode,
     activeTab,
     setActiveTab,
-    demoRole,
-    setDemoRole,
     runtimeSettings,
     hasCustomProviderOverride,
     updateRuntimeSettings,
@@ -2960,7 +1839,6 @@ export function useEscrowApp(): UseEscrowAppReturn {
     activityLog,
     dismissActivity,
     refreshLiveState,
-    resetDemoSandbox: initializeDemoSandbox,
     mintFaucet,
     createDeal,
     fundDeal,

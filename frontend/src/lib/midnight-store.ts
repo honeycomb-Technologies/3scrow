@@ -1,20 +1,26 @@
 import {
-  type AttestorKeyPair,
   blake2b256Hex,
   buildKycMerkleTree,
+  bytesToHex,
+  computeCompactComplianceNullifier,
   computePartyCommitment,
+  decryptBundleWithViewingKey,
   type DealPartyCommitments,
   deriveDeterministicAttestorKeyPairs,
   deriveViewingKeyFromSecret,
   type KycCredential,
   type KycLeafInput,
   type KycMerkleTree,
+  MIDNIGHT_ACTION_CODES,
   MidnightPrivacyEngine,
   type MidnightProofStatus,
   type PartyRole,
   type PartyViewingKey,
+  type PrivateDealTerms,
+  randomHex,
   utf8ToBytes,
   verifyKycMerkleProof,
+  verifyMidnightAttestation,
 } from "3scrow-midnight";
 
 import type {
@@ -22,6 +28,7 @@ import type {
   DealKycMerkleAudit,
   DealPartySecrets,
   DealPrivateVault,
+  UnifiedDeal,
 } from "./domain.js";
 import type { MidnightRuntimeConfig } from "./provider.js";
 
@@ -51,7 +58,7 @@ export const PROOF_STATUS_METADATA: Readonly<Record<MidnightProofStatus, ProofSt
   "live-proof-server": {
     status: "live-proof-server",
     label: "live-proof-server",
-    description: "Compiled Compact circuit verified with live Midnight ZK proof server",
+    description: "Legacy result. The server responded to a health check. Proof generation was not confirmed.",
     badgeClasses: "border-emerald-500/40 bg-emerald-500/15 text-emerald-200",
   },
 };
@@ -88,16 +95,6 @@ export function createPrivacyEngine(
     allowFallbackToLocalSim: true,
     preprodConfig,
   });
-}
-
-export function resolveEngineAttestorKeyPairs(
-  config: MidnightRuntimeConfig,
-  appMode: AppMode,
-): AttestorKeyPair[] {
-  if (appMode === "demo") {
-    return deriveDeterministicAttestorKeyPairs(3);
-  }
-  return deriveDeterministicAttestorKeyPairs(3, config.attestorSeed.trim());
 }
 
 /**
@@ -243,12 +240,12 @@ export function buildDealKycRegistry(params: {
 
   const tree = buildKycMerkleTree([buyerLeaf, sellerLeaf, peerLeafA, peerLeafB]);
   const buyerCredential = tree.buildCredential(0, {
-    subjectLabel: params.buyerLabel ?? "Accredited Buyer",
+    subjectLabel: params.buyerLabel ?? "Sample buyer",
     issuedAtIso: "2026-11-01T00:00:00.000Z",
     expiresAtIso: "2027-11-01T00:00:00.000Z",
   });
   const sellerCredential = tree.buildCredential(1, {
-    subjectLabel: params.sellerLabel ?? "Accredited Seller",
+    subjectLabel: params.sellerLabel ?? "Sample seller",
     issuedAtIso: "2026-11-01T00:00:00.000Z",
     expiresAtIso: "2027-11-01T00:00:00.000Z",
   });
@@ -284,6 +281,142 @@ export function buildDealKycRegistry(params: {
     sellerProofVerified,
     getCredential: (role) => (role === "buyer" ? buyerCredential : sellerCredential),
   };
+}
+
+export async function digestAttachment(file: File) {
+  const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+  return {
+    filename: file.name,
+    mimeType: file.type || "application/octet-stream",
+    sha256Hex: bytesToHex(new Uint8Array(digest)),
+  };
+}
+
+function termsSecret(secrets: DealPartySecrets): string {
+  return blake2b256Hex(utf8ToBytes(
+    `3scrow:terms-secret:v1:${secrets.buyerSecretHex}:${secrets.sellerSecretHex}:${secrets.arbiterSecretHex}`,
+  ));
+}
+
+export async function prepareLiveDeal(
+  config: MidnightRuntimeConfig,
+  terms: PrivateDealTerms,
+  includeBroker: boolean,
+) {
+  const engine = createPrivacyEngine(config, "live");
+  const { dealId } = terms;
+  const seed = randomHex(32);
+  const keys = deriveDealViewingKeys(dealId, seed);
+  const partySecrets = deriveDealPartySecrets(dealId, seed);
+  const partyCommitments = computeDealPartyCommitments(partySecrets);
+  const committed = await engine.commitDealTerms({
+    dealId,
+    terms,
+    viewingKeys: keys.list.filter(({ role }) => includeBroker || role !== "broker"),
+    termsSecretHex: termsSecret(partySecrets),
+    ...partyCommitments,
+    createdAtIso: terms.createdAtIso,
+  });
+  const vault: DealPrivateVault = {
+    dealId,
+    bundle: committed.bundle,
+    viewingKeys: keys.record,
+    partySecrets,
+    partyCommitments,
+    kycMerkle: buildDealKycRegistry({ dealIdHex: dealId, partySecrets }).audit,
+    evidenceEnvelopes: [],
+    verdictRuling: null,
+    attestations: [],
+    ledgerSnapshot: engine.getDealLedgerSnapshot(dealId),
+  };
+  return { vault, committed };
+}
+
+type PrivacyDeal = Pick<UnifiedDeal, "dealId" | "privateVault" | "source"> & {
+  readonly datum: Pick<UnifiedDeal["datum"], "termsHash">;
+};
+
+function requireVault(deal: PrivacyDeal) {
+  const { dealId, privateVault: vault } = deal;
+  if (!vault || vault.dealId !== dealId) {
+    throw new Error("This action needs the private keys stored in the browser that created this deal.");
+  }
+  return vault;
+}
+
+export async function openDealVault(engine: MidnightPrivacyEngine, deal: PrivacyDeal) {
+  const { dealId } = deal;
+  const vault = requireVault(deal);
+  if (deal.source === "live") {
+    const { terms, termsSaltHex } = await decryptBundleWithViewingKey(
+      vault.bundle, vault.viewingKeys.buyer, "buyer",
+    );
+    if (
+      terms.dealId !== dealId ||
+      !verifyDealPartyAuthenticity(vault.partySecrets, vault.partyCommitments).allValid
+    ) {
+      throw new Error("The saved keys or terms do not match this deal.");
+    }
+    await engine.commitDealTerms({
+      ...computeDealPartyCommitments(vault.partySecrets),
+      dealId,
+      terms,
+      termsSaltHex,
+      termsSecretHex: termsSecret(vault.partySecrets),
+      viewingKeys: [{ role: "buyer", viewingKeyHex: vault.viewingKeys.buyer }],
+    });
+  }
+  if (engine.getDealLedgerSnapshot(dealId).termsCommitmentHex !== deal.datum.termsHash) {
+    throw new Error("Cannot verify this deal's terms. Older browser records may lack the original secret.");
+  }
+  return vault;
+}
+
+export async function getKycAttestation(
+  engine: MidnightPrivacyEngine,
+  deal: PrivacyDeal,
+  role: "buyer" | "seller",
+) {
+  const vault = requireVault(deal);
+  const { dealId, datum } = deal;
+  const { partySecrets } = vault;
+  const subject = role === "buyer" ? partySecrets.buyerSecretHex : partySecrets.sellerSecretHex;
+  const nullifier = computeCompactComplianceNullifier(dealId, role, subject);
+  const existing = vault.attestations.find(
+    (att) => att.networkId === 0 && att.dealId === dealId &&
+      att.actionCode === MIDNIGHT_ACTION_CODES.KYC_COMPLIANCE &&
+      att.termsHash === datum.termsHash && att.payloadHash === nullifier,
+  );
+  if (existing) {
+    if (!verifyMidnightAttestation(existing, engine.getAttestorPublicKeys(), engine.threshold).valid) {
+      throw new Error("The stored sample KYC attestation is invalid.");
+    }
+    return { attestation: existing, newlyProved: false, vault };
+  }
+  await openDealVault(engine, deal);
+  const registry = buildDealKycRegistry({ dealIdHex: dealId, partySecrets });
+  const { attestation } = await engine.proveCompliance({
+    dealId,
+    role,
+    issuerRootHex: vault.kycMerkle.issuerRootHex,
+    credential: registry.getCredential(role),
+    termsHashHex: datum.termsHash,
+  });
+  const previous = vault.ledgerSnapshot;
+  const buyerCompliant = previous.buyerCompliant || role === "buyer";
+  const sellerCompliant = previous.sellerCompliant || role === "seller";
+  const updated: DealPrivateVault = {
+    ...vault,
+    attestations: [...vault.attestations, attestation],
+    ledgerSnapshot: {
+      ...previous,
+      buyerCompliant,
+      sellerCompliant,
+      complianceMask: buyerCompliant && sellerCompliant ? 3 : buyerCompliant ? 1 : 2,
+      recordedNullifierCount: Number(buyerCompliant) + Number(sellerCompliant),
+    },
+  };
+  return { attestation, newlyProved: true, vault: updated };
 }
 
 export function hashMilestoneSpec(spec: {
@@ -345,10 +478,11 @@ export function loadStoredPrivateVaults(): Record<string, DealPrivateVault> {
   }
 }
 
-export function saveStoredPrivateVaults(vaults: Record<string, DealPrivateVault>): void {
+export function saveStoredPrivateVaults(vaults: Record<string, DealPrivateVault>): boolean {
   try {
-    globalThis.localStorage?.setItem(MIDNIGHT_VAULT_STORAGE_KEY, JSON.stringify(vaults));
+    globalThis.localStorage.setItem(MIDNIGHT_VAULT_STORAGE_KEY, JSON.stringify(vaults));
+    return true;
   } catch {
-    // Storage quota or private browsing mode may reject persistence; memory state remains active.
+    return false;
   }
 }

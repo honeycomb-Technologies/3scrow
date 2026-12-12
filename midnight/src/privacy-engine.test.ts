@@ -1344,7 +1344,7 @@ describe("MidnightPrivacyEngine v0.2.0 (H-4 & C-4 hardening)", () => {
     ).rejects.toMatchObject({ code: "VERDICT_ALREADY_COMMITTED" });
   });
 
-  it("never reports live-proof-server on HTTP 404 or missing Compact runtime, and requires HTTP 200 on /health or /version", async () => {
+  it("reports an offline proof server and respects strict mode", async () => {
     const cfg = createMidnightPreprodConfig({ blockfrostProjectId: "midnightpreprodTEST123" });
     expect(cfg.indexerHttpUrl).toBe(
       "https://midnight-preprod.blockfrost.io/api/v0?project_id=midnightpreprodTEST123",
@@ -1371,7 +1371,6 @@ describe("MidnightPrivacyEngine v0.2.0 (H-4 & C-4 hardening)", () => {
       viewingKeys: [{ role: "buyer", viewingKeyHex: generateViewingKey() }],
     });
     expect(commit404.proofStatus).toBe("compact-runtime-verified");
-    expect(commit404.proofStatus).not.toBe("live-proof-server");
 
     const live404Strict = new MidnightPrivacyEngine({
       mode: "live",
@@ -1389,32 +1388,44 @@ describe("MidnightPrivacyEngine v0.2.0 (H-4 & C-4 hardening)", () => {
         viewingKeys: [{ role: "buyer", viewingKeyHex: generateViewingKey() }],
       }),
     ).rejects.toMatchObject({ code: "PROOF_SERVER_OFFLINE" });
+  });
 
-    // Proof server healthy via /version (even when /health is 404) + real Compact execution => live-proof-server.
-    const versionOkFetch: typeof fetch = async (input) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      if (url.endsWith("/version")) {
-        return new Response("9.0.2", { status: 200 });
-      }
-      return new Response("Not Found", { status: 404 });
-    };
-    const liveVersionOk = new MidnightPrivacyEngine({
-      mode: "live",
-      attestorKeyPairs: TEST_ATTESTORS,
-      fetchFn: versionOkFetch,
-    });
-    expect((await liveVersionOk.checkLiveConnectivity()).proofServerReachable).toBe(true);
-    const commitVersionOk = await liveVersionOk.commitDealTerms({
-      dealId: DEAL_ID,
-      terms: sampleTerms(),
-      buyerCommitHex: BUYER_COMMIT,
-      sellerCommitHex: SELLER_COMMIT,
-      arbiterCommitHex: ARBITER_COMMIT,
-      viewingKeys: [{ role: "buyer", viewingKeyHex: generateViewingKey() }],
-    });
-    expect(commitVersionOk.proofStatus).toBe("live-proof-server");
+  it.each(["/health", "/version"])(
+    "reports only local Compact execution when %s responds but no proof is generated",
+    async (endpoint) => {
+      const engine = new MidnightPrivacyEngine({
+        mode: "live",
+        attestorKeyPairs: TEST_ATTESTORS,
+        fetchFn: async (input) => {
+          const url = input instanceof Request ? input.url : String(input);
+          return url.endsWith(endpoint)
+            ? new Response("ok")
+            : new Response("Not Found", { status: 404 });
+        },
+      });
+      expect((await engine.checkLiveConnectivity()).proofServerReachable).toBe(true);
+      const terms = await engine.commitDealTerms({
+        dealId: DEAL_ID,
+        terms: sampleTerms(),
+        buyerCommitHex: BUYER_COMMIT,
+        sellerCommitHex: SELLER_COMMIT,
+        arbiterCommitHex: ARBITER_COMMIT,
+        viewingKeys: [{ role: "buyer", viewingKeyHex: generateViewingKey() }],
+      });
+      expect(terms.proofStatus).toBe("compact-runtime-verified");
 
-    // HTTP 200 on /health WITHOUT compiled Compact runtime must NOT claim live-proof-server.
+      const tree = buildTestKycTree();
+      const { attestation } = await engine.proveCompliance({
+        dealId: DEAL_ID,
+        role: "buyer",
+        issuerRootHex: tree.issuerRootHex,
+        credential: tree.buildCredential(0),
+      });
+      expect(attestation.proofStatus).toBe("compact-runtime-verified");
+    },
+  );
+
+  it("reports simulation or fails in strict mode when Compact is missing", async () => {
     const healthOkFetch: typeof fetch = async () => new Response("ok", { status: 200 });
     const liveMissingArtifact = new MidnightPrivacyEngine({
       mode: "live",

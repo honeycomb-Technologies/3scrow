@@ -1,618 +1,614 @@
-import { useMemo, useState } from "react";
-import { ChevronDown, Loader2, Plus, Trash2 } from "lucide-react";
-import type { EscrowConfig } from "3scrow-off-chain";
+import { useState } from "react";
+import { ArrowRight, Loader2, Plus, Trash2 } from "lucide-react";
+import {
+  credentialFromAddress,
+  MAX_BROKER_FEE_BPS,
+  MAX_HOLDBACK_BPS,
+  MAX_MILESTONES,
+  type EscrowConfig,
+} from "3scrow-off-chain";
 
-import type {
-  AppMode,
-  CreateDealFormInput,
-  MilestoneDraft,
-} from "../lib/domain.js";
+import type { CreateDealFormInput, MilestoneDraft } from "../lib/domain.js";
 import {
   calcFinalSplit,
-  compareEscrowComFees,
   formatBps,
-  formatTokenAmount,
-  formatUsd,
+  formatStablecoinUnits,
   parseStablecoinUnits,
 } from "../lib/fees.js";
-import { getDemoParties } from "../lib/sandbox.js";
 
 export interface CreateDealFlowProps {
-  readonly appMode: AppMode;
   readonly protocolConfig: EscrowConfig;
   readonly busyAction: string | null;
   readonly onSubmitDeal: (form: CreateDealFormInput) => Promise<string>;
 }
 
-const DEFAULT_MILESTONES: readonly MilestoneDraft[] = [
-  {
-    title: "Escrow Deposit & Asset Audit",
-    deliverables: "Signed asset purchase schedule and repository snapshot.",
-    acceptanceCriteria: "Buyer confirms clean IP chain of title.",
-    amountUsd: "15000",
-    deadlineDays: 7,
-  },
-  {
-    title: "Registrar Transfer & Cutover",
-    deliverables: "Domain transfer confirmation and production credentials.",
-    acceptanceCriteria: "Buyer confirms full administrative control.",
-    amountUsd: "35000",
-    deadlineDays: 14,
-  },
-];
-
-export function CreateDealFlow(props: CreateDealFlowProps) {
-  const demoParties = useMemo(() => getDemoParties(), []);
-
-  const [title, setTitle] = useState("CloudCore.io Asset Acquisition");
-  const [description, setDescription] = useState(
-    "Milestone-gated transfer of domain portfolio and source repositories.",
-  );
-  const [ndaText, setNdaText] = useState(
-    "Commercial terms, counterparty identities, and deliverables are restricted to Buyer, Seller, and Arbitrator via Midnight viewing keys.",
-  );
-  const [governingLaw, setGoverningLaw] = useState("Delaware, United States");
-  const [buyerLegalName, setBuyerLegalName] = useState("Meridian Acquisitions LLC");
-  const [sellerLegalName, setSellerLegalName] = useState("CloudCore Engineering Ltd.");
-
-  const [sellerAddress, setSellerAddress] = useState(
-    props.appMode === "demo" ? demoParties.seller.address : "",
-  );
-  const [arbiterAddress, setArbiterAddress] = useState(
-    props.appMode === "demo" ? demoParties.arbiter.address : "",
-  );
-  const [enableBroker, setEnableBroker] = useState(true);
-  const [brokerAddress, setBrokerAddress] = useState(
-    props.appMode === "demo" ? demoParties.broker.address : "",
-  );
-  const [brokerFeeBps, setBrokerFeeBps] = useState(125);
-
-  const [stablecoinSymbol, setStablecoinSymbol] = useState<"tUSDCx" | "USDCx">("tUSDCx");
-  const [milestones, setMilestones] = useState<MilestoneDraft[]>([...DEFAULT_MILESTONES]);
-
-  const [inspectionPeriodHours, setInspectionPeriodHours] = useState(48);
-  const [enableHoldback, setEnableHoldback] = useState(true);
-  const [holdbackBps, setHoldbackBps] = useState(1500);
-  const [holdbackDurationDays, setHoldbackDurationDays] = useState(30);
-  const [requireMidnightKyc, setRequireMidnightKyc] = useState(true);
-  const [showNdaFields, setShowNdaFields] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
-
-  const parsedAmounts = useMemo(
-    () =>
-      milestones.map((m) => {
-        try {
-          return parseStablecoinUnits(m.amountUsd || "0", 6);
-        } catch {
-          return 0n;
-        }
-      }),
-    [milestones],
-  );
-
-  const totalUnits = useMemo(
-    () => parsedAmounts.reduce((sum, amt) => sum + amt, 0n),
-    [parsedAmounts],
-  );
-
-  const finalMilestoneUnits = parsedAmounts[parsedAmounts.length - 1] ?? 0n;
-
-  const deadlineViolation = useMemo((): string | null => {
-    for (let i = 0; i < milestones.length; i += 1) {
-      const current = milestones[i]!;
-      if (!Number.isFinite(current.deadlineDays) || current.deadlineDays < 1) {
-        return `Milestone ${i + 1} deadline must be at least 1 day.`;
-      }
-      if (i > 0 && current.deadlineDays < milestones[i - 1]!.deadlineDays) {
-        return `Milestone ${i + 1} deadline must be on or after Milestone ${i}.`;
-      }
-    }
-    return null;
-  }, [milestones]);
-
-  const feeComparison = useMemo(
-    () => compareEscrowComFees(totalUnits, props.protocolConfig.protocolFeeBps),
-    [props.protocolConfig.protocolFeeBps, totalUnits],
-  );
-
-  const totalSplitPreview = useMemo(() => {
-    const brokerConfig = enableBroker
-      ? { address: brokerAddress || demoParties.broker.address, feeBps: brokerFeeBps }
-      : null;
-    const totalSplit = calcFinalSplit(
-      totalUnits,
-      props.protocolConfig.protocolFeeBps,
-      brokerConfig,
-      0,
-    );
-    const finalSplit = calcFinalSplit(
-      finalMilestoneUnits,
-      props.protocolConfig.protocolFeeBps,
-      brokerConfig,
-      enableHoldback ? holdbackBps : 0,
-    );
-    return {
-      protocolFee: totalSplit.protocolFee,
-      brokerFee: totalSplit.brokerFee,
-      holdbackAmount: finalSplit.holdbackAmount,
-      sellerTotalImmediate: totalSplit.immediateSeller - finalSplit.holdbackAmount,
-    };
-  }, [
-    brokerAddress,
-    brokerFeeBps,
-    demoParties.broker.address,
-    enableBroker,
-    enableHoldback,
-    finalMilestoneUnits,
-    holdbackBps,
-    props.protocolConfig.protocolFeeBps,
-    totalUnits,
-  ]);
-
-  const updateMilestone = (index: number, patch: Partial<MilestoneDraft>) => {
-    setMilestones((prev) =>
-      prev.map((item, idx) => (idx === index ? { ...item, ...patch } : item)),
-    );
+function newMilestone(deadlineDays: number): MilestoneDraft {
+  return {
+    title: "",
+    deliverables: "",
+    acceptanceCriteria: "",
+    amountUsd: "",
+    deadlineDays,
   };
+}
 
-  const addMilestone = () => {
-    if (milestones.length >= 10) return;
-    setMilestones((prev) => {
-      const lastDays = prev[prev.length - 1]?.deadlineDays ?? 0;
-      return [
-        ...prev,
-        {
-          title: `Milestone ${prev.length + 1}`,
-          deliverables: "Verification and sign-off.",
-          acceptanceCriteria: "Buyer acceptance within inspection window.",
-          amountUsd: "10000",
-          deadlineDays: lastDays + 7,
-        },
-      ];
-    });
+function initialDraft(minimumHours: number): CreateDealFormInput {
+  return {
+    title: "",
+    description: "",
+    ndaText: "",
+    governingLaw: "",
+    buyerLegalName: "",
+    sellerLegalName: "",
+    sellerAddress: "",
+    arbiterAddress: "",
+    enableBroker: false,
+    brokerAddress: "",
+    brokerFeeBps: 125,
+    stablecoinSymbol: "tUSDCx",
+    milestones: [newMilestone(7)],
+    inspectionPeriodHours: Math.max(48, minimumHours),
+    enableHoldback: false,
+    holdbackBps: 1500,
+    holdbackDurationDays: 30,
+    requireMidnightKyc: false,
   };
+}
 
-  const removeMilestone = (index: number) => {
-    if (milestones.length <= 1) return;
-    setMilestones((prev) => prev.filter((_, idx) => idx !== index));
-  };
+type PayoutTerms = Pick<
+  CreateDealFormInput,
+  | "enableBroker"
+  | "brokerAddress"
+  | "brokerFeeBps"
+  | "enableHoldback"
+  | "holdbackBps"
+  | "milestones"
+>;
 
-  const fillDemoAddresses = () => {
-    setSellerAddress(demoParties.seller.address);
-    setArbiterAddress(demoParties.arbiter.address);
-    setBrokerAddress(demoParties.broker.address);
-  };
+export function previewDeal(form: PayoutTerms, protocolFeeBps: number) {
+  const broker = form.enableBroker
+    ? { address: form.brokerAddress, feeBps: form.brokerFeeBps }
+    : null;
+  const holdback = form.enableHoldback ? form.holdbackBps : 0;
+  if (
+    broker &&
+    (!Number.isInteger(broker.feeBps) || broker.feeBps < 1 || broker.feeBps > MAX_BROKER_FEE_BPS)
+  ) {
+    return { error: "Enter a broker fee from 0.01% to 20%." } as const;
+  }
+  if (
+    form.enableHoldback &&
+    (!Number.isInteger(holdback) || holdback < 1 || holdback > MAX_HOLDBACK_BPS)
+  ) {
+    return { error: "Enter a holdback from 0.01% to 50%." } as const;
+  }
 
-  const handleSubmit = async (event: React.FormEvent) => {
-    event.preventDefault();
-    setFormError(null);
+  let total = 0n;
+  let protocolFee = 0n;
+  let brokerFee = 0n;
+  let holdbackAmount = 0n;
+  let seller = 0n;
+  let previousDeadline = 0;
+  for (const [index, milestone] of form.milestones.entries()) {
+    if (
+      !Number.isInteger(milestone.deadlineDays) ||
+      milestone.deadlineDays < 1 ||
+      milestone.deadlineDays > 365
+    ) {
+      return { error: `Milestone ${index + 1} must be due in 1 to 365 whole days.` } as const;
+    }
+    if (milestone.deadlineDays < previousDeadline) {
+      return { error: `Milestone ${index + 1} cannot be due before milestone ${index}.` } as const;
+    }
+    previousDeadline = milestone.deadlineDays;
 
-    if (!title.trim()) {
-      setFormError("Deal title is required.");
-      return;
-    }
-    if (totalUnits <= 0n) {
-      setFormError("Enter a positive amount for each milestone.");
-      return;
-    }
-    if (deadlineViolation) {
-      setFormError(deadlineViolation);
-      return;
-    }
-    if (props.appMode === "live" && (!sellerAddress.trim() || !arbiterAddress.trim())) {
-      setFormError("Seller and arbiter Preprod addresses are required in Live mode.");
-      return;
-    }
-    if (enableBroker && props.appMode === "live" && !brokerAddress.trim()) {
-      setFormError("Broker Preprod address is required when broker commission is enabled.");
-      return;
-    }
-
+    let amount: bigint;
     try {
-      await props.onSubmitDeal({
-        title,
-        description,
-        ndaText,
-        governingLaw,
-        buyerLegalName,
-        sellerLegalName,
-        sellerAddress: sellerAddress.trim() || demoParties.seller.address,
-        arbiterAddress: arbiterAddress.trim() || demoParties.arbiter.address,
-        enableBroker,
-        brokerAddress: brokerAddress.trim() || demoParties.broker.address,
-        brokerFeeBps,
-        stablecoinSymbol,
-        milestones,
-        inspectionPeriodHours,
-        enableHoldback,
-        holdbackBps,
-        holdbackDurationDays,
-        requireMidnightKyc,
+      amount = parseStablecoinUnits(milestone.amountUsd);
+    } catch {
+      return {
+        error: `Enter an amount with up to 6 decimal places for milestone ${index + 1}.`,
+      } as const;
+    }
+    if (amount <= 0n) {
+      return { error: `Enter a positive amount for milestone ${index + 1}.` } as const;
+    }
+
+    const final = index === form.milestones.length - 1;
+    const split = calcFinalSplit(amount, protocolFeeBps, broker, final ? holdback : 0);
+    total += amount;
+    protocolFee += split.protocolFee;
+    brokerFee += split.brokerFee;
+    holdbackAmount += split.holdbackAmount;
+    seller += split.immediateSeller;
+  }
+  return { total, protocolFee, brokerFee, holdbackAmount, seller } as const;
+}
+
+function isPaymentAddress(address: string) {
+  if (!address.startsWith("addr_test1")) return false;
+  try {
+    credentialFromAddress(address);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function formatAmount(amount: bigint) {
+  const [whole, fraction] = formatStablecoinUnits(amount).split(".");
+  return `${BigInt(whole).toLocaleString("en-US")}.${fraction.replace(/0+$/, "").padEnd(2, "0")}`;
+}
+
+const field = "block min-w-0 space-y-1.5 text-sm text-zinc-700";
+const input =
+  "block min-h-10 w-full min-w-0 border border-zinc-300 bg-white px-3 py-2 text-base text-zinc-950 placeholder:text-zinc-400 focus:border-zinc-950 focus:outline-none sm:text-sm";
+const toggle = "flex cursor-pointer items-center gap-2.5 text-sm text-zinc-800";
+const section = "space-y-5 border-t border-zinc-200 py-6";
+const heading = "text-lg font-medium tracking-tight";
+
+export function CreateDealFlow({
+  protocolConfig,
+  busyAction,
+  onSubmitDeal,
+}: CreateDealFlowProps) {
+  const minimumHours = Math.max(1, Math.ceil(protocolConfig.minInspectionMs / 3_600_000));
+  const [form, setForm] = useState(() => initialDraft(minimumHours));
+  const [formError, setFormError] = useState<string | null>(null);
+  const { milestones, stablecoinSymbol } = form;
+  const preview = previewDeal(form, protocolConfig.protocolFeeBps);
+  const isBusy = busyAction === "create-deal";
+
+  function update(patch: Partial<CreateDealFormInput>) {
+    setFormError(null);
+    setForm((current) => ({ ...current, ...patch }));
+  }
+
+  function updateMilestone(index: number, patch: Partial<MilestoneDraft>) {
+    update({ milestones: milestones.map((m, i) => (i === index ? { ...m, ...patch } : m)) });
+  }
+
+  function addMilestone() {
+    const days = Math.min(365, milestones[milestones.length - 1].deadlineDays + 7);
+    update({ milestones: [...milestones, newMilestone(days)] });
+  }
+
+  async function handleSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    if (busyAction || protocolConfig.paused || "error" in preview) return;
+    if (!form.title.trim() || !form.governingLaw.trim()) {
+      setFormError("Enter a deal title and governing law.");
+      return;
+    }
+
+    if (milestones.some(m => !m.deliverables.trim() || !m.acceptanceCriteria.trim())) {
+      setFormError("Describe the deliverables and acceptance criteria for each milestone.");
+      return;
+    }
+
+    const addresses = [
+      ["seller", form.sellerAddress],
+      ["arbiter", form.arbiterAddress],
+      ...(form.enableBroker ? [["broker", form.brokerAddress]] : []),
+    ];
+    for (const [role, raw] of addresses) {
+      if (!isPaymentAddress(raw.trim())) {
+        setFormError(`Enter a valid Preprod payment address for the ${role}.`);
+        return;
+      }
+    }
+
+    setFormError(null);
+    try {
+      await onSubmitDeal({
+        ...form,
+        sellerAddress: form.sellerAddress.trim(),
+        arbiterAddress: form.arbiterAddress.trim(),
+        brokerAddress: form.enableBroker ? form.brokerAddress.trim() : "",
       });
     } catch (error) {
       setFormError(error instanceof Error ? error.message : String(error));
     }
-  };
-
-  const isBusy = props.busyAction === "create";
+  }
 
   return (
-    <form onSubmit={handleSubmit} className="grid grid-cols-1 gap-10 lg:grid-cols-12">
-      {/* Left: Flat Hairline Form Sections */}
-      <div className="divide-y divide-zinc-200 lg:col-span-8">
-        <div className="pb-6">
-          <h1 className="text-base font-semibold tracking-tight text-zinc-950">New escrow deal</h1>
+    <form onSubmit={handleSubmit} className="grid grid-cols-1 gap-8 lg:grid-cols-12 lg:gap-12">
+      <div className="min-w-0 lg:col-span-8">
+        <div className="pb-7">
+          <h1 className="text-3xl font-medium tracking-tight sm:text-4xl">New deal</h1>
+          <p className="mt-2 text-sm leading-6 text-zinc-600">
+            Your connected wallet is the buyer. Use test data and Preprod addresses only.
+          </p>
         </div>
 
-        {formError && (
-          <div className="border-l-2 border-red-600 py-3 pl-3 text-xs text-red-700">
-            {formError}
-          </div>
-        )}
-
-        {/* Counterparties */}
-        <section className="space-y-4 py-6">
-          <div className="flex items-center justify-between">
-            <h2 className="text-xs font-medium uppercase tracking-wider text-zinc-400">
-              Deal &amp; counterparties
-            </h2>
-            <button
-              type="button"
-              onClick={fillDemoAddresses}
-              className="text-xs text-zinc-500 transition hover:text-zinc-950"
-            >
-              Fill sample addresses
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <div className="sm:col-span-2">
-              <label className="mb-1 block text-xs text-zinc-600">Title (private)</label>
+        <section className={section}>
+          <h2 className={heading}>Deal details</h2>
+          <div className="grid gap-4 sm:grid-cols-3">
+            <label className={`${field} sm:col-span-2`}>
+              <span>Deal title</span>
               <input
-                type="text"
-                value={title}
-                onChange={(e) => setTitle(e.target.value)}
-                className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
+                required
+                value={form.title}
+                placeholder="e.g. Website redesign"
+                onChange={(e) => update({ title: e.target.value })}
+                className={input}
               />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs text-zinc-600">Settlement asset</label>
+            </label>
+            <label className={field}>
+              <span>Payment token</span>
               <select
                 value={stablecoinSymbol}
-                onChange={(e) => setStablecoinSymbol(e.target.value as "tUSDCx" | "USDCx")}
-                className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
+                className={input}
+                onChange={(e) =>
+                  update({ stablecoinSymbol: e.target.value === "USDCx" ? "USDCx" : "tUSDCx" })
+                }
               >
-                <option value="tUSDCx">tUSDCx (Preprod)</option>
-                <option value="USDCx">USDCx (Preprod)</option>
+                <option value="tUSDCx">tUSDCx</option>
+                <option value="USDCx">USDCx</option>
               </select>
-            </div>
+            </label>
           </div>
-
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <label className="mb-1 block text-xs text-zinc-600">Seller address</label>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <label className={field}>
+              <span>Seller address</span>
               <input
-                type="text"
-                value={sellerAddress}
-                onChange={(e) => setSellerAddress(e.target.value)}
+                required
+                spellCheck={false}
+                value={form.sellerAddress}
                 placeholder="addr_test1..."
-                className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
+                onChange={(e) => update({ sellerAddress: e.target.value })}
+                className={`${input} font-mono`}
               />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs text-zinc-600">Arbiter address</label>
+            </label>
+            <label className={field}>
+              <span>Arbiter address</span>
               <input
-                type="text"
-                value={arbiterAddress}
-                onChange={(e) => setArbiterAddress(e.target.value)}
+                required
+                spellCheck={false}
+                value={form.arbiterAddress}
                 placeholder="addr_test1..."
-                className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
+                onChange={(e) => update({ arbiterAddress: e.target.value })}
+                className={`${input} font-mono`}
               />
-            </div>
-          </div>
-
-          <div className="space-y-3 pt-1">
-            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-zinc-700">
-              <input
-                type="checkbox"
-                checked={enableBroker}
-                onChange={(e) => setEnableBroker(e.target.checked)}
-                className="accent-zinc-950"
-              />
-              <span>Include broker commission</span>
-            </label>
-
-            {enableBroker && (
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                <div className="sm:col-span-2">
-                  <label className="mb-1 block text-xs text-zinc-600">Broker address</label>
-                  <input
-                    type="text"
-                    value={brokerAddress}
-                    onChange={(e) => setBrokerAddress(e.target.value)}
-                    placeholder="addr_test1..."
-                    className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs text-zinc-600">
-                    Fee ({formatBps(brokerFeeBps)})
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={1000}
-                    step={25}
-                    value={brokerFeeBps}
-                    onChange={(e) => setBrokerFeeBps(Number(e.target.value))}
-                    className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
-                  />
-                </div>
-              </div>
-            )}
-          </div>
-        </section>
-
-        {/* Milestones */}
-        <section className="space-y-4 py-6">
-          <div className="flex items-center justify-between">
-            <h2 className="text-xs font-medium uppercase tracking-wider text-zinc-400">
-              Milestones ({milestones.length}/10)
-            </h2>
-            <button
-              type="button"
-              onClick={addMilestone}
-              disabled={milestones.length >= 10}
-              className="inline-flex items-center gap-1 text-xs font-medium text-zinc-950 transition hover:underline disabled:opacity-40"
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Add milestone
-            </button>
-          </div>
-
-          <div className="divide-y divide-zinc-200 border-y border-zinc-200">
-            {milestones.map((m, idx) => (
-              <div key={`ms-${idx}`} className="grid grid-cols-12 items-center gap-3 py-3">
-                <div className="col-span-12 sm:col-span-5">
-                  <input
-                    type="text"
-                    value={m.title}
-                    onChange={(e) => updateMilestone(idx, { title: e.target.value })}
-                    placeholder={`Milestone ${idx + 1}`}
-                    className="w-full rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
-                  />
-                </div>
-                <div className="col-span-6 sm:col-span-3">
-                  <input
-                    type="text"
-                    value={m.amountUsd}
-                    onChange={(e) => updateMilestone(idx, { amountUsd: e.target.value })}
-                    placeholder="Amount"
-                    className="w-full rounded-md border border-zinc-200 bg-white px-2.5 py-1.5 text-right font-mono text-xs tabular-nums text-zinc-950 focus:border-zinc-950 focus:outline-none"
-                  />
-                </div>
-                <div className="col-span-4 sm:col-span-3">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-xs text-zinc-400">+</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={365}
-                      value={m.deadlineDays}
-                      onChange={(e) =>
-                        updateMilestone(idx, { deadlineDays: Number(e.target.value) })
-                      }
-                      className="w-full rounded-md border border-zinc-200 bg-white px-2 py-1.5 font-mono text-xs tabular-nums text-zinc-950 focus:border-zinc-950 focus:outline-none"
-                    />
-                    <span className="text-xs text-zinc-400">d</span>
-                  </div>
-                </div>
-                <div className="col-span-2 text-right sm:col-span-1">
-                  {milestones.length > 1 && (
-                    <button
-                      type="button"
-                      onClick={() => removeMilestone(idx)}
-                      className="p-1 text-zinc-400 hover:text-red-600"
-                      aria-label={`Remove milestone ${idx + 1}`}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                </div>
-              </div>
-            ))}
-          </div>
-
-          {deadlineViolation && <p className="text-xs text-red-600">{deadlineViolation}</p>}
-        </section>
-
-        {/* Settlement Rules */}
-        <section className="space-y-4 py-6">
-          <h2 className="text-xs font-medium uppercase tracking-wider text-zinc-400">
-            Settlement rules
-          </h2>
-
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-            <div>
-              <label className="mb-1 block text-xs text-zinc-600">Inspection window (hrs)</label>
-              <input
-                type="number"
-                min={1}
-                max={720}
-                value={inspectionPeriodHours}
-                onChange={(e) => setInspectionPeriodHours(Number(e.target.value))}
-                className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs tabular-nums text-zinc-950 focus:border-zinc-950 focus:outline-none"
-              />
-            </div>
-
-            {enableHoldback && (
-              <>
-                <div>
-                  <label className="mb-1 block text-xs text-zinc-600">
-                    Vesting holdback ({formatBps(holdbackBps)})
-                  </label>
-                  <input
-                    type="number"
-                    min={100}
-                    max={5000}
-                    step={100}
-                    value={holdbackBps}
-                    onChange={(e) => setHoldbackBps(Number(e.target.value))}
-                    className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs tabular-nums text-zinc-950 focus:border-zinc-950 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs text-zinc-600">Vesting duration (days)</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={365}
-                    value={holdbackDurationDays}
-                    onChange={(e) => setHoldbackDurationDays(Number(e.target.value))}
-                    className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs tabular-nums text-zinc-950 focus:border-zinc-950 focus:outline-none"
-                  />
-                </div>
-              </>
-            )}
-          </div>
-
-          <div className="flex flex-wrap gap-6 pt-1 text-xs text-zinc-700">
-            <label className="inline-flex cursor-pointer items-center gap-2">
-              <input
-                type="checkbox"
-                checked={enableHoldback}
-                onChange={(e) => setEnableHoldback(e.target.checked)}
-                className="accent-zinc-950"
-              />
-              <span>Linear vesting holdback</span>
-            </label>
-            <label className="inline-flex cursor-pointer items-center gap-2">
-              <input
-                type="checkbox"
-                checked={requireMidnightKyc}
-                onChange={(e) => setRequireMidnightKyc(e.target.checked)}
-                className="accent-zinc-950"
-              />
-              <span>Require Midnight ZK-KYC</span>
             </label>
           </div>
-        </section>
-
-        {/* Progressive Disclosure: Private NDA & Entity Details */}
-        <section className="py-6">
-          <button
-            type="button"
-            onClick={() => setShowNdaFields((v) => !v)}
-            className="flex w-full items-center justify-between text-xs font-medium text-zinc-700 hover:text-zinc-950"
-          >
-            <span>Confidential NDA &amp; entity details (encrypted off-chain)</span>
-            <ChevronDown
-              className={`h-4 w-4 text-zinc-400 transition-transform ${showNdaFields ? "rotate-180" : ""}`}
+          <p className="text-xs leading-5 text-zinc-600">
+            The seller receives payment. The arbiter decides how to split disputed funds.
+          </p>
+          <label className={toggle}>
+            <input
+              type="checkbox"
+              checked={form.enableBroker}
+              className="size-4 accent-zinc-950"
+              onChange={(e) => update({ enableBroker: e.target.checked })}
             />
-          </button>
-
-          {showNdaFields && (
-            <div className="mt-4 space-y-4">
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                <div>
-                  <label className="mb-1 block text-xs text-zinc-600">Buyer entity</label>
-                  <input
-                    type="text"
-                    value={buyerLegalName}
-                    onChange={(e) => setBuyerLegalName(e.target.value)}
-                    className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs text-zinc-600">Seller entity</label>
-                  <input
-                    type="text"
-                    value={sellerLegalName}
-                    onChange={(e) => setSellerLegalName(e.target.value)}
-                    className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs text-zinc-600">Governing law</label>
-                  <input
-                    type="text"
-                    value={governingLaw}
-                    onChange={(e) => setGoverningLaw(e.target.value)}
-                    className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
-                  />
-                </div>
-              </div>
-              <div>
-                <label className="mb-1 block text-xs text-zinc-600">Description</label>
+            Include broker commission
+          </label>
+          {form.enableBroker && (
+            <div className="grid gap-4 sm:grid-cols-3">
+              <label className={`${field} sm:col-span-2`}>
+                <span>Broker address</span>
                 <input
-                  type="text"
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                  className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
+                  required
+                  spellCheck={false}
+                  value={form.brokerAddress}
+                  placeholder="addr_test1..."
+                  onChange={(e) => update({ brokerAddress: e.target.value })}
+                  className={`${input} font-mono`}
                 />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs text-zinc-600">NDA text</label>
-                <textarea
-                  rows={3}
-                  value={ndaText}
-                  onChange={(e) => setNdaText(e.target.value)}
-                  className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
+              </label>
+              <label className={field}>
+                <span>Broker fee (%)</span>
+                <input
+                  required
+                  type="number"
+                  min="0.01"
+                  max={MAX_BROKER_FEE_BPS / 100}
+                  step="0.01"
+                  defaultValue={form.brokerFeeBps / 100}
+                  onChange={(e) =>
+                    update({ brokerFeeBps: Math.round(Number(e.target.value) * 100) })
+                  }
+                  className={input}
                 />
-              </div>
+              </label>
             </div>
           )}
         </section>
+
+        <section className={section}>
+          <div>
+            <h2 className={heading}>Milestones</h2>
+            <p className="mt-1 text-sm text-zinc-600">
+              All milestone fields are required. Count days from deal creation.
+            </p>
+          </div>
+          {milestones.map((m, idx) => (
+            <fieldset key={idx} className="min-w-0 space-y-3">
+              <legend className="sr-only">Milestone {idx + 1}</legend>
+              <div className="grid grid-cols-12 items-end gap-3">
+                <label className={`${field} col-span-12 sm:col-span-5`}>
+                  <span>Milestone {idx + 1}</span>
+                  <input
+                    required
+                    pattern=".*\S.*"
+                    value={m.title}
+                    placeholder="What will be delivered?"
+                    onChange={(e) => updateMilestone(idx, { title: e.target.value })}
+                    className={input}
+                  />
+                </label>
+                <label className={`${field} col-span-6 sm:col-span-3`}>
+                  <span>Amount ({stablecoinSymbol})</span>
+                  <input
+                    required
+                    inputMode="decimal"
+                    value={m.amountUsd}
+                    placeholder="0.00"
+                    onChange={(e) => updateMilestone(idx, { amountUsd: e.target.value })}
+                    className={`${input} tabular-nums`}
+                  />
+                </label>
+                <label className={`${field} col-span-4 sm:col-span-3`}>
+                  <span>Due in days</span>
+                  <input
+                    required
+                    type="number"
+                    min={1}
+                    max={365}
+                    value={m.deadlineDays || ""}
+                    onChange={(e) => updateMilestone(idx, { deadlineDays: Number(e.target.value) })}
+                    className={input}
+                  />
+                </label>
+                {milestones.length > 1 && (
+                  <button
+                    type="button"
+                    className="col-span-2 flex h-10 items-center justify-center text-zinc-500 hover:text-red-600 sm:col-span-1"
+                    aria-label={`Remove milestone ${idx + 1}`}
+                    onClick={() => update({ milestones: milestones.filter((_, i) => i !== idx) })}
+                  >
+                    <Trash2 className="size-4" />
+                  </button>
+                )}
+              </div>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <label className={field}>
+                  <span>Deliverables</span>
+                  <textarea
+                    required
+                    rows={2}
+                    value={m.deliverables}
+                    className={input}
+                    onChange={(e) => updateMilestone(idx, { deliverables: e.target.value })}
+                  />
+                </label>
+                <label className={field}>
+                  <span>Acceptance criteria</span>
+                  <textarea
+                    required
+                    rows={2}
+                    value={m.acceptanceCriteria}
+                    className={input}
+                    onChange={(e) => updateMilestone(idx, { acceptanceCriteria: e.target.value })}
+                  />
+                </label>
+              </div>
+            </fieldset>
+          ))}
+          <button
+            type="button"
+            onClick={addMilestone}
+            disabled={milestones.length >= MAX_MILESTONES}
+            className="inline-flex items-center gap-1.5 text-sm font-medium hover:underline disabled:opacity-40"
+          >
+            <Plus className="size-4" /> Add milestone
+            <span className="font-normal text-zinc-500">
+              ({milestones.length}/{MAX_MILESTONES})
+            </span>
+          </button>
+        </section>
+
+        <section className={section}>
+          <h2 className={heading}>Release terms</h2>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <label className={field}>
+              <span>Buyer inspection time (hours)</span>
+              <input
+                required
+                type="number"
+                min={minimumHours}
+                max={Math.max(720, minimumHours)}
+                value={form.inspectionPeriodHours || ""}
+                className={input}
+                onChange={(e) => update({ inspectionPeriodHours: Number(e.target.value) })}
+              />
+            </label>
+            <label className={field}>
+              <span>Governing law</span>
+              <input
+                required
+                value={form.governingLaw}
+                className={input}
+                placeholder="State or country"
+                onChange={(e) => update({ governingLaw: e.target.value })}
+              />
+            </label>
+          </div>
+          <label className={toggle}>
+            <input
+              type="checkbox"
+              checked={form.enableHoldback}
+              className="size-4 accent-zinc-950"
+              onChange={(e) => update({ enableHoldback: e.target.checked })}
+            />
+            Release part of the final payout gradually
+          </label>
+          {form.enableHoldback && (
+            <div className="grid grid-cols-2 gap-4">
+              <label className={field}>
+                <span>Holdback (%)</span>
+                <input
+                  required
+                  type="number"
+                  min="0.01"
+                  max={MAX_HOLDBACK_BPS / 100}
+                  step="0.01"
+                  defaultValue={form.holdbackBps / 100}
+                  className={input}
+                  onChange={(e) =>
+                    update({ holdbackBps: Math.round(Number(e.target.value) * 100) })
+                  }
+                />
+              </label>
+              <label className={field}>
+                <span>Vesting days</span>
+                <input
+                  required
+                  type="number"
+                  min={1}
+                  max={365}
+                  value={form.holdbackDurationDays || ""}
+                  onChange={(e) => update({ holdbackDurationDays: Number(e.target.value) })}
+                  className={input}
+                />
+              </label>
+            </div>
+          )}
+          <label className={toggle}>
+            <input
+              type="checkbox"
+              checked={form.requireMidnightKyc}
+              className="size-4 accent-zinc-950"
+              onChange={(e) => update({ requireMidnightKyc: e.target.checked })}
+            />
+            Require Midnight identity checks (KYC)
+          </label>
+          {form.requireMidnightKyc && (
+            <p className="text-sm text-zinc-600">
+              Funding and release require matching Preprod attestors and test credentials.
+            </p>
+          )}
+        </section>
+
+        <details className={section}>
+          <summary className="cursor-pointer text-sm font-medium">Private terms and NDA (optional)</summary>
+          <p className="text-xs leading-5 text-zinc-600">
+            This browser stores the terms and viewing keys together. Avoid sensitive information.
+          </p>
+          <div className="grid gap-4 sm:grid-cols-2">
+            <label className={field}>
+              <span>Buyer entity</span>
+              <input
+                value={form.buyerLegalName}
+                className={input}
+                onChange={(e) => update({ buyerLegalName: e.target.value })}
+              />
+            </label>
+            <label className={field}>
+              <span>Seller entity</span>
+              <input
+                value={form.sellerLegalName}
+                className={input}
+                onChange={(e) => update({ sellerLegalName: e.target.value })}
+              />
+            </label>
+          </div>
+          <label className={field}>
+            <span>Description</span>
+            <textarea
+              rows={2}
+              value={form.description}
+              className={input}
+              onChange={(e) => update({ description: e.target.value })}
+            />
+          </label>
+          <label className={field}>
+            <span>NDA text</span>
+            <textarea
+              rows={3}
+              value={form.ndaText}
+              className={input}
+              onChange={(e) => update({ ndaText: e.target.value })}
+            />
+          </label>
+        </details>
       </div>
 
-      {/* Right: Sticky Flat Payout Ledger */}
-      <aside className="lg:col-span-4 lg:border-l lg:border-zinc-200 lg:pl-8">
-        <div className="sticky top-24 space-y-6">
+      <aside className="min-w-0 border-t border-zinc-200 pt-6 lg:col-span-4 lg:border-l lg:border-t-0 lg:pl-8 lg:pt-0">
+        <div className="space-y-5 lg:sticky lg:top-28">
           <div>
-            <div className="text-xs text-zinc-500">Total contract value</div>
-            <div className="mt-1 font-mono text-2xl font-medium tracking-tight tabular-nums text-zinc-950">
-              {formatTokenAmount(totalUnits, stablecoinSymbol)}
-            </div>
+            <h2 className="text-sm text-zinc-600">Total to fund</h2>
+            <p className="mt-1 break-words text-3xl font-medium tracking-tight tabular-nums">
+              {"error" in preview ? "Pending" : formatAmount(preview.total)}{" "}
+              <span className="text-base font-normal tracking-normal text-zinc-600">
+                {stablecoinSymbol}
+              </span>
+            </p>
           </div>
-
-          <dl className="space-y-2 border-y border-zinc-200 py-4 font-mono text-xs tabular-nums">
-            <div className="flex justify-between text-zinc-600">
-              <dt>Protocol ({formatBps(props.protocolConfig.protocolFeeBps)})</dt>
-              <dd>{formatTokenAmount(totalSplitPreview.protocolFee, stablecoinSymbol)}</dd>
-            </div>
-            {enableBroker && (
-              <div className="flex justify-between text-zinc-600">
-                <dt>Broker ({formatBps(brokerFeeBps)})</dt>
-                <dd>{formatTokenAmount(totalSplitPreview.brokerFee, stablecoinSymbol)}</dd>
-              </div>
-            )}
-            {enableHoldback && totalSplitPreview.holdbackAmount > 0n && (
-              <div className="flex justify-between text-zinc-600">
-                <dt>Vesting ({formatBps(holdbackBps)})</dt>
-                <dd>{formatTokenAmount(totalSplitPreview.holdbackAmount, stablecoinSymbol)}</dd>
-              </div>
-            )}
-            <div className="flex justify-between border-t border-zinc-100 pt-2 font-medium text-zinc-950">
-              <dt>Seller immediate</dt>
-              <dd>{formatTokenAmount(totalSplitPreview.sellerTotalImmediate, stablecoinSymbol)}</dd>
-            </div>
-          </dl>
-
-          <div className="flex justify-between text-xs text-zinc-500">
-            <span>Savings vs. Escrow.com</span>
-            <span className="font-mono font-medium tabular-nums text-emerald-700">
-              {formatUsd(feeComparison.savingsUnits)}
-            </span>
-          </div>
-
+          {"error" in preview ? (
+            <p className="text-sm text-zinc-600" aria-live="polite">
+              {preview.error}
+            </p>
+          ) : (
+            <>
+              <dl className="space-y-3 border-y border-zinc-200 py-5 text-sm tabular-nums [&>div]:flex [&>div]:justify-between [&>div]:gap-3 [&_dd]:min-w-0 [&_dd]:break-words [&_dd]:text-right">
+                <div>
+                  <dt>Protocol ({formatBps(protocolConfig.protocolFeeBps)})</dt>
+                  <dd>{formatAmount(preview.protocolFee)}</dd>
+                </div>
+                {form.enableBroker && (
+                  <div>
+                    <dt>Broker ({formatBps(form.brokerFeeBps)})</dt>
+                    <dd>{formatAmount(preview.brokerFee)}</dd>
+                  </div>
+                )}
+                {form.enableHoldback && (
+                  <div>
+                    <dt>Held back</dt>
+                    <dd>{formatAmount(preview.holdbackAmount)}</dd>
+                  </div>
+                )}
+                <div className="border-t border-zinc-200 pt-3 font-medium">
+                  <dt>Seller at release</dt>
+                  <dd>{formatAmount(preview.seller)}</dd>
+                </div>
+              </dl>
+              <p className="text-xs leading-5 text-zinc-600">
+                Estimated payouts in {stablecoinSymbol}. Network fees are paid separately in tADA.
+              </p>
+            </>
+          )}
+          {protocolConfig.paused && (
+            <p role="alert" className="text-sm text-red-700">
+              New deals are paused.
+            </p>
+          )}
+          {formError && (
+            <p role="alert" className="break-words text-sm text-red-700">
+              {formError}
+            </p>
+          )}
           <button
             type="submit"
-            disabled={isBusy || totalUnits <= 0n || deadlineViolation !== null}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-md bg-zinc-950 px-4 py-2.5 text-xs font-medium text-white transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
+            disabled={!!busyAction || protocolConfig.paused || "error" in preview}
+            className="inline-flex min-h-11 w-full items-center justify-center gap-2 bg-zinc-950 px-4 py-3 text-sm font-medium text-white hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
           >
-            {isBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-            <span>{props.appMode === "live" ? "Create deal on Preprod" : "Create sandbox deal"}</span>
+            {isBusy ? (
+              <>
+                <Loader2 className="size-4 animate-spin" /> Creating deal...
+              </>
+            ) : (
+              <>
+                Create deal on Preprod{" "}
+                <ArrowRight className="size-4" />
+              </>
+            )}
           </button>
+          <p className="text-xs leading-5 text-zinc-600">
+            Your wallet will request a refundable tADA deposit plus a network fee.
+            Fund the deal separately after creation.
+          </p>
         </div>
       </aside>
     </form>

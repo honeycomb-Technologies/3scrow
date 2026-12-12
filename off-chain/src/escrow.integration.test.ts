@@ -1,7 +1,14 @@
 import { existsSync } from "node:fs";
 
 import { config as loadDotenv } from "dotenv";
-import { MeshWallet, toMeshUtxo, TxBuilder, YaciProvider } from "@meshsdk/core";
+import {
+  type BuiltTx,
+  MeshWallet,
+  toMeshUtxo,
+  TxBuilder,
+  type UTxO,
+  YaciProvider,
+} from "@meshsdk/core";
 import {
   buildKycMerkleTree,
   computePartyCommitment,
@@ -59,6 +66,8 @@ import {
   DEFAULT_ESCROW_MIN_ADA,
   type EscrowConfig,
   hasBundledBlueprint,
+  type ParsedEscrowUtxo,
+  type PayoutRoleTag,
   ROLE_BROKER,
   ROLE_BUYER,
   ROLE_SELLER,
@@ -130,7 +139,7 @@ async function createFundedWallet(
 
 (canRun ? describe : describe.skip)("3scrow v0.2.0 Plutus V3 E2E on Yaci DevKit", () => {
   it(
-    "executes spendable Fee Collector + SmartWallet sweep, 2-of-2 multisig_arbiter withdraw-0, Depth-4 Merkle KYC, Vesting Holdback, and Settings freeze isolation",
+    "executes spendable Fee Collector + SmartWallet sweep, 2-of-2 multisig_arbiter withdraw-0, Depth-4 Merkle KYC, Vesting Holdback, Settings freeze isolation, and both arbiter timeout outcomes",
     async () => {
       const provider = new YaciProvider(indexerUrl, adminUrl);
       const network = await resolveNetwork(
@@ -292,7 +301,7 @@ async function createFundedWallet(
         ],
         midnightGate: gateInfo.credential,
         minInspectionMs: 5_000,
-        disputeTimeoutMs: 60_000,
+        disputeTimeoutMs: 5_000,
         vestingScriptHash: vestingInfo.scriptHash,
       };
 
@@ -600,50 +609,46 @@ async function createFundedWallet(
       ).toBeUndefined();
 
       const finalOutputs = await provider.fetchUTxOs(approveFinalTxHash);
-      const hasTaggedAmount = (
-        addr: string,
-        roleTag: number,
-        expectedStable: bigint,
-        minLovelace = 0n,
-      ) =>
-        finalOutputs.some((u) => {
-          if (u.output.address !== addr || !u.output.plutusData) return false;
-          try {
-            const tag = decodePayoutTag(u.output.plutusData);
-            const stableQty = BigInt(
-              u.output.amount.find((a) => a.unit === stableUnit)?.quantity ?? "0",
-            );
-            const adaQty = BigInt(
-              u.output.amount.find((a) => a.unit === "lovelace")?.quantity ?? "0",
-            );
+      function expectTerminalPayouts(
+        dealId: string,
+        outputs: UTxO[],
+        amounts: Record<PayoutRoleTag, bigint>,
+      ) {
+        const recipients = [
+          [ROLE_BUYER, buyer.address],
+          [ROLE_SELLER, seller.address],
+          [ROLE_BROKER, broker.address],
+          [ROLE_TREASURY, feeCollector.address],
+        ] as const;
+        for (const [roleTag, address] of recipients) {
+          const payouts = outputs.filter(({ output }) => {
+            if (output.address !== address || !output.plutusData) return false;
+            const tag = decodePayoutTag(output.plutusData);
             return (
-              tag.dealId === created1.dealId &&
+              tag.dealId === dealId &&
               tag.milestoneIdx === TERMINAL_MILESTONE_IDX &&
-              tag.roleTag === roleTag &&
-              stableQty === expectedStable &&
-              adaQty >= minLovelace
+              tag.roleTag === roleTag
             );
-          } catch {
-            return false;
+          });
+          const expected = amounts[roleTag];
+          const required = roleTag === ROLE_BUYER || expected > 0n;
+          expect(payouts, `deal ${dealId}, terminal role ${roleTag}`).toHaveLength(required ? 1 : 0);
+          if (!required) continue;
+          const quantity = (unit: string) =>
+            BigInt(payouts[0]!.output.amount.find((a) => a.unit === unit)?.quantity ?? "0");
+          expect(quantity(stableUnit)).toBe(expected);
+          if (roleTag === ROLE_BUYER) {
+            expect(quantity("lovelace")).toBeGreaterThanOrEqual(DEFAULT_ESCROW_MIN_ADA);
           }
-        });
+        }
+      }
 
-      expect(
-        hasTaggedAmount(seller.address, ROLE_SELLER, finalSplit.immediateSeller),
-        "seller received immediate final payout with PayoutTag",
-      ).toBe(true);
-      expect(
-        hasTaggedAmount(broker.address, ROLE_BROKER, finalSplit.brokerFee),
-        "broker received final commission with PayoutTag",
-      ).toBe(true);
-      expect(
-        hasTaggedAmount(feeCollector.address, ROLE_TREASURY, finalSplit.protocolFee),
-        "spendable fee collector received protocol fee with PayoutTag",
-      ).toBe(true);
-      expect(
-        hasTaggedAmount(buyer.address, ROLE_BUYER, 0n, DEFAULT_ESCROW_MIN_ADA),
-        "buyer reclaimed min-ADA lovelace with PayoutTag",
-      ).toBe(true);
+      expectTerminalPayouts(created1.dealId, finalOutputs, {
+        [ROLE_BUYER]: 0n,
+        [ROLE_SELLER]: finalSplit.immediateSeller,
+        [ROLE_BROKER]: finalSplit.brokerFee,
+        [ROLE_TREASURY]: finalSplit.protocolFee,
+      });
 
       const holdbacks = await listVestingHoldbacks(provider, 0, {
         beneficiary: sellerCred,
@@ -813,41 +818,54 @@ async function createFundedWallet(
       ).toBeUndefined();
 
       const resolvedOutputs = await provider.fetchUTxOs(resolvedTxHash);
-      const findDisputeOut = (addr: string, roleTag: number) =>
-        resolvedOutputs.find(
-          (u) =>
-            u.output.address === addr &&
-            u.output.plutusData !== undefined &&
-            decodePayoutTag(u.output.plutusData).roleTag === roleTag,
-        );
-      expect(
-        BigInt(
-          findDisputeOut(buyer.address, ROLE_BUYER)?.output.amount.find(
-            (a) => a.unit === stableUnit,
-          )?.quantity ?? "0",
-        ),
-      ).toBe(disputeSplit.buyerShare);
-      expect(
-        BigInt(
-          findDisputeOut(seller.address, ROLE_SELLER)?.output.amount.find(
-            (a) => a.unit === stableUnit,
-          )?.quantity ?? "0",
-        ),
-      ).toBe(disputeSplit.sellerNet);
-      expect(
-        BigInt(
-          findDisputeOut(broker.address, ROLE_BROKER)?.output.amount.find(
-            (a) => a.unit === stableUnit,
-          )?.quantity ?? "0",
-        ),
-      ).toBe(disputeSplit.brokerFee);
-      expect(
-        BigInt(
-          findDisputeOut(feeCollector.address, ROLE_TREASURY)?.output.amount.find(
-            (a) => a.unit === stableUnit,
-          )?.quantity ?? "0",
-        ),
-      ).toBe(disputeSplit.protocolFee);
+      expectTerminalPayouts(created2.dealId, resolvedOutputs, {
+        [ROLE_BUYER]: disputeSplit.buyerShare,
+        [ROLE_SELLER]: disputeSplit.sellerNet,
+        [ROLE_BROKER]: disputeSplit.brokerFee,
+        [ROLE_TREASURY]: disputeSplit.protocolFee,
+      });
+
+      async function openDispute(delivered: boolean) {
+        const created = await buyerEscrow.createDeal({
+          buyerAddress: buyer.address,
+          sellerAddress: seller.address,
+          arbiter: multisigArbiter.credential,
+          broker: { address: broker.address, feeBps: 100 },
+          stablecoin,
+          milestones: [{ amount: 1_000_000_000n, specHash: spec1, deadline: now + 600_000 }],
+          inspectionPeriodMs: 5_000,
+          termsHash: (delivered ? "bb" : "cc").repeat(32),
+        });
+
+        async function submitAndRead(built: BuiltTx): Promise<ParsedEscrowUtxo> {
+          await signAndSubmit(built);
+          await waitForTx(provider, built, escrowScripts.address);
+          const deal = await buyerEscrow.getDeal(created.dealId);
+          if (!deal) throw new Error(`Missing continuing escrow ${created.dealId}`);
+          return deal;
+        }
+
+        const draft = await submitAndRead(created.built);
+        const funding = await buyerEscrow.fundEscrow(draft);
+        let current = await submitAndRead(funding.built);
+        if (delivered) {
+          const delivery = await sellerEscrow.markDelivered(current, "dd".repeat(32));
+          current = await submitAndRead(delivery.built);
+        }
+        const dispute = await buyerEscrow.raiseDispute(current, "ee".repeat(32), {
+          raisedBy: "buyer",
+          ttlMs: 30_000,
+        });
+        const deal = await submitAndRead(dispute.built);
+        const { status, disputeTimeoutMs } = deal.datum;
+        if (status.kind !== "Disputed") throw new Error(`Expected dispute for ${created.dealId}`);
+        expect(status.wasDelivered).toBe(delivered);
+        expect(disputeTimeoutMs).toBe(initialConfig.disputeTimeoutMs);
+        return { deal, eligibleAt: status.disputedAt + disputeTimeoutMs };
+      }
+
+      const undelivered = await openDispute(false);
+      const delivered = await openDispute(true);
 
       const created3 = await buyerEscrow.createDeal({
         buyerAddress: buyer.address,
@@ -928,18 +946,43 @@ async function createFundedWallet(
       ).toBeUndefined();
 
       const mutualOutputs = await provider.fetchUTxOs(mutualTxHash);
-      const buyerMutualOut = mutualOutputs.find(
-        (u) =>
-          u.output.address === buyer.address &&
-          u.output.plutusData !== undefined &&
-          decodePayoutTag(u.output.plutusData).roleTag === ROLE_BUYER,
-      );
-      expect(
-        BigInt(
-          buyerMutualOut?.output.amount.find((a) => a.unit === stableUnit)?.quantity ?? "0",
-        ),
-        "100% MutualOverride refunded full 2,000 tUSDCx with zero fees",
-      ).toBe(2_000_000_000n);
+      expectTerminalPayouts(created4.dealId, mutualOutputs, {
+        [ROLE_BUYER]: 2_000_000_000n,
+        [ROLE_SELLER]: 0n,
+        [ROLE_BROKER]: 0n,
+        [ROLE_TREASURY]: 0n,
+      });
+
+      async function settleFallback(
+        { deal, eligibleAt }: Awaited<ReturnType<typeof openDispute>>,
+        actor: "buyer" | "seller",
+        amounts: Record<PayoutRoleTag, bigint>,
+      ) {
+        const client = actor === "buyer" ? buyerEscrow : sellerEscrow;
+        await waitUntil(provider, eligibleAt, 60_000);
+        const fallback = await client.arbiterTimeoutFallback(deal, { actor });
+        await signAndSubmit(fallback);
+        const txHash = await waitForTx(provider, fallback, buyer.address);
+        const outputs = await provider.fetchUTxOs(txHash);
+        const { dealId } = deal.datum;
+        expect(await buyerEscrow.getDeal(dealId)).toBeUndefined();
+        expect(outputs.flatMap((u) => u.output.amount.map((a) => a.unit)))
+          .not.toContain(escrowScripts.policyId + dealId);
+        expectTerminalPayouts(dealId, outputs, amounts);
+      }
+
+      await settleFallback(undelivered, "buyer", {
+        [ROLE_BUYER]: 1_000_000_000n,
+        [ROLE_SELLER]: 0n,
+        [ROLE_BROKER]: 0n,
+        [ROLE_TREASURY]: 0n,
+      });
+      await settleFallback(delivered, "seller", {
+        [ROLE_BUYER]: 500_000_000n,
+        [ROLE_SELLER]: 493_000_000n,
+        [ROLE_BROKER]: 5_000_000n,
+        [ROLE_TREASURY]: 2_000_000n,
+      });
     },
     600_000,
   );

@@ -8,33 +8,42 @@ import {
   formatAda,
   formatBps,
   formatUsd,
+  formatTokenAmount,
 } from "../fees.js";
 
 describe("Fee savings comparison and exact bigint settlement math", () => {
-  it("computes Escrow.com 2.60% vs 3scrow 0.40% savings for deals up to $25,000", () => {
-    const gross = 10_000_000_000n; // $10,000.00 (6 decimals)
-    const comparison = compareEscrowComFees(gross, 40);
-
-    expect(comparison.escrowComFeeBps).toBe(260);
-    expect(comparison.escrowComFeeUnits).toBe(260_000_000n);
-    expect(comparison.threescrowFeeUnits).toBe(40_000_000n);
-    expect(comparison.savingsUnits).toBe(220_000_000n);
-    expect(comparison.savingsPercentLabel).toBe("84.6%");
+  it.each([
+    [100, 260, 50],
+    [5_000, 260, 130],
+    [5_001, 240, 130],
+    [10_000, 240, 240],
+    [50_000, 240, 1_200],
+    [50_001, 190, 1_200],
+    [100_000, 190, 1_900],
+    [200_001, 150, 3_800],
+    [500_001, 120, 7_500],
+    [1_000_001, 100, 12_000],
+    [3_000_001, 95, 30_000],
+    [5_000_001, 90, 47_500],
+    [10_000_000, 90, 90_000],
+  ])("uses the USD standard rate and minimum at $%i", (amount, rate, fee) => {
+    const gross = BigInt(amount) * 1_000_000n;
+    const comparison = compareEscrowComFees(gross, 40)!;
+    expect(comparison.escrowComFeeBps).toBe(rate);
+    expect(comparison.escrowComFeeUnits).toBe(BigInt(fee) * 1_000_000n);
+    expect(comparison.savingsUnits).toBe(comparison.escrowComFeeUnits - gross / 250n);
   });
 
-  it("switches Escrow.com benchmark tier to 2.40% above $25,000", () => {
-    const gross = 100_000_000_000n; // $100,000.00
-    const comparison = compareEscrowComFees(gross, 40);
+  it("omits estimates in the custom quote range", () => {
+    expect(compareEscrowComFees(10_000_000_010_000n)).toBeNull();
+  });
 
-    expect(comparison.escrowComFeeBps).toBe(240);
-    expect(comparison.escrowComFeeUnits).toBe(2_400_000_000n);
-    expect(comparison.threescrowFeeUnits).toBe(400_000_000n);
-    expect(comparison.savingsUnits).toBe(2_000_000_000n);
-    expect(comparison.savingsPercentLabel).toBe("83.3%");
+  it("shows a single base unit without rounding it to zero", () => {
+    expect(formatTokenAmount(1n, "USDCx")).toBe("0.000001 USDCx");
   });
 
   it("handles zero principal safely without division errors", () => {
-    const comparison = compareEscrowComFees(0n, 40);
+    const comparison = compareEscrowComFees(0n, 40)!;
     expect(comparison.threescrowFeeUnits).toBe(0n);
     expect(comparison.escrowComFeeUnits).toBe(0n);
     expect(comparison.savingsUnits).toBe(0n);
