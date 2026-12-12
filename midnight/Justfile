@@ -21,6 +21,7 @@ test: _install
 # Start the local Midnight standalone devnet (midnight-node + indexer-standalone + proof-server:9.0.2)
 devnet-up:
     docker compose up -d
+    @node scripts/wait-for-devnet.mjs
 
 # Stop the local Midnight standalone devnet
 devnet-down:

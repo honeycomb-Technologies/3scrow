@@ -6,9 +6,9 @@ import { SucceedEntirely } from "@midnightntwrk/midnight-js-types";
 import { ledger } from "../build/escrow_privacy/contract/index.js";
 import { bytesToHex, parseFixedHex } from "../dist/index.js";
 
-if (process.argv.length !== 3) throw new Error("Specify a checkout or archived receipt JSON file.");
+if (process.argv.length !== 3) throw new Error("Specify a proof, checkout or archived receipt JSON file.");
 const file = JSON.parse(readFileSync(process.argv[2], "utf8"));
-const { proof } = file.checkout ?? file;
+const proof = file.checkout?.proof ?? file.proof ?? file;
 assert.equal(proof.network, "undeployed");
 const deal = parseFixedHex(proof.dealId, 32, "dealId");
 const buyer = parseFixedHex(proof.buyerNullifier, 32, "buyerNullifier");

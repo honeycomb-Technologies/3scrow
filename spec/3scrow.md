@@ -257,6 +257,12 @@ Import accepts a signed JSON file of at most 16 KiB and verifies the deployed ga
 
 The completed VESPR example archives the signed checkout alongside the confirmed Cardano transactions. The archive is a receipt and cannot be imported as a checkout. The Cardano verifier checks the buyer input, spend sequence, wallet signatures, mint and burn, gate withdrawals, redeemer data and terminal payouts against Preprod. The Midnight verifier checks the original local contract snapshots at deployment, terms commitment, buyer proof and seller proof. Their compliance masks must be 0, 0, 1 and 3, with the matching nullifiers present from each proof onward. Public Cardano history alone cannot reproduce the local Midnight ledger.
 
+### 6.2 Local Midnight verification
+
+The checkout proof and signed receipt both refer to the same four ledger transitions. The local verifier reads the confirmed state after deployment, terms, buyer compliance and seller compliance. The expected compliance masks are 0, 0, 1 and 3.
+
+The separate five-circuit devnet run proves buyer compliance, delivery, dispute evidence and a verdict after committing the terms. Before saving the deployment record, it requires successful transactions and reads back the verdict block. The terms, buyer nullifier, compliance mask of 1, delivery commitment, evidence root and verdict must match the expected values for the test inputs.
+
 ## 7. Browser co-signing on Preprod
 
 The browser accepts imported partial transactions only for a bilateral `MutualOverride` between two distinct payment keys. The first party signs and supplies all wallet inputs and collateral from its payment key. The second party selects the same deal and split and reviews the exact recipient addresses, token amounts, ADA amounts, network fee and transaction ID.

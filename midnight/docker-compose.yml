@@ -18,6 +18,7 @@ services:
     environment:
       - APP__APPLICATION__NETWORK_ID=undeployed
       - APP__INFRA__NODE__URL=ws://midnight-node:9944
+      - APP__INFRA__SPO_NODE__URL=ws://midnight-node:9944
       - APP__INFRA__STORAGE__CNN_URL=/data/indexer.sqlite
       - APP__INFRA__API__PORT=8088
       - APP__INFRA__SECRET=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef

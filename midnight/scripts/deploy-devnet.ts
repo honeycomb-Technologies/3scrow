@@ -50,6 +50,9 @@ import {
   bytesToHex,
   computeCompactComplianceNullifier,
   computeCompactDealTermsCommitment,
+  computeCompactDeliveryCommitment,
+  computeCompactEvidenceRoot,
+  computeCompactVerdictCommitment,
   computePartyCommitment,
   parseFixedHex,
   randomHex,
@@ -420,18 +423,21 @@ async function prove(
     };
   }
 
+  const artifactDigest = "cc".repeat(32);
+  const ciphertextHash = "dd".repeat(32);
+  const rulingDigest = "ee".repeat(32);
   activePrivateState.evidenceSecret = parseFixedHex(sellerSecret, 32, "sellerSecret");
   const txDelivery = await deployed.callTx.commitDelivery(
     dealId,
     0n,
-    parseFixedHex("cc".repeat(32), 32, "artifactDigest"),
+    parseFixedHex(artifactDigest, 32, "artifactDigest"),
   );
   console.log(`  commitDelivery tx: ${txDelivery.public.txId}`);
 
   activePrivateState.evidenceSecret = parseFixedHex(buyerSecret, 32, "buyerSecret");
   const txEvidence = await deployed.callTx.submitDisputeEvidence(
     dealId,
-    parseFixedHex("dd".repeat(32), 32, "ciphertextHash"),
+    parseFixedHex(ciphertextHash, 32, "ciphertextHash"),
   );
   console.log(`  submitDisputeEvidence tx: ${txEvidence.public.txId}`);
 
@@ -440,9 +446,35 @@ async function prove(
     dealId,
     2500n,
     7500n,
-    parseFixedHex("ee".repeat(32), 32, "rulingDigest"),
+    parseFixedHex(rulingDigest, 32, "rulingDigest"),
   );
   console.log(`  commitVerdict tx: ${txVerdict.public.txId}`);
+
+  const txs = [deployed.deployTxData, txTerms, txKyc, txDelivery, txEvidence, txVerdict];
+  if (txs.some((tx) => tx.public.status !== SucceedEntirely)) {
+    throw new Error("A Midnight devnet transaction failed.");
+  }
+  const read = await publicDataProvider.queryContractState(contractAddress, {
+    type: "blockHash", blockHash: txVerdict.public.blockHash,
+  });
+  if (!read) throw new Error("The confirmed Midnight verdict is unavailable.");
+  const ledger = contractModule.ledger(read.contractState.deserialize({ v9: ContractState }).data);
+  const buyerNullifier = computeCompactComplianceNullifier(dealIdHex, "buyer", buyerSecret);
+  if (
+    bytesToHex(ledger.dealTerms.lookup(dealId)) !==
+      computeCompactDealTermsCommitment(dealIdHex, termsDigestHex, termsSecret) ||
+    ledger.dealCompliance.lookup(dealId) !== 1n ||
+    !ledger.kycNullifiers.lookup(parseFixedHex(buyerNullifier, 32, "buyerNullifier")) ||
+    bytesToHex(ledger.deliveryCommitments.lookup(dealId)) !==
+      computeCompactDeliveryCommitment(dealIdHex, 0, artifactDigest, sellerSecret) ||
+    bytesToHex(ledger.evidenceRoots.lookup(dealId)) !==
+      computeCompactEvidenceRoot(dealIdHex, "00".repeat(32), ciphertextHash, buyerSecret) ||
+    bytesToHex(ledger.disputeVerdicts.lookup(dealId)) !==
+      computeCompactVerdictCommitment(dealIdHex, 2500, 7500, rulingDigest, arbiterSecret)
+  ) {
+    throw new Error("Confirmed state does not match the five Midnight circuits.");
+  }
+  console.log("Verified all five circuit results at the confirmed verdict block.");
 
   const record = {
     network: NETWORK_ID,

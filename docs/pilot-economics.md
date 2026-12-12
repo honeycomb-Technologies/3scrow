@@ -13,29 +13,59 @@ The [editable calculator](3scrow_pilot.xlsx) separates the test budget from a po
 | [Cloudflare Workers Free](https://developers.cloudflare.com/workers/platform/pricing/) | Existing workers.dev address, up to 100,000 dynamic requests per day and 10 ms CPU per invocation. [Static files are free](https://developers.cloudflare.com/workers/static-assets/billing-and-limitations/). | $0.00 |
 | **Total** | **Before tax, optional backups and overages** | **$24.30** |
 
-The proof server, node and indexer run locally today. Keeping them there removes the $24 rental line. We have no invoices or measurements for local power and hardware. Workers Paid starts at $5 per account. If the trial needs a 4 vCPU, 8 GiB Droplet at $48, the budget rises to $48.30 with Workers Free.
+**What the server does.** Today the founder runs all Midnight services locally. The rental would run only the prover for synthetic checkouts. The node, indexer and checkout issuer stay on the founder's machine. The issuer would access the prover through a private tunnel bound to loopback. The default hosted app reads Cardano through Cloudflare and Demeter. It only needs the signed checkout file.
 
-**Traffic measured on 12 December.** The [browser test](../frontend/scripts/test-browser.mjs) counted 26 API requests to load all four settlements at both desktop and mobile widths. One visible refresh made 12 more. The app refreshes every 90 seconds while visible. These reads exclude signing, submission and confirmation polling.
+**A cheaper trial.** Keeping proofs local leaves $0.30 of budgeted service charges. For scheduled sessions, 30 total rental hours at [$0.03571 per hour](https://www.digitalocean.com/pricing/droplets) would cost $1.07 for compute, or **$1.37 with Demeter**. Count setup and parameter downloads in those hours. [Billing continues until the Droplet is destroyed](https://docs.digitalocean.com/products/droplets/details/pricing/), even when powered off. Only the disposable prover can be recreated between sessions. The local ledger and proof history must persist.
 
-Allow two ten-minute visits per party per deal. Two parties across 30 deals give 120 visits. Six refreshes each imply `120 × (26 + 6 × 12) = 11,760` reads at the measured rates. The other 88,240 requests allow for wallet actions, public traffic and retries. History, caching and open deals affect usage. The founder checks requests and CPU daily and pauses new sessions at the budget or provider limits. There is no automatic spending cap.
+Use the $24.30 full-month estimate to allow unscheduled sessions. In the calculator, change **Inputs C9** to $0 for local proving or $1.07 for the scheduled trial. If the trial needs a 4 vCPU, 8 GiB Droplet at $48, the monthly total rises to $48.30. Workers Paid would add at least $5 per account. Local power, hardware and setup time remain unpriced.
+
+**Traffic measured on 12 December.** The [browser test](../frontend/scripts/test-browser.mjs) counted 26 API requests to load all four settlements at both desktop and mobile widths. Two visible refreshes made 12 more each, for 50 requests in total. The app refreshes every 90 seconds while visible. These reads exclude signing, submission and confirmation polling.
+
+Allow two ten-minute visits per party per deal. Two parties across 30 deals give 120 visits. Six refreshes each imply `120 × (26 + 6 × 12) = 11,760` reads at the measured rates. The other 88,240 requests allow for wallet actions, public traffic and retries. History, caching and open deals affect usage. Demeter Flexible also limits this port to 20 requests per second. The founder monitors peak traffic, daily requests and Worker CPU and pauses new sessions at the budget or provider limits. There is no automatic spending cap.
 
 ## What we measured on Midnight
 
-We ran the [checkout proof command](../midnight/scripts/checkout-proof.ts) with synthetic inputs against the existing [local stack](../midnight/docker-compose.yml). Each completed run deployed a contract, committed terms, proved both credentials and checked the resulting ledger state. No VESPR signatures or Cardano funds were needed for these additional runs.
+**Ten consecutive local checkouts passed after the indexer fix.** For each synthetic deal on Ledger 9, the [checkout command](../midnight/scripts/checkout-proof.ts) deployed a contract, committed the terms and proved both credentials. We separately [read back](../midnight/scripts/verify-checkout.mjs) all 40 confirmed ledger states. The node, prover and corrected indexer stayed up throughout. These trials used no Cardano funds or VESPR signatures.
 
-| Attempt | Elapsed | Prover CPU time | Peak prover RSS | Peak combined RSS |
-| --- | ---: | ---: | ---: | ---: |
-| 1 | 93.94 s | 55.34 s | 1,506 MiB | 2,867 MiB |
-| 2 | Interrupted when the indexer restarted | | | |
-| 3 | 91.09 s | 54.98 s | 1,551 MiB | 2,856 MiB |
-| 4 | Interrupted when the indexer restarted | | | |
-| 5 | 95.03 s | 54.40 s | 1,581 MiB | 2,941 MiB |
+Elapsed time ranged from **88.48 to 96.85 seconds** with a median of **89.64 seconds**. The prover averaged 56.11 CPU seconds per checkout. Its highest resident memory was **1.65 GiB**. Peak combined memory was **3.45 GiB** across the four processes.
 
-The test host had a Ryzen 7 3700X and 32 GiB RAM. We sampled resident memory (RSS) every 100 ms and summed the prover, node, indexer and Node.js checkout process at each sample. This can count shared pages twice and excludes OS and container overhead. Proof server 9.0.2 was already warm. **Median time was 93.94 seconds** including ledger waits, across three completions. The cause of the two indexer restarts remains unconfirmed.
+| Run | Elapsed | Prover CPU time | Peak prover RSS | Peak combined RSS | Local block at completion |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 96.85 s | 55.47 s | 1,580.7 MiB | 3,164.0 MiB | 10545 |
+| 2 | 94.01 s | 54.21 s | 1,605.8 MiB | 3,162.1 MiB | 10561 |
+| 3 | 89.48 s | 54.94 s | 1,644.7 MiB | 3,221.4 MiB | 10576 |
+| 4 | 88.60 s | 55.51 s | 1,670.1 MiB | 3,278.4 MiB | 10591 |
+| 5 | 88.48 s | 56.24 s | 1,641.4 MiB | 3,388.6 MiB | 10606 |
+| 6 | 89.88 s | 56.41 s | 1,687.9 MiB | 3,467.3 MiB | 10621 |
+| 7 | 88.53 s | 58.50 s | 1,687.1 MiB | 3,497.7 MiB | 10636 |
+| 8 | 89.87 s | 58.94 s | 1,689.6 MiB | 3,455.7 MiB | 10651 |
+| 9 | 88.59 s | 55.26 s | 1,689.3 MiB | 3,432.1 MiB | 10666 |
+| 10 | 89.79 s | 55.66 s | 1,689.4 MiB | 3,534.0 MiB | 10681 |
 
-**Before inviting brokers**, test the proposed VPS. Require ten consecutive synthetic checkouts without manual recovery. Measure queue time, memory and restarts. The local tests establish no VPS throughput guarantee.
+**How we measured.** The test host had a Ryzen 7 3700X and 32 GiB RAM. We timed one checkout at a time with proof server 9.0.2 already warm. Elapsed time includes ledger waits and the checkout's final state check. It excludes the separate readback. Every 100 ms we summed the resident memory (RSS) of the prover, node, corrected indexer and Node.js checkout. This can count shared pages twice and excludes OS and container overhead. The proposed rental would run the prover alone.
 
-**Privacy boundary.** The [Midnight proving guide](https://docs.midnight.network/guides/local-proving) explains which private inputs a prover receives, including secrets used in some wallet proofs. Keep the test stack isolated on loopback with disposable test inputs. Keep VESPR recovery material, issuer signing keys and real identity information off the VPS. A production service needs local proving or a separately reviewed trust model.
+**What failed first.** Indexer restarts interrupted two of the first five attempts. The three completions took 93.94, 91.09 and 95.03 seconds. The [original configuration](https://github.com/honeycomb-Technologies/3scrow/blob/3c30c1f85d502e420299c00f392125dd9fbff85e/midnight/docker-compose.yml) left one client pointing to the indexer container itself. We tested two copies of the pinned 4.4.101 binary with fresh databases on the same node. With the second connection unavailable the process exited after 271 seconds. With both connections pointed at the node it stayed ready. The [updated configuration](../midnight/docker-compose.yml) sets both addresses. The ten runs above used the corrected copy on a separate loopback port.
+
+**Before inviting brokers**, repeat the ten checkouts with the prover on the proposed VPS and disposable inputs. Require ten consecutive successes without manual recovery. Record queue time, peak memory, elapsed time, traffic and the bill. If the server fails, measure the cause before changing plans. VPS performance remains untested.
+
+**Privacy boundary.** The [Midnight proving guide](https://docs.midnight.network/guides/local-proving) explains that a remote prover can read private inputs, including secrets used in some wallet proofs. A tunnel protects traffic in transit only. Use disposable devnet inputs. Keep VESPR recovery material, issuer signing keys and real identity information off the VPS. A production service needs local proving or a separately reviewed trust model.
+
+### Repeat the local reliability check
+
+Follow the [local Midnight setup](../README.md#optional-local-midnight-standalone-devnet-halo2-zk-proofs) through `devnet-up`. Run the following in Bash at the repository root with OpenSSL installed. Each iteration uses a new test deal and digest. The second command reads back four ledger states. A failure stops the run. The local proof files contain no Cardano signatures.
+
+```bash
+(
+  set -e
+  out="$(mktemp -d)"
+  echo "Local proof records in $out"
+  for i in {1..10}; do
+    time just -f midnight/Justfile checkout-proof \
+      "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$out/$i.json"
+    node midnight/scripts/verify-checkout.mjs "$out/$i.json"
+  done
+)
+```
 
 ## What a paid deal could earn
 
