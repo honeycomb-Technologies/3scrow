@@ -11,6 +11,12 @@ const checkout = {
   Deliver: "561afa0b386c20655a017df09c9c0b1afeb189fcffbf3758397e68c667e32c2e",
   Release: "277f9c8d836c5efa348d9a0a1c06ec56b037225e1be348feb65cf0deb1ba778a",
 };
+const kycCheckout = {
+  Create: "09a47905922f447a5977025455dc866f9af72b16289665013b88344d72763d3e",
+  Fund: "3a31c88714a9f2fe8b4c5363f23d3cb5afbc1017c16f3960d10da56a86508542",
+  Deliver: "a3e3212ad7f1effc7e5f61bcadead50e1edd2a357567bff0ae2155ff098e1ed4",
+  Release: "4a0c322498a3caa1b56e6e2c6ec702d0db493fa6f0c419724e184988291af7db",
+};
 const published = process.argv.includes("--published");
 const server = published ? null : await preview({
   mode: "hosted",
@@ -28,6 +34,7 @@ try {
     let offline = false;
     let vestingOffline = false;
     let awaitingBlock = false;
+    let missingReceipt = false;
     let queries = 0;
     await page.route("**/*", async route => {
       const request = route.request();
@@ -36,7 +43,8 @@ try {
         return route.abort();
       }
       if (!request.url().startsWith(origin + "api/")) return route.continue();
-      if (awaitingBlock && request.url().endsWith("/txs/" + checkout.Fund)) {
+      if ((awaitingBlock && request.url().endsWith("/txs/" + checkout.Fund)) ||
+          (missingReceipt && request.url().endsWith("/txs/" + kycCheckout.Release + "/utxos"))) {
         return route.fulfill({ status: 404, json: { error: "Not indexed yet" } });
       }
       if (offline || (vestingOffline && request.url().includes(vesting.address))) {
@@ -74,20 +82,30 @@ try {
     try {
       await page.goto(origin);
       await visible("Escrow overview");
-      await visible("VESPR Preprod checkout");
-      await visible("5.00 tUSDCx");
-      await visible("Seller 4.98");
-      await visible("Protocol 0.02");
-      await visible("Deposit returned 5.00 tADA");
-      for (const [name, hash] of Object.entries(checkout)) {
-        assert.equal(await page.getByRole("link", { name, exact: true }).getAttribute("href"),
-          "https://preprod.cardanoscan.io/transaction/" + hash);
+      const kycTitle = "VESPR checkout with Midnight KYC";
+      for (const [title, steps] of [["VESPR Preprod checkout", checkout], [kycTitle, kycCheckout]]) {
+        const receipt = page.getByRole("article", { name: title, exact: true });
+        await receipt.waitFor();
+        for (const amount of ["5.00 tUSDCx", "Seller 4.98", "Protocol 0.02", "Deposit returned 5.00 tADA"]) {
+          await receipt.getByText(amount, { exact: true }).waitFor();
+        }
+        for (const [name, hash] of Object.entries(steps)) {
+          assert.equal(await receipt.getByRole("link", { name, exact: true }).getAttribute("href"),
+            "https://preprod.cardanoscan.io/transaction/" + hash);
+        }
+        const proof = receipt.getByRole("link", { name: "Signed KYC record" });
+        if (title === kycTitle) {
+          await receipt.getByText(/local Midnight devnet verified both sample credentials/).waitFor();
+          assert.equal(await proof.getAttribute("href"),
+            "https://github.com/honeycomb-Technologies/3scrow/blob/main/off-chain/deployments/vespr-kyc.json");
+        } else assert.equal(await proof.count(), 0);
       }
       await visible("25.00 tUSDCx");
       await visible("1,000.00 tUSDCx");
       await visible("Seller 12.45");
       await visible("Vesting 195.20");
       assert.ok(queries > 0);
+      console.log("Initial dashboard API requests at", width, "px =", queries);
       assert.match(await page.getByRole("link", { name: "View vault" }).getAttribute("href"),
         /^https:\/\/preprod\.cardanoscan\.io\/address\/addr_test1/);
       await layout("dashboard");
@@ -122,6 +140,10 @@ try {
       await layout("create");
       await nav("Privacy");
       await layout("privacy");
+      await button("View completed deals").click();
+      await visible("Preprod settlements");
+      await visible(kycTitle);
+      assert.equal(await page.evaluate(() => document.activeElement.id), "settlements");
       await nav("Disputes");
       await layout("disputes");
       await button("Provider settings").first().click();
@@ -143,6 +165,14 @@ try {
       await visible("Wallet account or network changed. Select your Preprod account and reconnect.");
       await layout("changed wallet");
       if (width === 1366) {
+        missingReceipt = true;
+        await page.reload();
+        await page.getByText(/Some settlement data is unavailable/).waitFor();
+        await visible("VESPR Preprod checkout");
+        assert.equal(await page.getByRole("article", { name: kycTitle }).count(), 0);
+        missingReceipt = false;
+        await button("Sync").click();
+        await visible(kycTitle);
         awaitingBlock = true;
         await page.evaluate(hash => {
           localStorage.setItem("3scrow.preprod.pendingTx", JSON.stringify({ hash, submittedAtMs: Date.now() }));

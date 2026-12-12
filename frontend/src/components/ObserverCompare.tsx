@@ -16,6 +16,7 @@ export interface ObserverCompareProps {
   readonly deals: readonly UnifiedDeal[];
   readonly selectedDealId: string | null;
   readonly onSelectDeal: (dealId: string) => void;
+  readonly onViewSettlements: () => void;
   readonly deploymentState: DeploymentLoadState;
 }
 
@@ -79,10 +80,15 @@ export function ObserverCompare(props: ObserverCompareProps) {
     };
   }, [activeDeal, perspective, unauthorizedKey]);
 
+  const settlements = (
+    <button type="button" onClick={props.onViewSettlements} className="text-blue-700 hover:underline">
+      View completed deals
+    </button>
+  );
   if (!activeDeal) {
     return (
       <div className="border-y border-zinc-200 py-12 text-center text-xs text-zinc-500">
-        No deals available.
+        No open deals. {settlements}
       </div>
     );
   }
@@ -158,10 +164,11 @@ export function ObserverCompare(props: ObserverCompareProps) {
       </div>
 
       <p className="max-w-2xl text-sm leading-relaxed text-zinc-600">
-        The public ledger records the deal amount and a hash of the terms.{" "}
+        This view shows open deals. Cardano records the amount and a hash of the terms.{" "}
         {activeDeal.kycCheckout
           ? "This browser has the signed checkout. The attestor keys stay with the issuer."
-          : "Private terms require the original viewing keys."}
+          : "Private terms require the original viewing keys."}{" "}
+        {settlements}
       </p>
       <div className="grid grid-cols-1 gap-10 lg:grid-cols-2 lg:gap-0 lg:divide-x lg:divide-zinc-200">
         {/* Cardano Public State */}

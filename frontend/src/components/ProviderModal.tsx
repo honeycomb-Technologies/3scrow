@@ -172,6 +172,9 @@ export function ProviderModal(props: ProviderModalProps) {
                   placeholder="Leave blank for public Preprod"
                   className="w-full rounded-md border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
                 />
+                <p className="text-xs leading-5 text-zinc-500">
+                  Leave this blank to use the public proxy. A token connects directly to Koios and may be blocked by the browser.
+                </p>
               </div>
             )}
 

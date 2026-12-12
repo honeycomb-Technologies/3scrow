@@ -175,6 +175,10 @@ export function App() {
             deals={app.deals}
             selectedDealId={app.selectedDealId}
             onSelectDeal={app.setSelectedDealId}
+            onViewSettlements={() => {
+              app.setActiveTab("dashboard");
+              requestAnimationFrame(() => document.getElementById("settlements")?.focus());
+            }}
             deploymentState={app.deploymentState}
           />
         )}

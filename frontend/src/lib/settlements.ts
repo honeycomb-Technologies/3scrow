@@ -4,13 +4,44 @@ import {
   ROLE_BROKER, ROLE_BUYER, ROLE_SELLER, ROLE_TREASURY, TERMINAL_MILESTONE_IDX,
   type CardanoProvider, type EscrowDeployment,
 } from "3scrow-off-chain";
+import { readKoiosTransaction } from "./koios.js";
 import type { PreDeployDefaults } from "./deployment.js";
 
-export const vesprRelease = "277f9c8d836c5efa348d9a0a1c06ec56b037225e1be348feb65cf0deb1ba778a";
-export const featured = new Map([
-  [vesprRelease, "VESPR Preprod checkout"],
-  ["ee8862a79a3a6a0618916650f0beaba3701e3c1a698d75b889754112c1b8c10a", "Mutual split"],
-  ["f1c3bc8d20d5fe125494277a513f17583bc11812d3ec2a0966203e91290aacfa", "Final release with vesting"],
+interface FeaturedSettlement {
+  name: string;
+  checkout?: {
+    dealId: string;
+    midnightTermsHash?: string;
+    steps: { Create: string; Fund: string; Deliver: string };
+  };
+}
+
+export const featured = new Map<string, FeaturedSettlement>([
+  ["4a0c322498a3caa1b56e6e2c6ec702d0db493fa6f0c419724e184988291af7db", {
+    name: "VESPR checkout with Midnight KYC",
+    checkout: {
+      dealId: "14ff027db72a0bdd2657cc37ec80dbcd44512f3e4101490844cb6b0cce58aac4",
+      midnightTermsHash: "6ea90ac523092d79b33c63dac7034e84c7316da00aa9fe9bbe67d21d03725a1b",
+      steps: {
+        Create: "09a47905922f447a5977025455dc866f9af72b16289665013b88344d72763d3e",
+        Fund: "3a31c88714a9f2fe8b4c5363f23d3cb5afbc1017c16f3960d10da56a86508542",
+        Deliver: "a3e3212ad7f1effc7e5f61bcadead50e1edd2a357567bff0ae2155ff098e1ed4",
+      },
+    },
+  }],
+  ["277f9c8d836c5efa348d9a0a1c06ec56b037225e1be348feb65cf0deb1ba778a", {
+    name: "VESPR Preprod checkout",
+    checkout: {
+      dealId: "d8126b6026cd13eeb1f316badf093b062d95395145ac34792ec35618f9b1524c",
+      steps: {
+        Create: "925ecffebb0c9c919416e7ace7bddef0d4f79f51746317b87c8e6339a72002ba",
+        Fund: "ef7084f74a01442416bdd7143e8c06dce9fd1225b7f333b4cebc15ac514a591a",
+        Deliver: "561afa0b386c20655a017df09c9c0b1afeb189fcffbf3758397e68c667e32c2e",
+      },
+    },
+  }],
+  ["ee8862a79a3a6a0618916650f0beaba3701e3c1a698d75b889754112c1b8c10a", { name: "Mutual split" }],
+  ["f1c3bc8d20d5fe125494277a513f17583bc11812d3ec2a0966203e91290aacfa", { name: "Final release with vesting" }],
 ]);
 
 export interface Receipt {
@@ -42,6 +73,10 @@ function settlement(
     i.amount.some(a => a.unit.startsWith(vault.policyId) && a.quantity === "1"));
   if (!input?.inline_datum) return null;
   const deal = decodeEscrowDatum(input.inline_datum, 0);
+  const checkout = featured.get(hash)?.checkout;
+  if (checkout && (deal.dealId !== checkout.dealId ||
+    deal.requireMidnightKyc !== Boolean(checkout.midnightTermsHash) ||
+    (checkout.midnightTermsHash && deal.termsHash !== checkout.midnightTermsHash))) return null;
   const beacon = vault.policyId + deal.dealId;
   if (quantity(input, beacon) !== 1n || outputs.some(o => quantity(o, beacon) !== 0n)) return null;
 
@@ -84,24 +119,6 @@ function settlement(
   return { hash, dealId: deal.dealId, total, symbol: token.symbol, payments, deposit };
 }
 
-interface KoiosOutput {
-  payment_addr: { bech32: string };
-  value: string;
-  asset_list: { policy_id: string; asset_name: string; quantity: string }[];
-  inline_datum?: { bytes: string };
-}
-
-function fromKoios(o: KoiosOutput): Output {
-  return {
-    address: o.payment_addr.bech32,
-    amount: [
-      { unit: "lovelace", quantity: o.value },
-      ...o.asset_list.map(a => ({ unit: a.policy_id + a.asset_name, quantity: a.quantity })),
-    ],
-    inline_datum: o.inline_datum?.bytes,
-  };
-}
-
 export const historyLimit = 8;
 
 export function createSettlementReader(
@@ -111,14 +128,8 @@ export function createSettlementReader(
 
   async function read(hash: string) {
     if (provider instanceof KoiosProvider) {
-      const [tx] = await provider.post("tx_info", {
-        _tx_hashes: [hash], _inputs: true, _assets: true, _scripts: true, _bytecode: true,
-      });
-      if (tx.tx_hash !== hash || !tx.block_hash) throw new Error("Unconfirmed transaction");
-      if (!tx.plutus_contracts?.length || !tx.plutus_contracts.every(
-        (s: { valid_contract: boolean }) => s.valid_contract === true,
-      )) return null;
-      return settlement(hash, vault, defaults, tx.inputs.map(fromKoios), tx.outputs.map(fromKoios));
+      const tx = await readKoiosTransaction(provider, hash);
+      return tx && settlement(hash, vault, defaults, tx.inputs, tx.outputs);
     }
     const utxos = await provider.get("txs/" + hash + "/utxos");
     if (utxos.hash !== hash) throw new Error("Transaction mismatch");

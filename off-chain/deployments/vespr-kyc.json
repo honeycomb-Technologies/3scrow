@@ -1,0 +1,128 @@
+{
+  "checkout": {
+    "plan": {
+      "network": "preprod",
+      "seed": {
+        "txHash": "ee8862a79a3a6a0618916650f0beaba3701e3c1a698d75b889754112c1b8c10a",
+        "outputIndex": 3
+      },
+      "dealId": "14ff027db72a0bdd2657cc37ec80dbcd44512f3e4101490844cb6b0cce58aac4",
+      "buyerAddress": "addr_test1qrrmh39szr4rzhmktdd8v80qh2qldkeet3vm9jyjucfjaeg5wfxyt0tm8cltls9hluux8yt0y5uewveq80zdm7rhazjqynxl6z",
+      "sellerAddress": "addr_test1qzuc0xf3acmv9gfyekeg57447e5dc0tz0npq3gf769xswv6u7gglrhw26tnu3nnyvkaupc67ythvk35r4z3uqjw437as8sl9ah",
+      "arbiterHash": "084a0f0f91f2d9cadb7aaee174a6308c036ec04f4e3eed6f05433d6d",
+      "vaultPolicyId": "2c0e2e9a0018fa2d7f003e59e0b1eb9ea424d93d1da40d0738591bdf",
+      "gateHash": "7c7986adeae1622b0507881bde5034c90268b0bf70a191e5831d2cd5",
+      "stablecoinUnit": "8f8c28a5d79c3e71bc10584827486ffc6282dfa2e4791d73b27dcfb7745553444378",
+      "amount": "5000000",
+      "minAda": "5000000",
+      "deadline": 1797657797534,
+      "inspectionPeriodMs": 172800000,
+      "protocolFeeBps": 40,
+      "feeTreasury": "addr_test1qrrmh39szr4rzhmktdd8v80qh2qldkeet3vm9jyjucfjaeg5wfxyt0tm8cltls9hluux8yt0y5uewveq80zdm7rhazjqynxl6z",
+      "disputeTimeoutMs": 604800000,
+      "vestingScriptHash": "22de5b9b3db7c2e9f7cef943d5c8a6e667193114328c9676276a8bb1",
+      "title": "Midnight KYC checkout",
+      "deliverables": "Record a test delivery on Cardano Preprod.",
+      "acceptanceCriteria": "The buyer confirms the seller’s delivery and approves release."
+    },
+    "proof": {
+      "network": "undeployed",
+      "contractAddress": "2227c7116729b5fdfd2b1463b6e03c966c6f19798c36cb4f6473d99e5c05de2a",
+      "deployTxId": "0036ae40433ad81de8aa03854bce47f39e2b4c840090906f95606598029cfdb048",
+      "termsTxId": "00c0fa81772a39869bc98e281ea8ea25df4add80f9dcc164df1f8ee6c451791670",
+      "buyerTxId": "004095a1fc4f2052ef55f817ef3013e18723ef47edb98295ee7f3d37f07174bd2e",
+      "sellerTxId": "004794699f4ec0621585eed7b4dd79e4dccfb1a54ff54754be59884d87d321a31e",
+      "dealId": "14ff027db72a0bdd2657cc37ec80dbcd44512f3e4101490844cb6b0cce58aac4",
+      "termsDigestHex": "3c7839d6cadee771557c06f6b8967409ea981f010a49241153af9b5dc5a38c13",
+      "termsHash": "6ea90ac523092d79b33c63dac7034e84c7316da00aa9fe9bbe67d21d03725a1b",
+      "issuerRootHex": "a6bc2b8ec20dd29b2b4e2d071eb0f0a2e1eb5df8c8ea7865201a061f119ad585",
+      "buyerNullifier": "ecb035262f38745b654bd3056be5c7adfc858072e547c4259d8c68ed0264b532",
+      "sellerNullifier": "d26aa0494a98c05bad1cfcdbeb8c0037984f5590a4143b9817659995706ee733"
+    },
+    "signatures": {
+      "checkout": [
+        {
+          "pkIndex": 0,
+          "signatureHex": "3d4c825a92725d3742c446ccba4afdefc7c4aed94406bce6906ec9c03a203ec5b2bb90c56dbccc8c7ba440ee445016e5855a5b43fd3024fdd94ac9b8ab26560f"
+        },
+        {
+          "pkIndex": 1,
+          "signatureHex": "f352fda4f273777d48f0ba076e2dcb10f4f98a0f95dd87e060fc80dd848f2b1f2f878527518e292ebed35a68dbdcd53ca279a1fc8651e7f1660f4f1d5cbeb60b"
+        }
+      ],
+      "buyer": [
+        {
+          "pkIndex": 0,
+          "signatureHex": "050b6d48667d3754a3b1bbf60dcb24b5adf98901a77ffbf501d9672852b591536b404b1c668413f8cdf4f1c4eb7fbbe9a43e45a2a144d48af27a670d44b64908"
+        },
+        {
+          "pkIndex": 1,
+          "signatureHex": "15d2e495e5ac1d8df1c5d47e3f2eefb39289bd95a8da9698511544cfc259cdc7b3aeabe91763d1cabbd6f18cbf7f1ed9fd5ecb527f2989255807b456ac183e09"
+        }
+      ],
+      "seller": [
+        {
+          "pkIndex": 0,
+          "signatureHex": "3f70ec7cd9336dac92b6c02317c613ed214a006858ce411463c2f1fbe94f3158bd8442752c814569f2b14119df3661be4f5fdd86b870fa9546e841ec7eb00004"
+        },
+        {
+          "pkIndex": 1,
+          "signatureHex": "4ce6944ee20659f6c9789c9ca566292a397f3fa5066e5e4cb51f44f91fbab056aae4caf4295626c63a4025b0cba1532f73c373ad8de64c784ce6ca37eb7a920a"
+        }
+      ]
+    }
+  },
+  "cardano": {
+    "id": "14ff027db72a0bdd2657cc37ec80dbcd44512f3e4101490844cb6b0cce58aac4",
+    "termsHash": "6ea90ac523092d79b33c63dac7034e84c7316da00aa9fe9bbe67d21d03725a1b",
+    "create": {
+      "hash": "09a47905922f447a5977025455dc866f9af72b16289665013b88344d72763d3e",
+      "block": 5519380,
+      "signer": "buyer",
+      "fee": "0.472983",
+      "index": 0
+    },
+    "fund": {
+      "hash": "3a31c88714a9f2fe8b4c5363f23d3cb5afbc1017c16f3960d10da56a86508542",
+      "block": 5519383,
+      "signer": "buyer",
+      "fee": "0.593797",
+      "gate": "7c7986adeae1622b0507881bde5034c90268b0bf70a191e5831d2cd5",
+      "index": 0
+    },
+    "deliver": {
+      "hash": "a3e3212ad7f1effc7e5f61bcadead50e1edd2a357567bff0ae2155ff098e1ed4",
+      "block": 5519401,
+      "signer": "seller",
+      "fee": "0.470243",
+      "index": 0
+    },
+    "final": {
+      "hash": "4a0c322498a3caa1b56e6e2c6ec702d0db493fa6f0c419724e184988291af7db",
+      "block": 5519403,
+      "signer": "buyer",
+      "fee": "0.578516",
+      "gate": "7c7986adeae1622b0507881bde5034c90268b0bf70a191e5831d2cd5",
+      "payouts": [
+        {
+          "role": "seller",
+          "tUSDCx": "4.980000",
+          "tADA": "2.000000",
+          "output": 0
+        },
+        {
+          "role": "protocol",
+          "tUSDCx": "0.020000",
+          "tADA": "2.000000",
+          "output": 1
+        },
+        {
+          "role": "buyer",
+          "tUSDCx": "0.000000",
+          "tADA": "5.000000",
+          "output": 2
+        }
+      ]
+    }
+  }
+}

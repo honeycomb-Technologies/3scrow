@@ -1,6 +1,6 @@
 import { CosignSplitForm } from "./CosignSplitForm.js";
 import type { CosignSplit, PendingPartial } from "../lib/cosign.js";
-import { canActAs, dealTiming } from "../lib/deal-actions.js";
+import { canActAs, dealTiming, nextDealStep } from "../lib/deal-actions.js";
 import { Fragment, useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, ExternalLink, Loader2, Plus, ArrowUpRight } from "lucide-react";
 import {
@@ -317,12 +317,9 @@ export function DealDashboard(props: DealDashboardProps) {
                     ? calcMutualSplit(deal.remainingStablecoin, deal.datum.protocolFeeBps, deal.datum.broker, mutualBuyerBps)
                     : null;
                   const lockedAmount = deal.settledOutcome ? 0n : deal.remainingStablecoin;
-                  const nextStep = deal.settledOutcome ? "Closed"
-                    : deal.datum.status.kind === "AwaitingFunding" ? (timing.deadlinePassed ? "Cancel expired deal" : "Buyer to fund")
-                    : disputeFallback ? (timing.canFallback ? "Fallback available" : "Arbiter to review")
-                    : timing.canRefund ? "Refund available"
-                    : timing.canAutoRelease ? "Seller can release"
-                    : isDelivered ? "Buyer to review" : "Seller to deliver";
+                  const { label: nextStep, party } = nextDealStep(deal, timing);
+                  const nextWallet = party && !canAct(party) && deal.source === "live"
+                    ? `the ${party} wallet ending ${deal.datum[`${party}Address`].slice(-4)}` : null;
                   const toggle = () => {
                     setExpandedDealId(isExpanded ? null : deal.dealId);
                     setDrawer(null);
@@ -652,13 +649,17 @@ export function DealDashboard(props: DealDashboardProps) {
                                     </div>
 
                                     <p className="text-xs leading-5 text-zinc-600">
-                                      {props.walletState.status !== "connected"
-                                        ? "Connect the buyer, seller or arbiter wallet to sign."
-                                        : isBuyer ? "Connected as buyer."
-                                        : isSeller ? "Connected as seller."
-                                        : isArbiter ? "Connected as arbiter."
-                                        : "This wallet cannot sign for this deal."}{" "}
-                                      {nextStep}.
+                                      {props.walletState.status !== "connected" ? (
+                                        nextWallet ? `Connect ${nextWallet}.` : "Connect the buyer, seller or arbiter wallet to sign."
+                                      ) : (
+                                        <>
+                                          {isBuyer ? "Connected as buyer."
+                                            : isSeller ? "Connected as seller."
+                                            : isArbiter ? "Connected as arbiter."
+                                            : "This wallet cannot sign for this deal."}{" "}
+                                          {nextWallet && `For this step, disconnect and reconnect with ${nextWallet}.`}
+                                        </>
+                                      )}
                                     </p>
                                     {kycBlocked && deal.datum.status.kind !== "Disputed" && (
                                       <p className="text-xs leading-5 text-zinc-600">
@@ -686,6 +687,7 @@ export function DealDashboard(props: DealDashboardProps) {
                                             type="text"
                                             value={deliveryNote}
                                             onChange={(e) => setDeliveryNote(e.target.value)}
+                                            aria-label="Delivery note"
                                             placeholder="Delivery artifact note"
                                             className="flex-1 rounded-md border border-zinc-200 bg-white px-3 py-1.5 text-xs text-zinc-950 focus:border-zinc-950 focus:outline-none"
                                           />

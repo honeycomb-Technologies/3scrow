@@ -6,6 +6,11 @@ interface WorkerEnv {
 }
 
 const PREPROD_PROXY_PREFIX = "/api/preprod/api/v0";
+const KOIOS_PREFIX = "/api/koios/";
+const KOIOS_READS = new Set(["tip", "epoch_params", "asset_addresses", "asset_info"]);
+const KOIOS_POSTS = new Set([
+  "address_info", "address_txs", "account_info", "block_info", "tx_info", "tx_cbor", "ogmios", "submittx",
+]);
 
 function jsonError(status: number, error: string): Response {
   return new Response(JSON.stringify({ status_code: status, error }), {
@@ -21,7 +26,8 @@ export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
     const url = new URL(request.url);
 
-    if (url.pathname === PREPROD_PROXY_PREFIX || url.pathname.startsWith(`${PREPROD_PROXY_PREFIX}/`)) {
+    const koios = url.pathname.startsWith(KOIOS_PREFIX);
+    if (koios || url.pathname === PREPROD_PROXY_PREFIX || url.pathname.startsWith(`${PREPROD_PROXY_PREFIX}/`)) {
       if (request.method === "OPTIONS") {
         return new Response(null, {
           status: 204,
@@ -33,23 +39,26 @@ export default {
         });
       }
 
-      const apiKey = env.DEMETER_API_KEY?.trim() ?? "";
-      if (apiKey.length === 0) {
-        return jsonError(503, "Hosted Preprod proxy secret is not configured");
-      }
-
-      const restPath = url.pathname.slice(PREPROD_PROXY_PREFIX.length) || "/";
+      const restPath = url.pathname.slice(koios ? KOIOS_PREFIX.length : PREPROD_PROXY_PREFIX.length);
       const isRead = request.method === "GET" || request.method === "HEAD";
-      const isTxSubmit = request.method === "POST" && restPath === "/tx/submit";
-
-      if (!isRead && !isTxSubmit) {
-        return jsonError(405, "Method not allowed on Preprod proxy");
+      const isPost = request.method === "POST";
+      let upstreamUrl: string;
+      if (koios) {
+        if (!(isRead && KOIOS_READS.has(restPath)) && !(isPost && KOIOS_POSTS.has(restPath))) {
+          return jsonError(405, "Method or path not allowed on public Koios proxy");
+        }
+        upstreamUrl = `https://preprod.koios.rest/api/v1/${restPath}${url.search}`;
+      } else {
+        const apiKey = env.DEMETER_API_KEY?.trim() ?? "";
+        if (!apiKey) return jsonError(503, "Hosted Preprod proxy secret is not configured");
+        if (!isRead && !(isPost && restPath === "/tx/submit")) {
+          return jsonError(405, "Method not allowed on Preprod proxy");
+        }
+        const upstreamBase = /^https?:\/\//i.test(apiKey)
+          ? apiKey.replace(/\/+$/, "").replace(/\/api\/v0$/, "")
+          : `https://${apiKey}.cardano-preprod.blockfrost-m1.demeter.run`;
+        upstreamUrl = `${upstreamBase}/api/v0${restPath || "/"}${url.search}`;
       }
-
-      const upstreamBase = /^https?:\/\//i.test(apiKey)
-        ? apiKey.replace(/\/+$/, "").replace(/\/api\/v0$/, "")
-        : `https://${apiKey}.cardano-preprod.blockfrost-m1.demeter.run`;
-      const upstreamUrl = `${upstreamBase}/api/v0${restPath}${url.search}`;
 
       const forwardHeaders = new Headers();
       const accept = request.headers.get("accept");
@@ -60,7 +69,8 @@ export default {
       const upstreamRes = await fetch(upstreamUrl, {
         method: request.method,
         headers: forwardHeaders,
-        body: isTxSubmit ? request.body : undefined,
+        body: isPost ? request.body : undefined,
+        redirect: "error",
       });
 
       if (!upstreamRes.ok && upstreamRes.status >= 500) {

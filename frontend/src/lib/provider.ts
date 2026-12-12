@@ -298,11 +298,10 @@ export function createCardanoProvider(config: CardanoProviderConfig): CardanoPro
     }
     case "koios": {
       const key = config.apiKey?.trim();
-      return hardenBrowserProvider(
-        key && key.length > 0
-          ? new KoiosProvider("preprod", key)
-          : new KoiosProvider("preprod"),
-      );
+      if (key) return hardenBrowserProvider(new KoiosProvider("preprod", key));
+      // Public Koios responses lack the CORS header required by browsers.
+      const url = typeof window === "undefined" ? "preprod" : new URL("/api/koios", window.location.origin).href;
+      return hardenBrowserProvider(new KoiosProvider(url));
     }
     default: {
       const _exhaustive: never = config;

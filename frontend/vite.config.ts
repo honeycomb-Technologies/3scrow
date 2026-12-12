@@ -38,11 +38,23 @@ export default defineConfig(({ mode }) => ({
   },
   server: {
     port: 5173,
-    host: true,
+    host: "127.0.0.1",
+    proxy: {
+      "/api/koios/": {
+        target: "https://preprod.koios.rest",
+        changeOrigin: true,
+        rewrite: path => path.replace(/^\/api\/koios\//, "/api/v1/"),
+        configure(proxy) {
+          proxy.on("proxyReq", request => {
+            for (const name of ["cookie", "authorization", "origin", "referer"]) request.removeHeader(name);
+          });
+        },
+      },
+    },
   },
   preview: {
     port: 4173,
-    host: true,
+    host: "127.0.0.1",
   },
   build: {
     outDir: mode === "hosted" ? "dist-cf" : "dist",

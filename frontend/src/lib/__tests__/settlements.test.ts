@@ -1,6 +1,6 @@
 import { serializeData } from "@meshsdk/core";
 import {
-  assetClassUnit, decodeEscrowDatum, payoutTagToData, ROLE_BUYER, ROLE_SELLER,
+  assetClassUnit, decodeEscrowDatum, escrowDatumToData, payoutTagToData, ROLE_BUYER, ROLE_SELLER,
   ROLE_TREASURY, type PayoutRoleTag,
 } from "3scrow-off-chain";
 import { describe, expect, it, vi } from "vitest";
@@ -12,7 +12,7 @@ const defaults = getPreDeployDefaults();
 const { output } = knownUtxos.find(u => u.output.plutusData)!;
 const deal = decodeEscrowDatum(output.plutusData!, 0);
 const vault = { address: output.address, policyId: "2c0e2e9a0018fa2d7f003e59e0b1eb9ea424d93d1da40d0738591bdf" };
-const hash = "d66c94479084b30ae2e2cf179cd4890037d0c6cd1ecc1223148d13715d9c5c9a";
+const mutualHash = "d66c94479084b30ae2e2cf179cd4890037d0c6cd1ecc1223148d13715d9c5c9a";
 
 function payout(roleTag: PayoutRoleTag, address: string, quantity: string) {
   return {
@@ -22,7 +22,7 @@ function payout(roleTag: PayoutRoleTag, address: string, quantity: string) {
   };
 }
 
-function fixture() {
+function fixture(hash = mutualHash) {
   const tx = { hash, block: "block", valid_contract: true };
   const input = { ...output, inline_datum: output.plutusData, reference: false, collateral: false };
   const outputs = [
@@ -43,7 +43,23 @@ function fixture() {
 }
 
 describe("Confirmed Preprod settlements", () => {
+  it("rejects a featured KYC release with an unrelated deal, missing gate or different terms", async () => {
+    const [release, entry] = [...featured].find(([, item]) => item.checkout?.midnightTermsHash)!;
+    const { dealId, midnightTermsHash } = entry.checkout!;
+    const { input, outputs, sync } = fixture(release);
+    expect((await sync()).receipts).toEqual([]);
+    input.amount = input.amount.map(a => ({ ...a, unit: a.unit.replace(deal.dealId, dealId) }));
+    for (const o of outputs) o.inline_datum = o.inline_datum.replace(deal.dealId, dealId);
+    for (const [requireMidnightKyc, termsHash] of [[false, midnightTermsHash!], [true, "ab".repeat(32)]] as const) {
+      input.inline_datum = serializeData(escrowDatumToData({ ...deal, dealId, requireMidnightKyc, termsHash }), "Mesh");
+      const result = await sync();
+      expect(result.receipts).toEqual([]);
+      expect(result.incomplete).toBe(true);
+    }
+  });
+
   it("discovers an unlisted settlement once on sync and excludes change", async () => {
+    const hash = mutualHash;
     const { history, sync, get } = fixture();
     history.length = 0;
     expect((await sync()).receipts).toEqual([]);

@@ -54,6 +54,19 @@ const input = { input: seed, output: { address: plan.buyerAddress, amount: [{ un
 const parse = (data: unknown, d = deployment) => parseKycCheckout(JSON.stringify(data), d);
 
 describe.skipIf(!hasBundledBlueprint())("signed sample KYC checkout", () => {
+  it("verifies the settled VESPR record without treating the archive as a new checkout", () => {
+    const manifest = JSON.parse(readFileSync(new URL("../deployments/preprod.json", import.meta.url), "utf8"));
+    const raw = readFileSync(new URL("../deployments/vespr-kyc.json", import.meta.url), "utf8");
+    const { checkout, cardano } = JSON.parse(raw);
+    const verified = parse(checkout, manifest);
+    expect(verified.plan.dealId).toBe(cardano.id);
+    expect(verified.proof.termsHash).toBe(cardano.termsHash);
+    expect([cardano.fund.gate, cardano.final.gate]).toEqual([verified.plan.gateHash, verified.plan.gateHash]);
+    expect(() => parseKycCheckout(raw, manifest)).toThrow(/signed KYC checkout JSON/);
+    checkout.proof.sellerNullifier = hash(99);
+    expect(() => parse(checkout, manifest)).toThrow();
+  });
+
   it("verifies a pair of independent gate authorizations and pins the buyer input", () => {
     const checked = parse(checkout);
     for (const role of ["buyer", "seller"] as const) {

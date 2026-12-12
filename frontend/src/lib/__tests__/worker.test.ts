@@ -10,6 +10,32 @@ const env = {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Hosted Preprod provider", () => {
+  it("routes only supported public Koios requests without forwarding credentials", async () => {
+    const prefix = "https://example.invalid/api/koios/";
+    const upstream = vi.fn(async (_url: string, _options: RequestInit) => new Response("[]"));
+    vi.stubGlobal("fetch", upstream);
+    const path = "address_txs?order=block_height.desc&limit=8";
+    const request = new Request(prefix + path, {
+      method: "POST",
+      headers: { authorization: "Bearer undefined", cookie: "test", "content-type": "application/json" },
+      body: JSON.stringify({ _addresses: ["vault"] }),
+    });
+    const response = await worker.fetch(request, { ASSETS: env.ASSETS });
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual([]);
+    const [url, options] = upstream.mock.calls[0];
+    expect(url).toBe("https://preprod.koios.rest/api/v1/" + path);
+    expect(new Headers(options.headers).get("authorization")).toBeNull();
+    expect(new Headers(options.headers).get("cookie")).toBeNull();
+    expect(await new Response(options.body).json()).toEqual({ _addresses: ["vault"] });
+    for (const path of ["submittx", "other", "tip/extra"]) {
+      expect((await worker.fetch(new Request(prefix + path), env)).status).toBe(405);
+    }
+    expect(upstream).toHaveBeenCalledTimes(1);
+    await worker.fetch(new Request(prefix + "tip"), env);
+    expect(upstream.mock.calls.at(-1)?.[0]).toBe("https://preprod.koios.rest/api/v1/tip");
+  });
+
   it("keeps unrelated paths and missing secrets away from the upstream", async () => {
     const upstream = vi.fn();
     vi.stubGlobal("fetch", upstream);

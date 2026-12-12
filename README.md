@@ -10,12 +10,13 @@
 - **Repository:** https://github.com/honeycomb-Technologies/3scrow
 - **Live Hosted App (Cardano Preprod):** https://3scrow.honeycomb-tech.workers.dev
 - **Business Phase Pitch PDF:** [`docs/3scrow_business_pitch.pdf`](docs/3scrow_business_pitch.pdf)
+- **Founder-run pilot:** [Budget, sources and test results](docs/pilot-economics.md) and [editable calculator](docs/3scrow_pilot.xlsx)
 - **Event:** Cardano DevX Hackathon (10-15 December 2026)
 
 ## Inspect the vault or sign a deal
 
 1. Open the [hosted app](https://3scrow.honeycomb-tech.workers.dev). **View vault** opens the script address on Cardanoscan. Each deal links to the transaction that created its current output.
-2. **Preprod settlements** checks the eight latest vault transactions and keeps three featured deals visible. Use the four links under **VESPR Preprod checkout** to trace the deal on Cardanoscan. The protocol fee appears separately from the seller's net payment. Current vesting balances reflect any subsequent claims.
+2. **Preprod settlements** checks the eight latest vault transactions and four featured deals. Both VESPR checkouts link to all four steps on Cardanoscan. **VESPR checkout with Midnight KYC** also links to the [signed record](off-chain/deployments/vespr-kyc.json). Payouts show the original settlement. Current vesting balances reflect subsequent claims.
 3. To sign, connect a funded CIP-30 wallet on **Cardano Preprod**. Confirm Preprod in the wallet because Preview uses the same test network ID. Keep tADA available for deposits, fees and collateral. **Test funds** can mint tUSDCx on Preprod.
 4. As buyer, select **New deal**, enter seller and arbiter test addresses, define the milestone and submit. Wait for confirmation, then fund the deal. The seller can mark delivery and the buyer can approve release. While a transaction is pending, the app pauses new signatures and checks for confirmation. Use **Sync** to check immediately. To switch roles, disconnect, select the other account in the wallet and reconnect.
 5. For a mutual settlement, choose **Mutual split** and sign. The other party must select the same deal and split, paste the partially signed transaction and review the payouts and fee before co-signing. Use two distinct payment keys. The first signer supplies the wallet inputs and collateral.
@@ -24,7 +25,7 @@ The deployed arbiter uses one member and one signature. The Yaci integration tes
 
 ### What Midnight verifies
 
-VESPR and Lace sign Cardano transactions. A separate two-of-three attestor group authorizes sample KYC and arbiter verdicts. The [1,000 tUSDCx funding](https://preprod.cardanoscan.io/transaction/c5bf075805c2b0f6aedd405f442bfc94a3e4c3e8ad1ef56032af39aaf495bae7) and [final release](https://preprod.cardanoscan.io/transaction/f1c3bc8d20d5fe125494277a513f17583bc11812d3ec2a0966203e91290aacfa) both executed the deployed gate. Cardano verifies signatures. A separate local Midnight Ledger 9 run proves all five Compact circuits, including sample credential membership. These checks use test identities.
+The [two VESPR checkouts](#verified-live-preprod-transactions) used the same buyer and seller, first without KYC and then with both sample credentials proved on Midnight. VESPR signed the Cardano transactions in both runs. Switching to Lace does not change the KYC checks. A separate two-of-three attestor group authorizes sample KYC and arbiter verdicts. The [1,000 tUSDCx funding](https://preprod.cardanoscan.io/transaction/c5bf075805c2b0f6aedd405f442bfc94a3e4c3e8ad1ef56032af39aaf495bae7) and [final release](https://preprod.cardanoscan.io/transaction/f1c3bc8d20d5fe125494277a513f17583bc11812d3ec2a0966203e91290aacfa) both executed the deployed gate. Cardano verifies signatures. A separate local Midnight Ledger 9 run proves all five Compact circuits, including sample credential membership. These checks use test identities.
 
 The public build excludes the matching signing material. The issuer runs both sample credential checks locally and signs a checkout for one specific deal. The website checks those signatures against the deployed public keys. No wallet recovery phrase, private credential or attestor key belongs in the checkout file.
 
@@ -35,7 +36,7 @@ The public build excludes the matching signing material. The issuer runs both sa
 3. After confirmation, open the deal and select **Fund with KYC**. Switch to the seller to **Mark delivered**. Switch back to the buyer to **Approve final release**. Each step needs a separate wallet signature.
 4. Keep the JSON until settlement. To restore access on another browser, import the same file again. If the buyer spends the selected input before creating the deal, request a fresh checkout.
 
-The signed file contains public test terms and proof references. It carries no private viewing keys, so this mode cannot submit encrypted dispute evidence. Ordinary deals use the originating browser's private vault for those actions.
+After release, open **Deals** and scroll to **Preprod settlements**. **Privacy** shows the open deals. The signed file contains public test terms and proof references. It carries no private viewing keys, so this mode cannot submit encrypted dispute evidence. Ordinary deals use the originating browser's private vault for those actions.
 
 ### Issue a signed checkout locally
 
@@ -103,17 +104,19 @@ The required-devnet flag makes missing Yaci support a failure. Without that flag
 
 - Aiken runs 1,014 checks including 900 randomized cases.
 - Midnight runs 19 tests covering the five Compact circuits, cryptographic vectors, selective disclosure, proof status and checkout inputs.
-- MeshJS runs 38 unit tests including deployment network, checkout signature and reference script checks.
+- MeshJS runs 39 unit tests including deployment network, checkout signature and reference script checks.
 - Frontend tests cover settlement discovery, pending confirmations, wallet switches, providers, the Worker proxy, fees, forms, local privacy, deployment parsing, vesting and co-signing.
 - Yaci executes Settings launch, a treasury sweep, arbitration, sample KYC, milestone payouts, vesting, cancellation, mutual settlement and both arbiter timeout outcomes.
 
 ### Run the frontend
 
-From the repository root, run `just frontend`. With no configured provider, the app tries public Koios. Use **Provider settings** to supply a Preprod Demeter, Blockfrost or Koios key. For local development you can also copy [frontend/.env.example](frontend/.env.example) to `frontend/.env.local` and select a provider there.
+From the repository root, run `just frontend` and open the loopback URL printed by Vite. With no configured provider, the app reads public Koios through `/api/koios/`. Vite and the hosted Worker forward those requests to Koios Preprod without browser credentials. A user-supplied Koios token selects a direct connection, which Koios may block in browsers. Leave the token blank to use the proxy.
+
+Use **Provider settings** to supply a Preprod Demeter or Blockfrost key. For local development you can also copy [frontend/.env.example](frontend/.env.example) to `frontend/.env.local` and select a provider there.
 
 Use disposable test credentials. Vite embeds local `VITE_*` values in ordinary builds. The app saves provider overrides and private deal records in browser storage. Use the browser that created the deal for private actions. Clearing its storage loses those keys. Older records can lack the witness needed to verify the original terms. A KYC-gated Preprod deal requires matching test attestors.
 
-After building the hosted frontend, run `npm --prefix frontend run test:browser` to check desktop and phone layouts against read-only Preprod data through the public Worker. Append `-- --published` to test the published site. The tests also check the VESPR receipts, recovery after a delayed confirmation, KYC availability, a provider failure, a changed account, a refused connection and a mainnet wallet. They never sign or submit. Set `CHROMIUM_PATH` if Chromium is outside `/usr/bin/chromium`.
+After building the hosted frontend, run `npm --prefix frontend run test:browser` to check desktop and phone layouts against read-only Preprod data through the public Worker. Append `-- --published` to test the published site. The tests also check both VESPR receipts, a missing settlement, recovery after a delayed confirmation, KYC availability, a provider failure, a changed account, a refused connection and a mainnet wallet. They never sign or submit. Set `CHROMIUM_PATH` if Chromium is outside `/usr/bin/chromium`.
 
 ### Build the hosted frontend
 
@@ -170,6 +173,29 @@ Live deployment manifest: [`off-chain/deployments/preprod.json`](off-chain/deplo
 Unparameterized blueprint validator hashes (`blueprint/plutus.json`): `escrow_vault` `f37fa79d31ebdc0d1edbac2c284cb6c9df98cf3726725b72bd345877`, `midnight_gate` `dbdcedefd1da058a8b952f81c26ba2c220a7f5a7eda00abf610a49f2`, `multisig_arbiter` `f4703314146031df81f07d5f94281b0e111b59472dc8e477f37515c4`.
 
 ### Verified live Preprod transactions
+
+**VESPR checkout with Midnight KYC, 11 December 2026 Pacific time.** Two VESPR wallets signed on the public website. Deal `14ff027db72a0bdd2657cc37ec80dbcd44512f3e4101490844cb6b0cce58aac4` locked 5 tUSDCx. Cardano checked the buyer's two attestor signatures at funding and again at release. The seller recorded delivery and the buyer approved it. The release burned the beacon and paid 4.98 tUSDCx to the seller and 0.02 tUSDCx to the protocol. Each token output also carried 2 tADA. A separate output returned the 5 tADA deposit. The buyer and fee collector shared an address with distinct payout tags. Network fees totaled 2.115539 tADA.
+
+| Action | Wallet | Block | Fee in tADA |
+| --- | --- | ---: | ---: |
+| Create | Buyer | [5519380](https://preprod.cardanoscan.io/transaction/09a47905922f447a5977025455dc866f9af72b16289665013b88344d72763d3e) | 0.472983 |
+| Fund with KYC | Buyer | [5519383](https://preprod.cardanoscan.io/transaction/3a31c88714a9f2fe8b4c5363f23d3cb5afbc1017c16f3960d10da56a86508542) | 0.593797 |
+| Deliver | Seller | [5519401](https://preprod.cardanoscan.io/transaction/a3e3212ad7f1effc7e5f61bcadead50e1edd2a357567bff0ae2155ff098e1ed4) | 0.470243 |
+| Release with KYC | Buyer | [5519403](https://preprod.cardanoscan.io/transaction/4a0c322498a3caa1b56e6e2c6ec702d0db493fa6f0c419724e184988291af7db) | 0.578516 |
+
+The [archived receipt](off-chain/deployments/vespr-kyc.json) pairs the signed public checkout with the confirmed Cardano results. The plan's `seed` is a public transaction hash and output index, already spent at creation. The sample terms, proof references and signatures are public. The archive cannot create another deal.
+
+After `just build`, run the read-only check below from the repository root. It needs no wallet or local secrets. It uses the hosted Preprod proxy to check each transaction's inclusion and script results. It reads the signed transaction bodies to check payment signatures, inputs, fees, the beacon mint and burn, both KYC withdrawals, delivery, and tagged payouts. It compares the result with the archive.
+
+```bash
+node off-chain/scripts/verify-kyc-checkout.mjs
+```
+
+The local Midnight Ledger 9 indexer recorded deployment at block 9628, the terms commitment at 9631, the buyer proof at 9635 and the seller proof at 9639. Both sample credentials passed. One test issuer controlled the signing keys. Cardano verified the signed attestation. The local proof history requires the original devnet database. With that database online, check the four contract snapshots with the following command.
+
+```bash
+node midnight/scripts/verify-checkout.mjs off-chain/deployments/vespr-kyc.json
+```
 
 **VESPR Preprod checkout, 11 December 2026 Pacific time.** Two VESPR wallets signed on the public website with KYC off. Deal `d8126b6026cd13eeb1f316badf093b062d95395145ac34792ec35618f9b1524c` locked 5 tUSDCx. The seller received 4.98 tUSDCx, the protocol received 0.02 tUSDCx and the buyer recovered the 5 tADA deposit. The protocol fee and buyer refund went to the same address under separate payout tags. The four transactions cost 1.865153 tADA in network fees.
 

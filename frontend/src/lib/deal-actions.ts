@@ -33,3 +33,21 @@ export function dealTiming(deal: UnifiedDeal, now: number) {
     canFallback: fallbackAt !== null && now >= fallbackAt,
   };
 }
+
+type Step = { label: string; party?: "buyer" | "seller" };
+
+export function nextDealStep(deal: UnifiedDeal, timing: ReturnType<typeof dealTiming>): Step {
+  if (deal.settledOutcome) return { label: "Closed" };
+  const { status } = deal.datum;
+  if (status.kind === "AwaitingFunding") {
+    return timing.deadlinePassed ? { label: "Cancel expired deal" } : { label: "Buyer to fund", party: "buyer" };
+  }
+  if (status.kind === "Disputed") {
+    return { label: timing.canFallback ? "Fallback available" : "Arbiter to review" };
+  }
+  if (timing.canRefund) return { label: "Refund available", party: "buyer" };
+  if (timing.canAutoRelease) return { label: "Seller can release", party: "seller" };
+  return status.deliveredAt === null
+    ? { label: "Seller to deliver", party: "seller" }
+    : { label: "Buyer to review", party: "buyer" };
+}
