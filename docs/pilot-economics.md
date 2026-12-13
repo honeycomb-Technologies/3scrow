@@ -54,7 +54,7 @@ Elapsed time ranged from **88.48 to 96.85 seconds** with a median of **89.64 sec
 
 ### Repeat the local reliability check
 
-Follow the [local Midnight setup](../README.md#optional-local-midnight-standalone-devnet-halo2-zk-proofs) through `devnet-up`. Run the following in Bash at the repository root with OpenSSL installed. Each iteration uses a new test deal and digest. The second command reads back four ledger states. A failure stops the run. The local proof files contain no Cardano signatures.
+Follow the [local Midnight setup](guide.md#optional-local-midnight-standalone-devnet-halo2-zk-proofs) through `devnet-up`. Run the following in Bash at the repository root with OpenSSL installed. Each iteration uses a new test deal and digest. The second command reads back four ledger states. A failure stops the run. The local proof files contain no Cardano signatures.
 
 ```bash
 (
@@ -79,7 +79,7 @@ For a mutual split or an arbiter timeout, the protocol charges only on the selle
 
 [Escrow.com Standard](https://www.escrow.com/fee-calculator) lists 2.6% with a $50 minimum for USD transactions up to $5,000. That is $123.50 at the benchmark. The $104.50 difference compares base fees only. The services and protections differ. Payment processing, network charges, conversion, brokerage and dispute costs can change the total.
 
-Both [VESPR tests](../README.md#verified-live-preprod-transactions) paid 4.98 tUSDCx to the seller and 0.02 tUSDCx to the protocol. The buyer recovered 5 tADA. Wallets paid 2.115539 tADA in network fees with sample KYC and 1.865153 tADA without it. The buyer and fee collector shared an address with distinct payout tags.
+Both [VESPR tests](preprod.md) paid 4.98 tUSDCx to the seller and 0.02 tUSDCx to the protocol. The buyer recovered 5 tADA. Wallets paid 2.115539 tADA in network fees with sample KYC and 1.865153 tADA without it. The buyer and fee collector shared an address with distinct payout tags.
 
 ## Can the fee cover costs?
 
