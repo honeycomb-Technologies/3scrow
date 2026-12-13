@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { decodeEscrowDatum, type EscrowDatum } from "3scrow-off-chain";
-import { dealTiming, nextDealStep } from "../deal-actions.js";
-import type { UnifiedDeal } from "../domain.js";
+import { getPreDeployDefaults, parseEscrowDeployment } from "../deployment.js";
+import { getDemoParties } from "./sandbox.js";
+import manifest from "../../../public/preprod.deployment.json";
+import { canActAs, walletRole, dealTiming, nextDealStep } from "../deal-actions.js";
+import type { BrowserWallet } from "@meshsdk/core";
+import type { UnifiedDeal, WalletConnectionState } from "../domain.js";
 import { knownUtxos } from "./preprod-mutual.json";
 
 const utxo = knownUtxos.find(u => u.output.plutusData)!;
@@ -40,5 +44,38 @@ describe("Wallet guidance for the next action", () => {
     };
     expect(step(dispute, deadline)).toEqual({ label: "Arbiter to review" });
     expect(step(dispute, deadline + datum.disputeTimeoutMs)).toEqual({ label: "Fallback available" });
+  });
+});
+
+describe("Wallet-scoped deals and payouts", () => {
+  const deployment = parseEscrowDeployment(manifest)!;
+  const state = { status: "loaded" as const, deployment, defaults: getPreDeployDefaults(), sourceUrl: "" };
+  const { buyer, seller, broker, arbiter, treasury } = getDemoParties();
+  const parties = {
+    buyer: buyer.credential, seller: seller.credential, arbiter: arbiter.credential,
+    broker: { address: broker.address, feeBps: 100 },
+  };
+  function wallet(credential: typeof buyer.credential): WalletConnectionState {
+    return {
+      status: "connected", address: "", credential, networkId: 0, walletId: "", walletName: "",
+      balances: { lovelace: 0n, tUsdcx: 0n, usdcx: 0n }, wallet: {} as BrowserWallet,
+    };
+  }
+  it("shows only named parties and grants no signing authority for commission", () => {
+    for (const [role, party] of Object.entries({ buyer, seller, arbiter, broker })) {
+      expect(walletRole(parties, wallet(party.credential), state)).toBe(role);
+    }
+    for (const role of ["buyer", "seller", "arbiter"] as const) {
+      expect(canActAs({ datum: parties }, role, wallet(broker.credential), state)).toBe(false);
+    }
+    expect(walletRole(parties, wallet(treasury.credential), state)).toBeNull();
+    expect(walletRole(parties, { status: "disconnected" }, state)).toBeNull();
+  });
+  it("recognizes the deployed arbitration panel only when the deal names it", () => {
+    const panel = deployment.multisigArbiter!;
+    const member = wallet({ kind: "key", hash: panel.members[0] });
+    const named = { ...parties, arbiter: { kind: "script" as const, hash: panel.scriptHash } };
+    expect(walletRole(named, member, state)).toBe("arbiter");
+    expect(walletRole(parties, member, state)).toBeNull();
   });
 });

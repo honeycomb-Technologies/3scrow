@@ -8,7 +8,6 @@ import { PortableEvidence } from "./PortableEvidence.js";
 import {
   decryptEvidenceWithViewingKey,
   type DisputeEvidencePayload,
-  generateViewingKey,
 } from "3scrow-midnight";
 
 import { describeStablecoin, type DeploymentLoadState } from "../lib/deployment.js";
@@ -51,7 +50,6 @@ export interface DisputeRoomProps {
   ) => Promise<void>;
 }
 
-type InspectorKeyRole = "arbiter" | "buyer" | "seller" | "public";
 
 interface DecryptedEvidenceResult {
   readonly status: "decrypted" | "denied";
@@ -163,7 +161,7 @@ function DealCase(props: CaseProps) {
         </div>
         <PortableEvidence input={parsedUtxo} party={party} isArbiter={isArbiter}
           busy={props.busyAction !== null} onOpen={packet => props.onRaiseDispute(deal.dealId, packet)} />
-        {status.kind === "Disputed" && deal.privateVault && (party || isArbiter) && <LocalEvidence {...props} canSubmit={!!party} />}
+        {status.kind === "Disputed" && deal.privateVault && (party || isArbiter) && <LocalEvidence {...props} inspectorRole={party ?? "arbiter"} />}
       </section>
 
       <aside className="min-w-0 space-y-4 text-sm leading-relaxed text-zinc-600 lg:col-span-5 lg:border-l lg:border-zinc-200 lg:pl-8">
@@ -229,10 +227,9 @@ function ArbitrationRecord({ activeDeal, onExportArbitration, busyAction }: Case
   );
 }
 
-function LocalEvidence(props: CaseProps & { canSubmit: boolean }) {
-  const { activeDeal, canSubmit } = props;
-  const [inspectorRole, setInspectorRole] = useState<InspectorKeyRole>("public");
-  const [publicDummyKey] = useState<string>(() => generateViewingKey());
+function LocalEvidence(props: CaseProps & { inspectorRole: DemoRole }) {
+  const { activeDeal, inspectorRole } = props;
+  const canSubmit = inspectorRole !== "arbiter";
   const [decryptionResults, setDecryptionResults] = useState<
     Record<number, DecryptedEvidenceResult>
   >({});
@@ -250,11 +247,7 @@ function LocalEvidence(props: CaseProps & { canSubmit: boolean }) {
       }
 
       const envelopes = activeDeal.privateVault.evidenceEnvelopes;
-      const keyHex =
-        inspectorRole === "public"
-          ? publicDummyKey
-          : activeDeal.privateVault.viewingKeys[inspectorRole];
-
+      const keyHex = activeDeal.privateVault.viewingKeys[inspectorRole];
       const results: Record<number, DecryptedEvidenceResult> = {};
       for (let i = 0; i < envelopes.length; i += 1) {
         const envelope = envelopes[i]!;
@@ -274,7 +267,7 @@ function LocalEvidence(props: CaseProps & { canSubmit: boolean }) {
     return () => {
       active = false;
     };
-  }, [activeDeal, inspectorRole, publicDummyKey]);
+  }, [activeDeal, inspectorRole]);
 
   const envelopes = activeDeal.privateVault?.evidenceEnvelopes ?? [];
   const busyEvidence = props.busyAction === `evidence:${activeDeal.dealId}`;
@@ -288,24 +281,7 @@ function LocalEvidence(props: CaseProps & { canSubmit: boolean }) {
         <h2 className="text-xs font-medium uppercase tracking-wider text-zinc-500">
           Local evidence ({envelopes.length})
         </h2>
-        {envelopes.length > 0 && <div className="flex flex-wrap items-center gap-3 text-xs">
-          <span className="text-zinc-500">Viewing key</span>
-          {(["arbiter", "buyer", "seller", "public"] as const).map((role) => (
-            <button
-              key={role}
-              type="button"
-              aria-pressed={inspectorRole === role}
-              onClick={() => setInspectorRole(role)}
-              className={`capitalize transition ${
-                inspectorRole === role
-                  ? "font-medium text-zinc-950 underline underline-offset-4"
-                  : "text-zinc-500 hover:text-zinc-800"
-              }`}
-            >
-              {role}
-            </button>
-          ))}
-        </div>}
+        <span className="text-xs text-zinc-500">Viewing as {inspectorRole}</span>
       </div>
 
       {envelopes.length === 0 ? (

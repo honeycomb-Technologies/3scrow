@@ -14,20 +14,20 @@ import {
   utf8ToBytes,
 } from "3scrow-midnight";
 
-import type { PreDeployDefaults } from "./deployment.js";
+import type { PreDeployDefaults } from "../deployment.js";
 import type {
   DealPrivateVault,
   UnifiedDeal,
   UnifiedVestingHoldback,
   WalletBalances,
-} from "./domain.js";
+} from "../domain.js";
 import {
   buildDealKycRegistry,
   computeDealPartyCommitments,
   deriveDealPartySecrets,
   deriveDealViewingKeys,
   hashMilestoneSpec,
-} from "./midnight-store.js";
+} from "../midnight-store.js";
 
 function demoKeyHash(label: string): string {
   return blake2b256Hex(utf8ToBytes(`3scrow-demo-key:${label}`)).slice(0, 56);
@@ -118,8 +118,8 @@ export async function createSeededSandbox(
 
   // Deal 1: Funded, Milestone 1 released, Milestone 2 delivered and in buyer inspection.
   const deal1Id = blake2b256Hex(utf8ToBytes("3scrow-seed-deal-apexcloud-domain-v2"));
-  const deal1Keys = deriveDealViewingKeys(deal1Id);
-  const deal1Secrets = deriveDealPartySecrets(deal1Id);
+  const deal1Keys = deriveDealViewingKeys(deal1Id, "fixture");
+  const deal1Secrets = deriveDealPartySecrets(deal1Id, "fixture");
   const deal1Commitments = computeDealPartyCommitments(deal1Secrets);
   const deal1Kyc = buildDealKycRegistry({
     dealIdHex: deal1Id,
@@ -273,8 +273,8 @@ export async function createSeededSandbox(
 
   // Deal 2: Post-delivery QA dispute (wasDelivered = true) with Arbiter-only AES-256-GCM evidence.
   const deal2Id = blake2b256Hex(utf8ToBytes("3scrow-seed-deal-hardware-batch-402-v2"));
-  const deal2Keys = deriveDealViewingKeys(deal2Id);
-  const deal2Secrets = deriveDealPartySecrets(deal2Id);
+  const deal2Keys = deriveDealViewingKeys(deal2Id, "fixture");
+  const deal2Secrets = deriveDealPartySecrets(deal2Id, "fixture");
   const deal2Commitments = computeDealPartyCommitments(deal2Secrets);
   const deal2Kyc = buildDealKycRegistry({
     dealIdHex: deal2Id,

@@ -27,6 +27,7 @@ export interface CreateDealFlowProps {
   readonly onSubmitDeal: (form: CreateDealFormInput) => Promise<string>;
   readonly onImportCheckout: (text: string) => KycCheckout;
   readonly onCreateCheckout: (checkout: KycCheckout) => Promise<string>;
+  readonly onConnect: () => void;
   readonly onOpenDeals: () => void;
 }
 
@@ -138,6 +139,18 @@ export function previewDeal(form: PayoutTerms, protocolFeeBps: number) {
   return { total, protocolFee, brokerFee, holdbackAmount, seller } as const;
 }
 
+export function participantError(buyer: string, seller: string, arbiter: string) {
+  const keys = new Set<string>();
+  for (const [role, address] of [["buyer", buyer], ["seller", seller], ["arbiter", arbiter]]) {
+    if (!isPaymentAddress(address)) return `Enter a valid Preprod payment address for the ${role}.`;
+    const credential = credentialFromAddress(address);
+    if (credential.kind !== "key") return `Use a wallet address for the ${role} so they can sign in the browser.`;
+    if (keys.has(credential.hash)) return "Use different payment keys for the buyer, seller and arbiter.";
+    keys.add(credential.hash);
+  }
+  return null;
+}
+
 function isPaymentAddress(address: string) {
   if (!address.startsWith("addr_test1")) return false;
   try {
@@ -169,6 +182,7 @@ export function CreateDealFlow({
   onSubmitDeal,
   onImportCheckout,
   onCreateCheckout,
+  onConnect,
   onOpenDeals,
 }: CreateDealFlowProps) {
   const fileInput = useRef<HTMLInputElement>(null);
@@ -242,16 +256,10 @@ export function CreateDealFlow({
       return;
     }
 
-    const addresses = [
-      ["seller", form.sellerAddress],
-      ["arbiter", form.arbiterAddress],
-      ...(form.enableBroker ? [["broker", form.brokerAddress]] : []),
-    ];
-    for (const [role, raw] of addresses) {
-      if (!isPaymentAddress(raw.trim())) {
-        setFormError(`Enter a valid Preprod payment address for the ${role}.`);
-        return;
-      }
+    const error = participantError(activeAddress, form.sellerAddress.trim(), form.arbiterAddress.trim());
+    if (error) return setFormError(error);
+    if (form.enableBroker && !isPaymentAddress(form.brokerAddress.trim())) {
+      return setFormError("Enter a valid Preprod payment address for the broker.");
     }
 
     setFormError(null);
@@ -283,10 +291,11 @@ export function CreateDealFlow({
             </button>
           </div>
           <p className="mt-2 text-sm leading-6 text-zinc-600">
-            Your connected wallet is the buyer. Use test data and Preprod addresses only.
+            {walletConnected ? "You are the buyer." : <button type="button" className="text-blue-700 hover:underline" onClick={onConnect}>Connect the buyer’s wallet.</button>}{" "}
+            Use separate Preprod wallets for the seller and arbiter. Keep personal information out of the terms.
           </p>
           <p id="checkout-help" className="mt-1 text-xs leading-5 text-zinc-600">
-            For test KYC, import only the signed public JSON. Your browser checks it locally.
+            For Midnight KYC, import the issuer’s signed checkout. It uses sample credentials on Preprod. Your browser checks the JSON locally.
             Never select a private key or recovery file.
           </p>
           {imported?.kind === "failed" && (
@@ -302,13 +311,13 @@ export function CreateDealFlow({
               <input
                 required
                 value={form.title}
-                placeholder="e.g. Website redesign"
+                placeholder="Name this agreement"
                 onChange={(e) => update({ title: e.target.value })}
                 className={input}
               />
             </label>
             <label className={field}>
-              <span>Payment token</span>
+              <span>Payment currency</span>
               <select
                 value={stablecoinSymbol}
                 className={input}
@@ -346,7 +355,7 @@ export function CreateDealFlow({
             </label>
           </div>
           <p className="text-xs leading-5 text-zinc-600">
-            The seller receives payment. The arbiter decides how to split disputed funds.
+            The buyer reviews delivery. The arbiter handles disputes. A broker can receive commission without approving payments.
           </p>
           <label className={toggle}>
             <input
@@ -548,26 +557,18 @@ export function CreateDealFlow({
               </label>
             </div>
           )}
-          <label className={toggle}>
-            <input
-              type="checkbox"
-              aria-describedby="kyc-help"
-              disabled={!kycAvailable && !form.requireMidnightKyc}
-              checked={form.requireMidnightKyc}
-              className="size-4 accent-zinc-950"
-              onChange={(e) => update({ requireMidnightKyc: e.target.checked })}
-            />
-            Require Midnight test identity checks (KYC)
-          </label>
-          <p id="kyc-help" className="text-xs leading-5 text-zinc-600">
-            {kycAvailable
-              ? "Test attestors match Preprod. Use this browser for funding and release so the sample credentials stay available."
-              : "Use Import KYC checkout above for signed terms. Custom deals need local test attestors to enable this option."}{" "}
-            <a className="text-blue-700 hover:underline" target="_blank" rel="noreferrer"
-              href="https://preprod.cardanoscan.io/transaction/c5bf075805c2b0f6aedd405f442bfc94a3e4c3e8ad1ef56032af39aaf495bae7">
-              View KYC funding on Preprod ↗
-            </a>
-          </p>
+          {kycAvailable && (
+            <>
+              <label className={toggle}>
+                <input type="checkbox" aria-describedby="kyc-help" checked={form.requireMidnightKyc}
+                  className="size-4 accent-zinc-950" onChange={e => update({ requireMidnightKyc: e.target.checked })} />
+                Require Midnight test identity checks (KYC)
+              </label>
+              <p id="kyc-help" className="text-xs leading-5 text-zinc-600">
+                Test attestors match Preprod. Use this browser for funding and release so the sample credentials stay available.
+              </p>
+            </>
+          )}
         </section>
 
         <details className={section}>
@@ -669,8 +670,9 @@ export function CreateDealFlow({
             </p>
           )}
           <button
-            type="submit"
-            disabled={!canSubmit}
+            type={walletConnected ? "submit" : "button"}
+            onClick={walletConnected ? undefined : onConnect}
+            disabled={walletConnected && !canSubmit}
             className="inline-flex min-h-11 w-full items-center justify-center gap-2 bg-zinc-950 px-4 py-3 text-sm font-medium text-white hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
           >
             {isBusy ? (
@@ -679,7 +681,7 @@ export function CreateDealFlow({
               </>
             ) : (
               <>
-                Create deal on Preprod{" "}
+                {walletConnected ? "Create deal on Preprod" : "Connect buyer wallet"}{" "}
                 <ArrowRight className="size-4" />
               </>
             )}

@@ -5,6 +5,7 @@ import {
 import type { CardanoProvider } from "3scrow-off-chain";
 import {
   DEFAULT_MIDNIGHT_PREPROD_ENDPOINTS,
+  randomHex,
   type MidnightMode,
 } from "3scrow-midnight";
 
@@ -48,7 +49,7 @@ export interface ResolvedProviderEndpoint {
 }
 
 export const RUNTIME_SETTINGS_STORAGE_KEY = "3scrow:runtime-settings:v1";
-export const DEFAULT_ATTESTOR_SEED = "3scrow-preprod-attestors-v1";
+const sessionSeed = randomHex(32);
 export const KOIOS_PREPROD_URL = "https://preprod.koios.rest/api/v1";
 export const BLOCKFROST_PREPROD_URL = "https://cardano-preprod.blockfrost.io/api/v0";
 
@@ -351,7 +352,7 @@ export function loadRuntimeSettingsFromEnv(env: ProviderEnvInput): RuntimeSettin
       proofServerUrl:
         env.VITE_MIDNIGHT_PROOF_SERVER_URL?.trim() ||
         DEFAULT_MIDNIGHT_PREPROD_ENDPOINTS.proofServerUrl,
-      attestorSeed: env.VITE_MIDNIGHT_ATTESTOR_SEED?.trim() || DEFAULT_ATTESTOR_SEED,
+      attestorSeed: env.VITE_MIDNIGHT_ATTESTOR_SEED?.trim() || sessionSeed,
     },
   };
 }

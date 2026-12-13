@@ -1,22 +1,46 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { Address, toTxUnspentOutput, toValue } from "@meshsdk/core-cst";
+import { decodeEscrowDatum } from "3scrow-off-chain";
 import { chromium } from "playwright-core";
 import { preview } from "vite";
 
 const publicUrl = "https://3scrow.honeycomb-tech.workers.dev/";
-const { vesting } = JSON.parse(readFileSync(new URL("../public/preprod.deployment.json", import.meta.url)));
+const { vesting, escrowVault, refScriptHolderAddress } = JSON.parse(readFileSync(new URL("../public/preprod.deployment.json", import.meta.url)));
 const checkout = {
-  Create: "925ecffebb0c9c919416e7ace7bddef0d4f79f51746317b87c8e6339a72002ba",
   Fund: "ef7084f74a01442416bdd7143e8c06dce9fd1225b7f333b4cebc15ac514a591a",
-  Deliver: "561afa0b386c20655a017df09c9c0b1afeb189fcffbf3758397e68c667e32c2e",
   Release: "277f9c8d836c5efa348d9a0a1c06ec56b037225e1be348feb65cf0deb1ba778a",
 };
-const kycCheckout = {
-  Create: "09a47905922f447a5977025455dc866f9af72b16289665013b88344d72763d3e",
-  Fund: "3a31c88714a9f2fe8b4c5363f23d3cb5afbc1017c16f3960d10da56a86508542",
-  Deliver: "a3e3212ad7f1effc7e5f61bcadead50e1edd2a357567bff0ae2155ff098e1ed4",
-  Release: "4a0c322498a3caa1b56e6e2c6ec702d0db493fa6f0c419724e184988291af7db",
-};
+const kycRelease = "4a0c322498a3caa1b56e6e2c6ec702d0db493fa6f0c419724e184988291af7db";
+
+const releaseData = await fetch(publicUrl + "api/preprod/api/v0/txs/" + kycRelease + "/utxos");
+assert.ok(releaseData.ok);
+const spent = (await releaseData.json()).inputs.find(input => input.address === escrowVault.address && !input.reference);
+const plan = decodeEscrowDatum(spent.inline_datum, 0);
+assert.equal(plan.requireMidnightKyc, true);
+
+async function readAccount(address) {
+  const response = await fetch(publicUrl + "api/preprod/api/v0/addresses/" + address + "/utxos");
+  assert.ok(response.ok);
+  const outputs = await response.json();
+  assert.ok(outputs.length, "Preprod account needs a publicly verifiable output");
+  const balances = new Map();
+  const utxos = outputs.map(output => {
+    for (const { unit, quantity } of output.amount) balances.set(unit, (balances.get(unit) ?? 0n) + BigInt(quantity));
+    return toTxUnspentOutput({
+      input: { txHash: output.tx_hash, outputIndex: output.output_index },
+      output: { address, amount: output.amount },
+    }).toCbor();
+  });
+  return {
+    address: Address.fromBech32(address).toBytes(), utxos,
+    collateral: utxos.filter((_, i) => outputs[i].amount.length === 1 &&
+      outputs[i].amount[0].quantity === "5000000").slice(-1),
+    balance: toValue([...balances].map(([unit, amount]) => ({ unit, quantity: String(amount) }))).toCbor(),
+  };
+}
+const buyer = await readAccount(plan.buyerAddress);
+const seller = await readAccount(plan.sellerAddress);
 const published = process.argv.includes("--published");
 const server = published ? null : await preview({
   mode: "hosted",
@@ -47,7 +71,7 @@ try {
       }
       if (!request.url().startsWith(origin + "api/")) return route.continue();
       if ((awaitingBlock && request.url().endsWith("/txs/" + checkout.Fund)) ||
-          (missingReceipt && request.url().endsWith("/txs/" + kycCheckout.Release + "/utxos"))) {
+          (missingReceipt && request.url().endsWith("/txs/" + kycRelease + "/utxos"))) {
         return route.fulfill({ status: 404, json: { error: "Not indexed yet" } });
       }
       if (offline || (vestingOffline && request.url().includes(vesting.address))) {
@@ -61,8 +85,22 @@ try {
         : await page.request.get(url);
       return route.fulfill({ response });
     });
-    await page.addInitScript(() => {
+    await page.addInitScript(({ buyer, seller }) => {
+      const account = (name, data) => ({
+        name, icon: "", apiVersion: "1.0.0",
+        enable: async () => ({
+          getNetworkId: async () => 0, getChangeAddress: async () => data.address,
+          getBalance: async () => data.balance, getUtxos: async () => data.utxos,
+          getUsedAddresses: async () => [data.address], getCollateral: async () => data.collateral,
+          signTx: async unsigned => {
+            if (!/^[0-9a-f]{300,}$/i.test(unsigned)) throw new Error("Invalid unsigned transaction");
+            throw { code: 2, info: "Declined at wallet review" };
+          },
+        }),
+      });
       window.cardano = {
+        buyer: account("Buyer account", buyer),
+        seller: account("Seller account", seller),
         wrongnetwork: {
           name: "Mainnet wallet", icon: "", apiVersion: "1.0.0",
           enable: async () => ({ getNetworkId: async () => 1 }),
@@ -76,7 +114,7 @@ try {
           enable: async () => ({ getNetworkId: async () => { throw { code: -4, info: "AccountChange" }; } }),
         },
       };
-    });
+    }, { buyer, seller });
     const button = name => page.getByRole("button", { name, exact: typeof name === "string" });
     const nav = name => page.getByRole("navigation").getByRole("button", { name }).click();
     const visible = text => page.getByText(text, { exact: true }).first().waitFor();
@@ -93,43 +131,49 @@ try {
     };
     try {
       await page.goto(origin);
-      await visible("Escrow overview");
-      const kycTitle = "VESPR checkout with Midnight KYC";
-      for (const [title, steps] of [["VESPR Preprod checkout", checkout], [kycTitle, kycCheckout]]) {
-        const receipt = page.getByRole("article", { name: title, exact: true });
-        await receipt.waitFor();
+      const kycTitle = "Deal #" + plan.dealId.slice(0, 8);
+      const checkoutTitle = "Deal #d8126b60";
+      const article = name => page.getByRole("article", { name, exact: true });
+      const older = button("Load older transactions");
+      const findReceipt = async name => {
+        for (let attempt = 0; attempt < 10; attempt++) {
+          await page.getByText("Checking Preprod payments…").waitFor({ state: "hidden" });
+          if (await article(name).isVisible() || !await older.isVisible()) break;
+          await older.click();
+        }
+        await article(name).waitFor();
+        return article(name);
+      };
+      await visible("Start a deal");
+      assert.equal(await page.getByRole("article").count(), 0);
+      assert.equal(await page.getByRole("table").count(), 0);
+      await layout("welcome");
+      await button("Browse public vault").click();
+      await visible("Public settlements");
+      for (const [title, hash] of [[checkoutTitle, checkout.Release], [kycTitle, kycRelease]]) {
+        const receipt = await findReceipt(title);
         for (const amount of ["5.00 tUSDCx", "Seller 4.98", "Protocol 0.02", "Deposit returned 5.00 tADA"]) {
           await receipt.getByText(amount, { exact: true }).waitFor();
         }
-        for (const [name, hash] of Object.entries(steps)) {
-          assert.equal(await receipt.getByRole("link", { name, exact: true }).getAttribute("href"),
-            "https://preprod.cardanoscan.io/transaction/" + hash);
-        }
-        const proof = receipt.getByRole("link", { name: "Signed KYC record" });
-        if (title === kycTitle) {
-          await receipt.getByText(/local Midnight devnet verified both sample credentials/).waitFor();
-          assert.equal(await proof.getAttribute("href"),
-            "https://github.com/honeycomb-Technologies/3scrow/blob/main/off-chain/deployments/vespr-kyc.json");
-        } else assert.equal(await proof.count(), 0);
+        assert.equal(await receipt.getByRole("link").getAttribute("href"),
+          "https://preprod.cardanoscan.io/transaction/" + hash);
+        assert.equal(await receipt.getByText("Midnight KYC").count(), title === kycTitle ? 1 : 0);
       }
-      await visible("25.00 tUSDCx");
-      await visible("1,000.00 tUSDCx");
-      await visible("Seller 12.45");
-      await visible("Vesting 195.20");
-      const release = page.getByRole("article", { name: "Final release with vesting" });
+      assert.doesNotMatch(await page.locator("main").innerText(), /featured|vespr|sample deal/i);
+      assert.equal(await button("Claim").count(), 0);
+      const release = await findReceipt("Deal #c2a2e32b");
       await release.getByText("Payment breakdown").click();
-      await release.getByText("976.00 tUSDCx", { exact: true }).waitFor();
-      await release.getByText("Seller vesting over 7 days", { exact: true }).waitFor();
-      await release.getByText("1 hr inspection window · Midnight KYC", { exact: true }).waitFor();
-      assert.equal(await release.getByRole("link", { name: "Signed KYC record" }).count(), 0);
+      for (const text of ["976.00 tUSDCx", "Seller vesting over 7 days", "1 hr inspection window · Midnight KYC",
+        "Vesting 195.20", "Seller 780.80", "Broker 20.00", "Protocol 4.00"]) {
+        await release.getByText(text, { exact: true }).waitFor();
+      }
       await release.getByText("Payment breakdown").click();
-      const dispute = page.getByRole("article", { name: "Dispute settlement" });
-      for (const amount of ["400.00 tUSDCx", "Buyer 99.60", "Seller 292.824", "Broker 5.976", "Protocol 1.60"]) {
+      const dispute = await findReceipt("Deal #a10cd67c");
+      for (const amount of ["Dispute settlement", "400.00 tUSDCx", "Buyer 99.60", "Seller 292.824", "Broker 5.976", "Protocol 1.60"]) {
         await dispute.getByText(amount, { exact: true }).waitFor();
       }
-      assert.match(await dispute.getByRole("link", { name: "Dispute opened" }).getAttribute("href"), /92975bcfa1/);
       assert.ok(queries > 0);
-      console.log("Initial dashboard API requests at", width, "px =", queries);
+      console.log("API requests through historical settlement checks at", width, "px =", queries);
       assert.match(await page.getByRole("link", { name: "View vault" }).getAttribute("href"),
         /^https:\/\/preprod\.cardanoscan\.io\/address\/addr_test1/);
       await layout("dashboard");
@@ -140,11 +184,11 @@ try {
         const koiosHistory = page.waitForResponse(r => r.url().startsWith(origin + "api/koios/address_txs") && r.ok());
         await changeProvider(false);
         await visible("Loading Preprod deals…");
-        assert.equal(await page.getByText("Escrow overview").count(), 0);
+        assert.equal(await page.getByRole("heading", { name: "Public vault" }).count(), 0);
         assert.equal(await page.getByRole("article", { name: kycTitle }).count(), 0);
         await koiosHistory;
         await visible(kycTitle);
-        await visible("Vesting 195.20");
+        await findReceipt("Deal #c2a2e32b");
         await changeProvider(true);
         await visible("Loading Preprod deals…");
         await visible(kycTitle);
@@ -153,14 +197,16 @@ try {
       if (await row.count()) {
         await row.click();
         await layout("details");
+        assert.equal(await button("Mark delivered").count(), 0);
+        assert.equal(await button("Privacy view").count(), 0);
       }
       await nav("New deal");
       for (const label of ["Deal title", "Seller address", "Arbiter address"]) {
         assert.equal(await page.getByLabel(label).inputValue(), "");
       }
-      assert.ok(await button(/Create deal on Preprod/).isDisabled());
-      assert.ok(await page.getByRole("checkbox", { name: /Midnight/ }).isDisabled());
-      await page.getByText(/Use Import KYC checkout/).waitFor();
+      await visible("Connect buyer wallet");
+      assert.equal(await page.getByRole("checkbox", { name: /Midnight/ }).count(), 0);
+      await page.getByText(/For Midnight KYC, import/).waitFor();
       const importCheckout = async buffer => {
         const chooser = page.waitForEvent("filechooser");
         await button("Import KYC checkout").click();
@@ -173,7 +219,9 @@ try {
       await page.getByRole("alert").filter({ hasText: "Could not verify this checkout" }).waitFor();
       assert.doesNotMatch(await page.locator("body").innerText(), /invalid-checkout-data/);
       assert.equal(await page.getByLabel("Deal title").inputValue(), "Unsaved transfer");
-      assert.ok(await button("Create deal on Preprod").isDisabled());
+      assert.equal(await button("Create deal on Preprod").count(), 0);
+      await page.getByLabel("Amount (tUSDCx)").fill("1000");
+      await visible("996.00");
       if (width === 1366) {
         offline = true;
         await changeProvider(false);
@@ -187,10 +235,48 @@ try {
       await layout("create");
       await nav("Privacy");
       await layout("privacy");
-      await button("View completed deals").click();
-      await visible("Preprod settlements");
-      await visible(kycTitle);
-      assert.equal(await page.evaluate(() => document.activeElement.id), "settlements");
+      await visible("Connect your wallet");
+      console.log("Checking account changes at", width);
+      for (const role of ["Buyer", "Seller"]) {
+        await button("Connect your wallet").click();
+        await button(role + " account").click();
+        await button("Disconnect wallet").waitFor();
+        await nav("My deals");
+        await visible("My settlements");
+        const mine = await findReceipt(kycTitle);
+        await mine.getByText(role.toLowerCase(), { exact: true }).waitFor();
+        if (role === "Seller") {
+          assert.equal(await button("Deal #b9200b3a").count(), 0);
+          assert.equal(await page.getByRole("heading", { name: "Vesting holdbacks" }).count(), 0);
+        }
+        if (role === "Buyer") {
+          await nav("New deal");
+          const fill = (label, value) => page.getByLabel(label, { exact: true }).fill(value);
+          await fill("Deal title", "Domain transfer");
+          await fill("Seller address", plan.sellerAddress);
+          await fill("Arbiter address", plan.sellerAddress);
+          await page.getByPlaceholder("What will be delivered?").fill("Ownership transfer");
+          await fill("Amount (tUSDCx)", "5");
+          await fill("Deliverables", "Transfer domain");
+          await fill("Acceptance criteria", "Buyer confirms domain control");
+          await fill("Governing law", "Washington");
+          await button("Create deal on Preprod").click();
+          await page.getByText(/Use different payment keys/).waitFor();
+          await fill("Arbiter address", refScriptHolderAddress);
+          await button("Create deal on Preprod").click();
+          await page.getByText("Create deal failed", { exact: true }).waitFor();
+          assert.match(await page.locator("body").innerText(), /Declined at wallet review/);
+          assert.equal(await page.getByLabel("Deal title").inputValue(), "Domain transfer");
+          assert.ok(await button("Create deal on Preprod").isEnabled());
+          await button("Dismiss").click();
+        }
+        await layout(role);
+        await button("Disconnect wallet").click();
+        await visible("Start a deal");
+        assert.equal(await page.getByRole("article").count(), 0);
+        await nav("Privacy");
+      }
+      console.log("Checked buyer and seller views at", width);
       await nav("Disputes");
       await layout("disputes");
       await button("Provider settings").first().click();
@@ -214,8 +300,9 @@ try {
       if (width === 1366) {
         missingReceipt = true;
         await page.reload();
+        await nav("Public vault");
         await page.getByText(/Some settlement data is unavailable/).waitFor();
-        await visible("VESPR Preprod checkout");
+        await visible(checkoutTitle);
         assert.equal(await page.getByRole("article", { name: kycTitle }).count(), 0);
         missingReceipt = false;
         await button("Sync").click();
@@ -225,7 +312,8 @@ try {
           localStorage.setItem("3scrow.preprod.pendingTx", JSON.stringify({ hash, submittedAtMs: Date.now() }));
         }, checkout.Fund);
         await page.reload();
-        await visible("Escrow overview");
+        await nav("Public vault");
+        await visible("Public settlements");
         const pending = page.getByText(/Waiting for Preprod confirmation/);
         await pending.waitFor();
         assert.equal(await button("Stop waiting").count(), 0);
@@ -237,15 +325,15 @@ try {
         vestingOffline = true;
         await button("Sync").click();
         await page.getByRole("alert").waitFor({ timeout: 15000 });
-        assert.equal(await page.getByText("Escrow overview").count(), 0);
+        assert.equal(await page.getByRole("heading", { name: "Public vault" }).count(), 0);
         vestingOffline = false;
         await button("Retry").click();
-        await visible("Escrow overview");
+        await visible("Public settlements");
       }
       offline = true;
       await page.reload();
       await page.getByRole("alert").waitFor();
-      assert.equal(await page.getByText("Escrow overview").count(), 0);
+      assert.equal(await page.getByRole("heading", { name: "Public vault" }).count(), 0);
       await layout("provider unavailable");
       console.log("Verified Preprod dashboard, receipts, navigation, network and wallet errors at", width);
     } catch (error) {

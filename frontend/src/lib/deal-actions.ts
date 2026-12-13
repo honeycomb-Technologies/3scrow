@@ -1,9 +1,20 @@
-import { credentialsEqual } from "3scrow-off-chain";
+import { credentialFromAddress, credentialsEqual, type EscrowDatum } from "3scrow-off-chain";
 import type { DeploymentLoadState } from "./deployment.js";
 import type { DemoRole, UnifiedDeal, WalletConnectionState } from "./domain.js";
 
+export type DealParties = Pick<EscrowDatum, "buyer" | "seller" | "arbiter" | "broker">;
+
+export function walletRole(datum: DealParties, wallet: WalletConnectionState, deployment: DeploymentLoadState) {
+  if (wallet.status !== "connected" || wallet.networkId !== 0) return null;
+  for (const role of ["buyer", "seller", "arbiter"] as const) {
+    if (canActAs({ datum }, role, wallet, deployment)) return role;
+  }
+  return datum.broker && credentialsEqual(credentialFromAddress(datum.broker.address), wallet.credential)
+    ? "broker" : null;
+}
+
 export function canActAs(
-  deal: UnifiedDeal,
+  deal: { datum: DealParties },
   role: DemoRole,
   wallet: WalletConnectionState,
   deployment: DeploymentLoadState,

@@ -15,11 +15,13 @@
 
 ## Inspect the vault or sign a deal
 
-1. Open the [hosted app](https://3scrow.honeycomb-tech.workers.dev). **View vault** opens the script address on Cardanoscan. Each deal links to the transaction that created its current output.
-2. **Preprod settlements** checks the eight latest vault transactions and five featured deals. Open **Payment breakdown** to see how much each recipient got. The 1,000 tUSDCx release and both VESPR checkouts link to all four steps. The 400 tUSDCx ruling links to the dispute and settlement. **VESPR checkout with Midnight KYC** also links to the [signed record](off-chain/deployments/vespr-kyc.json). Payouts show the original settlement. Current vesting balances reflect subsequent claims.
-3. To sign, connect a funded CIP-30 wallet on **Cardano Preprod**. Confirm Preprod in the wallet because Preview uses the same test network ID. Keep tADA available for deposits, fees and collateral. **Test funds** can mint tUSDCx on Preprod.
-4. As buyer, select **New deal**, enter seller and arbiter test addresses, define the milestone and submit. Wait for confirmation, then fund the deal. The seller can mark delivery and the buyer can approve release. While a transaction is pending, the app pauses new signatures and checks for confirmation. Use **Sync** to check immediately. To switch roles, disconnect, select the other account in the wallet and reconnect.
+1. Open the [hosted app](https://3scrow.honeycomb-tech.workers.dev). Choose **Start a deal** to draft terms, or **Browse public vault** to inspect all open Preprod contracts without a wallet. **View vault** opens the script address on Cardanoscan.
+2. Select **Connect wallet** with a funded CIP-30 wallet on Cardano Preprod. Preview uses the same network ID, so check the network in the wallet. Keep tADA for deposits, fees and collateral. **Test funds** can mint tUSDCx on Preprod.
+3. **My deals** shows contracts matching the wallet's payment key, including commissions and arbiter assignments. A seller connects the wallet named by the buyer. To switch roles, disconnect, select the other account in the wallet and reconnect. **Public vault** always shows the whole vault in read-only mode.
+4. As buyer, select **New deal**. Use different payment keys for the buyer, seller and arbiter. Enter the milestones and review the estimated payouts. Sign to create the deal, then fund it after confirmation. The seller marks delivery and the buyer approves release. The app pauses new signatures while a transaction is pending. Use **Sync** to check immediately.
 5. For a mutual settlement, choose **Mutual split** and sign. The other party must select the same deal and split, paste the partially signed transaction and review the payouts and fee before co-signing. Use two distinct payment keys. The first signer supplies the wallet inputs and collateral.
+
+**My settlements** lists confirmed payouts for this wallet's deals. **Public settlements** lists payouts for all participants. Both start with the latest eight vault transactions. Select **Load older transactions** to look further back and **Payment breakdown** to see how much each recipient received. Receipts show the original holdback. Current vesting balances reflect later claims. The [transaction archive](#verified-live-preprod-transactions) links to historical checkouts and their individual steps.
 
 A broker can earn an agreed commission. That role cannot approve delivery or decide disputes. The buyer checks delivery. Once inspection expires, the seller can request release. A dispute pauses both routes.
 
@@ -38,7 +40,7 @@ The public build excludes the matching signing material. The issuer runs both sa
 3. After confirmation, open the deal and select **Fund with KYC**. Switch to the seller to **Mark delivered**. Switch back to the buyer to **Approve final release**. Each step needs a separate wallet signature.
 4. Keep the JSON until settlement. To restore access on another browser, import the same file again. If the buyer spends the selected input before creating the deal, request a fresh checkout.
 
-After release, open **Deals** and scroll to **Preprod settlements**. **Privacy** shows the open deals. The signed file contains public test terms and proof references. Either party can open a dispute from their own browser. The website encrypts the statement separately from the checkout.
+After release, open **My deals** and scroll to **My settlements**. **Privacy** shows the open deals. The signed file contains public test terms and proof references. Either party can open a dispute from their own browser. The website encrypts the statement separately from the checkout.
 
 ### Open or settle a dispute
 
@@ -47,7 +49,7 @@ After release, open **Deals** and scroll to **Preprod settlements**. **Privacy**
 3. Select **Prepare evidence**. Download the encrypted file and save the recovery code separately. Reopen the file with its code and check the statement before you sign.
 4. Select **Open dispute on Preprod** and confirm in the wallet. Once Cardano confirms the dispute, the remaining funds freeze. Share the file and code with the arbiter through separate private channels. Anyone with both can read the statement.
 
-The buyer and seller can co-sign a mutual split in **Deals**. For arbitration, the designated arbiter imports a signed ruling, checks the recipients and signs the payout. If neither path settles the case, either party can sign after the dispute timeout. Preprod currently allows seven days. Before recorded delivery the buyer gets the full balance. After delivery the contract splits the balance equally and deducts fees from the seller's share.
+The buyer and seller can co-sign a mutual split in **My deals**. For arbitration, the designated arbiter imports a signed ruling, checks the recipients and signs the payout. If neither path settles the case, either party can sign after the dispute timeout. Preprod currently allows seven days. Before recorded delivery the buyer gets the full balance. After delivery the contract splits the balance equally and deducts fees from the seller's share.
 
 **Before funding**, arrange access to the records needed for arbitration. On an ordinary browser deal, the buyer can save a signed arbitration record in the original browser. This needs wallet message signing and moves no tokens. Save the download and its separate code. For a new signed KYC checkout, retain the original checkout JSON and the issuer's local Midnight ledger. Old checkouts without the original arbiter witness cannot use this issuer for a ruling. Either party can still freeze funds, and the mutual split and timeout remain available.
 
@@ -147,11 +149,11 @@ From the repository root, run `just frontend` and open the loopback URL printed 
 
 Use **Provider settings** to supply a Preprod Demeter or Blockfrost key. For local development you can also copy [frontend/.env.example](frontend/.env.example) to `frontend/.env.local` and select a provider there.
 
-Use disposable test credentials. Vite embeds local `VITE_*` values in ordinary builds. The app saves provider overrides and private deal records in browser storage. Use the browser that created the deal for private actions. Clearing its storage loses those keys. Older records can lack the witness needed to verify the original terms. A KYC-gated Preprod deal requires matching test attestors.
+Use disposable test credentials. Vite embeds local `VITE_*` values in ordinary builds. The app saves provider overrides and private deal records in browser storage. The interface selects the connected role’s viewing key, but all keys for a custom deal share a browser profile. Use separate browser profiles on shared devices. Use the browser that created the deal for private actions. Clearing its storage loses those keys. Older records can lack the witness needed to verify the original terms. A KYC-gated Preprod deal requires matching test attestors.
 
 After building the hosted frontend, run `npm --prefix frontend run test:browser` to check desktop and phone layouts against read-only Preprod data through the public Worker. Append `-- --published` to test the published site. Set `CHROMIUM_PATH` if Chromium is outside `/usr/bin/chromium`.
 
-The browser checks both VESPR receipts, missing data, delayed confirmation, KYC availability and wallet errors. It switches between Demeter and public Koios, checks that old balances disappear and recovers an unsaved deal after a simulated outage. It never signs or submits.
+The browser suite uses read-only wallet adapters backed by public Preprod outputs from both sides of the archived checkout. It verifies personal and public history, the older 1,000 tUSDCx release, missing data, delayed confirmation, KYC availability and wallet errors. It switches between Demeter and public Koios, checks that old balances disappear and recovers an unsaved deal after a simulated outage. It never signs or submits.
 
 ### Build the hosted frontend
 

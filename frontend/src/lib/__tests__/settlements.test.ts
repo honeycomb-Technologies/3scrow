@@ -1,11 +1,11 @@
 import { serializeData } from "@meshsdk/core";
 import {
-  assetClassUnit, decodeEscrowDatum, escrowDatumToData, payoutTagToData, ROLE_BUYER, ROLE_SELLER,
+  assetClassUnit, decodeEscrowDatum, payoutTagToData, ROLE_BUYER, ROLE_SELLER,
   ROLE_TREASURY, type PayoutRoleTag,
 } from "3scrow-off-chain";
 import { describe, expect, it, vi } from "vitest";
 import { getPreDeployDefaults } from "../deployment.js";
-import { createSettlementReader, featured } from "../settlements.js";
+import { createSettlementReader, historyLimit } from "../settlements.js";
 import { knownUtxos } from "./preprod-mutual.json";
 
 const defaults = getPreDeployDefaults();
@@ -43,25 +43,31 @@ function fixture(hash = mutualHash) {
 }
 
 describe("Confirmed Preprod settlements", () => {
-  it("refuses to label a different spent escrow as the featured dispute", async () => {
-    const [hash] = [...featured].find(([, item]) => item.dispute)!;
-    const { sync } = fixture(hash);
-    expect((await sync()).receipts).toEqual([]);
+  it("reads only vault history and never injects stored receipts when the provider fails", async () => {
+    const { get, sync, history } = fixture();
+    history.length = 0;
+    expect(await sync()).toEqual({ receipts: [], incomplete: false, scanned: 0, hasMore: false });
+    expect(get).toHaveBeenCalledTimes(1);
+    get.mockRejectedValueOnce(new Error("offline"));
+    expect((await sync()).incomplete).toBe(true);
+    expect(get).toHaveBeenCalledTimes(2);
   });
 
-  it("rejects a featured KYC release with an unrelated deal, missing gate or different terms", async () => {
-    const [release, entry] = [...featured].find(([, item]) => item.checkout?.midnightTermsHash)!;
-    const { dealId, midnightTermsHash } = entry.checkout!;
-    const { input, outputs, sync } = fixture(release);
-    expect((await sync()).receipts).toEqual([]);
-    input.amount = input.amount.map(a => ({ ...a, unit: a.unit.replace(deal.dealId, dealId) }));
-    for (const o of outputs) o.inline_datum = o.inline_datum.replace(deal.dealId, dealId);
-    for (const [requireMidnightKyc, termsHash] of [[false, midnightTermsHash!], [true, "ab".repeat(32)]] as const) {
-      input.inline_datum = serializeData(escrowDatumToData({ ...deal, dealId, requireMidnightKyc, termsHash }), "Mesh");
-      const result = await sync();
-      expect(result.receipts).toEqual([]);
-      expect(result.incomplete).toBe(true);
-    }
+  it("finds older deals even if the latest page contains no payouts", async () => {
+    const { get } = fixture();
+    const empty = Array.from({ length: historyLimit }, (_, i) => ({ tx_hash: String(i).padStart(64, "0") }));
+    const read = createSettlementReader({ get: async path => {
+      if (path.endsWith("page=1")) return empty;
+      if (path.endsWith("page=2")) return [{ tx_hash: mutualHash }];
+      const row = empty.find(item => path.includes(item.tx_hash));
+      if (row) return { hash: row.tx_hash, inputs: [], outputs: [] };
+      return get(path);
+    } }, vault, defaults);
+    const signal = new AbortController().signal;
+    expect(await read(signal)).toMatchObject({ receipts: [], hasMore: true, incomplete: false });
+    const result = await read(signal, 2);
+    expect(result.receipts.map(r => r.hash)).toEqual([mutualHash]);
+    expect(result.hasMore).toBe(false);
   });
 
   it("discovers an unlisted settlement once on sync and excludes change", async () => {
@@ -71,8 +77,9 @@ describe("Confirmed Preprod settlements", () => {
     expect((await sync()).receipts).toEqual([]);
     history.push({ tx_hash: hash }, { tx_hash: hash });
     const { receipts, incomplete } = await sync();
-    expect(incomplete).toBe(true);
-    expect(receipts).toEqual([{
+    expect(incomplete).toBe(false);
+    expect(receipts).toMatchObject([{
+      parties: { buyer: deal.buyer, seller: deal.seller, arbiter: deal.arbiter, broker: deal.broker },
       hash, dealId: deal.dealId, total: 200000000n, symbol: "tUSDCx", deposit: 5000000n,
       inspectionPeriodMs: deal.inspectionPeriodMs, holdbackDurationMs: deal.holdbackDurationMs,
       requireMidnightKyc: deal.requireMidnightKyc,
@@ -84,7 +91,7 @@ describe("Confirmed Preprod settlements", () => {
     }]);
     expect((await sync()).receipts).toEqual(receipts);
     expect(get.mock.calls.filter(([path]) => path === "txs/" + hash)).toHaveLength(1);
-    for (const pinned of featured.keys()) expect(get).toHaveBeenCalledWith("txs/" + pinned + "/utxos");
+    expect(get.mock.calls.filter(([path]) => path.endsWith("/utxos"))).toHaveLength(1);
   });
 
   it.each([

@@ -357,7 +357,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
     pushActivity({
       kind: "info",
       title: "Provider settings restored",
-      detail: "Reverted to .env defaults.",
+      detail: "The default network connection is active.",
       isLiveTx: false,
     });
   }, [pushActivity]);
@@ -398,6 +398,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
         }
         const credential = credentialFromAddress(address);
         walletRef.current = wallet;
+        setActiveTab(tab => tab === "vault" ? "dashboard" : tab);
         setWalletState({
           status: "connected",
           walletId,
@@ -412,7 +413,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
         pushActivity({
           kind: "success",
           title: `Connected ${meta?.name ?? walletId}`,
-          detail: `Testnet wallet connected (${formatTokenAmount(balances.tUsdcx, "tUSDCx")}). Confirm Preprod in your wallet.`,
+          detail: `Preprod wallet connected (${formatTokenAmount(balances.tUsdcx, "tUSDCx")}). Confirm Preprod in your wallet.`,
           isLiveTx: false,
         });
       } catch (error) {
@@ -430,16 +431,24 @@ export function useEscrowApp(): UseEscrowAppReturn {
     [detectedWallets, pushActivity, refreshWalletBalances, runtimeSettings.cardano],
   );
 
-  const disconnectWallet = useCallback(() => {
+  const clearWallet = useCallback(() => {
     walletRef.current = null;
     setWalletState({ status: "disconnected" });
+    setActiveTab("dashboard");
+    setSelectedDealId(null);
+    setPendingPartialTx(null);
+    setActivityLog([]);
+  }, []);
+
+  const disconnectWallet = useCallback(() => {
+    clearWallet();
     pushActivity({
       kind: "info",
       title: "Wallet disconnected",
-      detail: "Preprod contracts remain visible without a wallet.",
+      detail: "You can still browse the public vault.",
       isLiveTx: false,
     });
-  }, [pushActivity]);
+  }, [clearWallet, pushActivity]);
 
   const createLiveEscrowClient = useCallback(
     (
@@ -491,11 +500,10 @@ export function useEscrowApp(): UseEscrowAppReturn {
   const actionError = useCallback((error: unknown) => {
     const { message, disconnect } = walletError(error);
     if (disconnect && walletRef.current === connectedWallet) {
-      walletRef.current = null;
-      setWalletState({ status: "disconnected" });
+      clearWallet();
     }
     return message;
-  }, [connectedWallet]);
+  }, [clearWallet, connectedWallet]);
 
   const verifyWallet = useCallback(async () => {
     if (!connectedWallet || walletRef.current !== connectedWallet) throw new WalletChangedError();
@@ -715,11 +723,11 @@ export function useEscrowApp(): UseEscrowAppReturn {
   const holdbacks = liveHoldbacks;
 
   useEffect(() => {
-    if (deals.length === 0) return;
+    if (pendingTx || deals.length === 0) return;
     if (!selectedDealId || !deals.some((d) => d.dealId === selectedDealId)) {
       setSelectedDealId(deals[0]!.dealId);
     }
-  }, [deals, selectedDealId]);
+  }, [deals, selectedDealId, pendingTx]);
 
   const activeBalances = walletState.status === "connected" ? walletState.balances : { lovelace: 0n, tUsdcx: 0n, usdcx: 0n };
   const assertLiveAttestorSeedMatches = useCallback((credential: Credential) => {
@@ -822,7 +830,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
       await created.built.sign();
       await gate.submit(created.built, {
         title: "KYC deal creation confirmed on Preprod",
-        detail: `${plan.title} · ${formatTokenAmount(created.datum.totalAmount, "tUSDCx")} · Sample KYC required.`,
+        detail: `${formatTokenAmount(created.datum.totalAmount, "tUSDCx")} · Sample KYC required.`,
       });
       setSelectedDealId(plan.dealId);
       setActiveTab("dashboard");
@@ -958,7 +966,7 @@ export function useEscrowApp(): UseEscrowAppReturn {
         await created.built.sign();
         await gate.submit(created.built, {
           title: "Deal creation confirmed on Preprod",
-          detail: `${terms.title} · ${formatTokenAmount(totalAmount, form.stablecoinSymbol)} · Beacon NFT minted.`,
+          detail: `${formatTokenAmount(totalAmount, form.stablecoinSymbol)} · Open My deals to fund it.`,
           midnightProofStatus: committed.proofStatus,
         });
 

@@ -19,7 +19,7 @@ import type {
 } from "3scrow-midnight";
 
 export type AppMode = "live" | "demo";
-export type AppTab = "dashboard" | "create" | "dispute" | "privacy";
+export type AppTab = "dashboard" | "vault" | "create" | "dispute" | "privacy";
 export type DemoRole = "buyer" | "seller" | "arbiter";
 
 export interface WalletBalances {

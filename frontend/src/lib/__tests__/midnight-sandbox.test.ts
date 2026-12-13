@@ -14,12 +14,13 @@ import {
   getKycAttestation,
   loadStoredPrivateVaults,
   openDealVault,
+  readPrivateTerms,
   prepareLiveDeal,
   PROOF_STATUS_METADATA,
   saveStoredPrivateVaults,
   verifyDealPartyAuthenticity,
 } from "../midnight-store.js";
-import { createSeededSandbox } from "../sandbox.js";
+import { createSeededSandbox } from "./sandbox.js";
 
 const VALID_PROOF_STATUSES = new Set([
   "local-sim",
@@ -217,6 +218,11 @@ describe("Browser privacy on Cardano Preprod", () => {
         privateVault: loadStoredPrivateVaults()[terms.dealId]!,
       };
       await expect(openDealVault(newEngine(), deal)).resolves.toEqual(vault);
+      for (const role of ["buyer", "seller", "arbiter", "broker"] as const) {
+        await expect(readPrivateTerms(deal, role)).resolves.toMatchObject({ terms });
+      }
+      await expect(readPrivateTerms({ ...deal, datum: { termsHash: "00".repeat(32) } }, "buyer"))
+        .rejects.toThrow(/match/);
       await expect(openDealVault(newEngine(), {
         ...deal, datum: { termsHash: "00".repeat(32) },
       })).rejects.toThrow(/verify/);

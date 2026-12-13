@@ -3,6 +3,8 @@ import {
   buildKycMerkleTree,
   bytesToHex,
   computeCompactComplianceNullifier,
+  computeCompactDealTermsCommitment,
+  computeDealTermsHash,
   computePartyCommitment,
   decryptBundleWithViewingKey,
   type DealPartyCommitments,
@@ -34,7 +36,6 @@ import type {
 import type { MidnightRuntimeConfig } from "./provider.js";
 
 export const MIDNIGHT_VAULT_STORAGE_KEY = "3scrow:midnight-vault:v2";
-export const DEFAULT_PARTY_MASTER_SEED = "3scrow-demo-vault-seed-v2";
 
 export interface ProofStatusDisplay {
   readonly status: MidnightProofStatus;
@@ -66,7 +67,7 @@ export const PROOF_STATUS_METADATA: Readonly<Record<MidnightProofStatus, ProofSt
 
 export function createPrivacyEngine(
   config: MidnightRuntimeConfig,
-  appMode: AppMode = "demo",
+  appMode: AppMode,
 ): MidnightPrivacyEngine {
   const preprodConfig = {
     blockfrostProjectId: config.blockfrostProjectId || undefined,
@@ -128,7 +129,7 @@ export function canAttest(seed: string, deployment: EscrowDeployment, credential
 
 export function deriveDealViewingKeys(
   dealIdHex: string,
-  masterSeed = DEFAULT_PARTY_MASTER_SEED,
+  masterSeed: string,
 ): {
   readonly record: Readonly<Record<PartyRole, string>>;
   readonly list: readonly PartyViewingKey[];
@@ -154,7 +155,7 @@ export function deriveDealViewingKeys(
 
 export function deriveDealPartySecrets(
   dealIdHex: string,
-  masterSeed = DEFAULT_PARTY_MASTER_SEED,
+  masterSeed: string,
 ): DealPartySecrets {
   const cleanId = dealIdHex.trim().toLowerCase();
   return {
@@ -306,6 +307,17 @@ function termsSecret(secrets: DealPartySecrets): string {
   return blake2b256Hex(utf8ToBytes(
     `3scrow:terms-secret:v1:${secrets.buyerSecretHex}:${secrets.sellerSecretHex}:${secrets.arbiterSecretHex}`,
   ));
+}
+
+export async function readPrivateTerms(deal: PrivacyDeal, role: PartyRole) {
+  const vault = requireVault(deal);
+  const opened = await decryptBundleWithViewingKey(vault.bundle, vault.viewingKeys[role], role);
+  const digest = computeDealTermsHash(opened.terms, opened.termsSaltHex);
+  if (opened.terms.dealId !== deal.dealId ||
+      computeCompactDealTermsCommitment(deal.dealId, digest, termsSecret(vault.partySecrets)) !== deal.datum.termsHash) {
+    throw new Error("Saved terms do not match this deal.");
+  }
+  return opened;
 }
 
 export async function prepareLiveDeal(

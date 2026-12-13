@@ -3,8 +3,8 @@ import type { ComponentProps } from "react";
 import type { KycCheckout } from "3scrow-off-chain";
 import { describe, expect, it } from "vitest";
 import { getPreDeployDefaults } from "../lib/deployment.js";
-import { buildDemoProtocolConfig, getDemoParties } from "../lib/sandbox.js";
-import { CreateDealFlow, previewDeal } from "./CreateDealFlow.js";
+import { buildDemoProtocolConfig, getDemoParties } from "../lib/__tests__/sandbox.js";
+import { CreateDealFlow, participantError, previewDeal } from "./CreateDealFlow.js";
 import { KycCheckoutReview } from "./KycCheckoutReview.js";
 
 const terms = {
@@ -72,11 +72,21 @@ describe("New deal form", () => {
         deals={[]}
         onImportCheckout={() => { throw new Error(); }}
         onCreateCheckout={async () => ""}
+        onConnect={() => {}}
         onOpenDeals={() => {}}
         onSubmitDeal={async () => ""}
       />,
     );
   }
+
+  it("rejects self-dealing and an arbiter controlled by either party", () => {
+    const buyer = parties.buyer.address;
+    const seller = parties.seller.address;
+    expect(participantError(buyer, seller, parties.arbiter.address)).toBeNull();
+    expect(participantError(buyer, buyer, parties.arbiter.address)).toMatch(/different/);
+    expect(participantError(buyer, seller, seller)).toMatch(/different/);
+    expect(participantError(buyer, seller, buyer)).toMatch(/different/);
+  });
 
   it("starts blank with no sample recipients or preselected options", () => {
     const form = render();
@@ -90,7 +100,7 @@ describe("New deal form", () => {
 
   it("offers signed checkouts even when custom deals lack local attestors", () => {
     const unavailable = render();
-    expect(unavailable).toMatch(/aria-describedby="kyc-help"[^>]*disabled/);
+    expect(unavailable).not.toContain("kyc-help");
     expect(unavailable).toContain("Import KYC checkout");
     expect(unavailable).toContain("Never select a private key");
     const ready = render(null, true);

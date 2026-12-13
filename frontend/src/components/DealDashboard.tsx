@@ -1,6 +1,6 @@
 import { CosignSplitForm } from "./CosignSplitForm.js";
 import type { CosignSplit, PendingPartial } from "../lib/cosign.js";
-import { canActAs, dealTiming, nextDealStep } from "../lib/deal-actions.js";
+import { canActAs, dealTiming, nextDealStep, walletRole } from "../lib/deal-actions.js";
 import { Fragment, useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, ExternalLink, Loader2, Plus, ArrowUpRight } from "lucide-react";
 import {
@@ -15,7 +15,7 @@ import {
   requiredRemainder,
   vestedQuantity,
 } from "3scrow-off-chain";
-import { decryptBundleWithViewingKey } from "3scrow-midnight";
+import { readPrivateTerms } from "../lib/midnight-store.js";
 
 import { describeStablecoin, type DeploymentLoadState } from "../lib/deployment.js";
 import type {
@@ -36,6 +36,7 @@ import {
 
 export interface DealDashboardProps {
   readonly walletState: WalletConnectionState;
+  readonly publicView: boolean;
   readonly initialDealId: string | null;
   readonly attestorGate: string | null;
   readonly deploymentState: DeploymentLoadState;
@@ -117,12 +118,10 @@ export function DealDashboard(props: DealDashboardProps) {
     const run = async () => {
       const next: Record<string, string> = {};
       for (const deal of props.deals) {
-        if (!deal.privateVault) continue;
+        const role = walletRole(deal.datum, props.walletState, props.deploymentState);
+        if (!deal.privateVault || !role || props.publicView) continue;
         try {
-          const opened = await decryptBundleWithViewingKey(
-            deal.privateVault.bundle,
-            deal.privateVault.viewingKeys.buyer,
-          );
+          const opened = await readPrivateTerms(deal, role);
           next[deal.dealId] = opened.terms.title;
         } catch {
           // Keep public redacted identifier if viewing key cannot decrypt.
@@ -134,7 +133,7 @@ export function DealDashboard(props: DealDashboardProps) {
     return () => {
       active = false;
     };
-  }, [props.deals]);
+  }, [props.deals, props.walletState, props.deploymentState, props.publicView]);
 
   const busy = props.busyAction !== null;
   const activeDeals = props.deals.filter((d) => !d.settledOutcome);
@@ -176,10 +175,12 @@ export function DealDashboard(props: DealDashboardProps) {
         <div className="flex flex-wrap items-center justify-between gap-5">
           <div>
             <h1 className="text-3xl font-medium tracking-[-0.045em] sm:text-[40px] sm:leading-tight">
-              Escrow overview
+              {props.publicView ? "Public vault" : "My deals"}
             </h1>
             <p className="mt-2 max-w-xl text-sm leading-relaxed text-zinc-600">
-              Cardano Preprod contract balances. All amounts are test tokens.
+              {props.publicView
+                ? "All 3scrow contracts on Cardano Preprod. These balances cover every wallet. Preprod funds have no cash value."
+                : "Open deals and payments linked to your connected wallet. Amounts show the full value of each deal."}
             </p>
           </div>
           <div className="flex items-center gap-5 text-[13px] font-medium">
@@ -209,7 +210,7 @@ export function DealDashboard(props: DealDashboardProps) {
 
       <section>
         <div className="mb-4 flex items-baseline justify-between">
-          <h2 className="text-xl font-medium tracking-tight">Deals</h2>
+          <h2 className="text-xl font-medium tracking-tight">Open deals</h2>
           <span className="text-xs text-zinc-500">
             New deals · {formatBps(props.protocolConfig.protocolFeeBps)} protocol fee
           </span>
@@ -217,7 +218,8 @@ export function DealDashboard(props: DealDashboardProps) {
 
         {props.deals.length === 0 ? (
           <div className="border-y border-zinc-200 py-12 text-center text-sm text-zinc-600">
-            No open deals in the Preprod vault.{" "}
+            {props.publicView ? "The public vault has no open deals."
+              : "No open deals for this wallet. Expecting one? Check the address with the buyer."}{" "}
             <button
               type="button"
               onClick={props.onOpenCreate}
@@ -252,6 +254,7 @@ export function DealDashboard(props: DealDashboardProps) {
                     decryptedTitles[deal.dealId] ?? `Deal #${deal.dealId.slice(0, 8)}`;
 
                   const canAct = (role: DemoRole) => canActAs(deal, role, props.walletState, props.deploymentState);
+                  const role = props.publicView ? null : walletRole(deal.datum, props.walletState, props.deploymentState);
                   const isBuyer = canAct("buyer");
                   const isSeller = canAct("seller");
                   const isArbiter = canAct("arbiter");
@@ -319,6 +322,7 @@ export function DealDashboard(props: DealDashboardProps) {
                             className="block break-words text-left text-[14px] font-medium leading-snug tracking-[-0.015em] text-zinc-950 hover:text-blue-700">
                             {title}
                           </button>
+                          {role && <div className="mt-1 text-xs capitalize text-zinc-600">{role}</div>}
                           <div className="mt-1 text-xs text-zinc-500 sm:hidden">
                             {status.label} · {nextStep}
                           </div>
@@ -447,8 +451,9 @@ export function DealDashboard(props: DealDashboardProps) {
                                   </div>
                                 )}
 
-                                {/* Actions */}
-                                {!deal.settledOutcome ? (
+                                {props.publicView ? null : role === "broker" ? (
+                                  <p className="text-sm text-zinc-600">Your commission is paid automatically at release. No signature is required.</p>
+                                ) : !deal.settledOutcome ? (
                                   <div className="space-y-3 pt-1">
                                     <div className="flex flex-wrap items-center gap-2">
                                       {deal.datum.status.kind === "AwaitingFunding" && (
@@ -624,17 +629,7 @@ export function DealDashboard(props: DealDashboardProps) {
                                     </div>
 
                                     <p className="text-xs leading-5 text-zinc-600">
-                                      {props.walletState.status !== "connected" ? (
-                                        nextWallet ? `Connect ${nextWallet}.` : "Connect the buyer, seller or arbiter wallet to sign."
-                                      ) : (
-                                        <>
-                                          {isBuyer ? "Connected as buyer."
-                                            : isSeller ? "Connected as seller."
-                                            : isArbiter ? "Connected as arbiter."
-                                            : "This wallet cannot sign for this deal."}{" "}
-                                          {nextWallet && `For this step, disconnect and reconnect with ${nextWallet}.`}
-                                        </>
-                                      )}
+                                      {nextWallet ? `Waiting for ${nextWallet}.` : nextStep}
                                     </p>
                                     {isBuyer && deal.privateVault && !deal.datum.requireMidnightKyc && deal.datum.status.kind === "AwaitingFunding" && (
                                       <p className="text-xs leading-5 text-zinc-600">
@@ -897,6 +892,23 @@ export function DealDashboard(props: DealDashboardProps) {
                                   </div>
                                 </dl>
 
+                                <details className="border-t border-zinc-200 pt-3 text-xs">
+                                  <summary className="font-medium text-blue-700">Deal ID and participants</summary>
+                                  <dl className="mt-3 space-y-3">
+                                    {[
+                                      ["Deal ID", deal.dealId],
+                                      ["Buyer", deal.datum.buyerAddress],
+                                      ["Seller", deal.datum.sellerAddress],
+                                      ["Arbiter " + deal.datum.arbiter.kind + " hash", deal.datum.arbiter.hash],
+                                      ["Broker", deal.datum.broker?.address],
+                                    ].map(([label, value]) => value && (
+                                      <div key={label}>
+                                        <dt className="text-zinc-600">{label}</dt>
+                                        <dd className="mt-1 select-all break-all font-mono">{value}</dd>
+                                      </div>
+                                    ))}
+                                  </dl>
+                                </details>
                                 <div className="flex flex-wrap items-center gap-4 border-t border-zinc-200 pt-3 text-xs">
                                   {deal.source === "live" && (
                                     <a
@@ -909,6 +921,7 @@ export function DealDashboard(props: DealDashboardProps) {
                                       <ExternalLink className="h-3 w-3" />
                                     </a>
                                   )}
+                                  {!props.publicView && <>
                                   <button
                                     type="button"
                                     onClick={() => props.onInspectPrivacy(deal.dealId)}
@@ -923,6 +936,7 @@ export function DealDashboard(props: DealDashboardProps) {
                                   >
                                     Dispute room
                                   </button>
+                                  </>}
                                 </div>
                               </div>
                             </div>
@@ -953,7 +967,7 @@ export function DealDashboard(props: DealDashboardProps) {
                   <th className="hidden py-2.5 pr-4 text-right font-medium sm:table-cell">
                     Claimable
                   </th>
-                  <th className="py-2.5 text-right font-medium">Actions</th>
+                  {!props.publicView && <th className="py-2.5 text-right font-medium">Actions</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-200">
@@ -1023,7 +1037,7 @@ export function DealDashboard(props: DealDashboardProps) {
                       <td className="hidden py-3.5 pr-4 text-right font-mono text-xs tabular-nums text-emerald-700 sm:table-cell">
                         {formatTokenAmount(claimableNow, coin.symbol)}
                       </td>
-                      <td className="py-3.5 text-right whitespace-nowrap">
+                      {!props.publicView && <td className="py-3.5 text-right whitespace-nowrap">
                         <div className="inline-flex flex-col items-end gap-2 text-xs sm:flex-row sm:items-center sm:gap-3">
                           <button
                             type="button"
@@ -1044,7 +1058,7 @@ export function DealDashboard(props: DealDashboardProps) {
                             Cancel
                           </button>
                         </div>
-                      </td>
+                      </td>}
                     </tr>
                   );
                 })}

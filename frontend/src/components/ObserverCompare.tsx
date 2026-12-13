@@ -1,18 +1,15 @@
 import { useEffect, useState } from "react";
-import {
-  computeDealTermsHash,
-  decryptBundleWithViewingKey,
-  type DecryptedTermsBundle,
-  generateViewingKey,
-  type PartyRole,
-} from "3scrow-midnight";
+import type { DecryptedTermsBundle } from "3scrow-midnight";
 
 import { describeStablecoin, type DeploymentLoadState } from "../lib/deployment.js";
-import type { UnifiedDeal } from "../lib/domain.js";
+import { readPrivateTerms } from "../lib/midnight-store.js";
+import { walletRole } from "../lib/deal-actions.js";
+import type { UnifiedDeal, WalletConnectionState } from "../lib/domain.js";
 import { formatBps, formatDuration, formatTokenAmount, shortenHex } from "../lib/fees.js";
 import { KycProofDetails } from "./KycCheckoutReview.js";
 
 export interface ObserverCompareProps {
+  readonly walletState: WalletConnectionState;
   readonly deals: readonly UnifiedDeal[];
   readonly selectedDealId: string | null;
   readonly onSelectDeal: (dealId: string) => void;
@@ -20,57 +17,34 @@ export interface ObserverCompareProps {
   readonly deploymentState: DeploymentLoadState;
 }
 
-type ViewerPerspective = PartyRole | "unauthorized";
-
 export function ObserverCompare(props: ObserverCompareProps) {
   const activeDeal =
     props.deals.find((d) => d.dealId === props.selectedDealId) ?? props.deals[0] ?? null;
 
-  const [perspective, setPerspective] = useState<ViewerPerspective>("unauthorized");
-  const [unauthorizedKey] = useState<string>(() => generateViewingKey());
+  const perspective = activeDeal && walletRole(activeDeal.datum, props.walletState, props.deploymentState);
   const [decrypted, setDecrypted] = useState<DecryptedTermsBundle | null>(null);
   const [decryptError, setDecryptError] = useState<string | null>(null);
-  const [hashVerified, setHashVerified] = useState<boolean>(false);
 
   useEffect(() => {
     let active = true;
     const run = async () => {
-      if (!activeDeal?.privateVault) {
+      if (!activeDeal?.privateVault || !perspective) {
         setDecrypted(null);
         setDecryptError(
           "No local viewing key stored for this Preprod deal. The public fields are shown here.",
         );
-        setHashVerified(false);
         return;
       }
 
       setDecrypted(null);
-      setHashVerified(false);
       setDecryptError(null);
-      const keyHex =
-        perspective === "unauthorized"
-          ? unauthorizedKey
-          : activeDeal.privateVault.viewingKeys[perspective];
-
       try {
-        const opened = await decryptBundleWithViewingKey(
-          activeDeal.privateVault.bundle,
-          keyHex,
-        );
-        const recomputedDigest = computeDealTermsHash(opened.terms, opened.termsSaltHex);
-        const verified =
-          recomputedDigest.toLowerCase() ===
-          activeDeal.privateVault.bundle.termsHashHex.toLowerCase();
-        if (active) {
-          setDecrypted(opened);
-          setDecryptError(null);
-          setHashVerified(verified);
-        }
+        const opened = await readPrivateTerms(activeDeal, perspective);
+        if (active) setDecrypted(opened);
       } catch {
         if (active) {
           setDecrypted(null);
-          setDecryptError("This viewing key cannot unlock the private terms.");
-          setHashVerified(false);
+          setDecryptError("Could not verify the saved terms against this deal.");
         }
       }
     };
@@ -78,7 +52,7 @@ export function ObserverCompare(props: ObserverCompareProps) {
     return () => {
       active = false;
     };
-  }, [activeDeal, perspective, unauthorizedKey]);
+  }, [activeDeal, perspective]);
 
   const settlements = (
     <button type="button" onClick={props.onViewSettlements} className="text-blue-700 hover:underline">
@@ -122,29 +96,8 @@ export function ObserverCompare(props: ObserverCompareProps) {
 
   return (
     <div className="space-y-8">
-      {/* Header + Deal Selector + Perspective */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-zinc-200 pb-5">
-        <div className="flex flex-wrap items-center gap-6">
-          <h1 className="text-3xl font-medium tracking-tight sm:text-4xl">Privacy</h1>
-          {activeDeal.privateVault && <div className="flex flex-wrap items-center gap-3 text-[13px]">
-            {(["buyer", "seller", "arbiter", "broker", "unauthorized"] as const).map((role) => (
-              <button
-                key={role}
-                type="button"
-                aria-pressed={perspective === role}
-                onClick={() => setPerspective(role)}
-                className={`capitalize transition ${
-                  perspective === role
-                    ? "font-medium text-zinc-950 underline underline-offset-4"
-                    : "text-zinc-500 hover:text-zinc-800"
-                }`}
-              >
-                {role}
-              </button>
-            ))}
-          </div>}
-        </div>
-
+        <h1 className="text-3xl font-medium tracking-tight sm:text-4xl">Privacy</h1>
         <select
           value={activeDeal.dealId}
           onChange={(e) => props.onSelectDeal(e.target.value)}
@@ -207,13 +160,10 @@ export function ObserverCompare(props: ObserverCompareProps) {
             </h2>
             <span
               className={`text-xs font-medium ${
-                hashVerified || activeDeal.kycCheckout ? "text-emerald-700" : "text-zinc-500"
+                decrypted || activeDeal.kycCheckout ? "text-emerald-700" : "text-zinc-500"
               }`}
             >
-              {activeDeal.kycCheckout ? "Signatures verified" : decrypted
-                ? hashVerified
-                  ? "Local digest verified"
-                  : "Digest mismatch"
+              {activeDeal.kycCheckout ? "Signatures verified" : decrypted ? "Terms verified"
                 : "Redacted"}
             </span>
           </div>
